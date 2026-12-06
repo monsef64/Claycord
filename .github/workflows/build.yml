@@ -27,8 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, label: linux-64, bits: '64', ext: '' }
-          - { arch: i686,   label: linux-32, bits: '32', ext: '' }
+          - { arch: amd64, label: linux-64, bits: '64', ext: '',
+              raylib_asset: 'raylib-6.2_linux_amd64.tar.gz' }
+          - { arch: i386,  label: linux-32, bits: '32', ext: '',
+              raylib_asset: 'raylib-6.2_linux_i386.tar.gz' }
 
     steps:
       - uses: actions/checkout@v4
@@ -37,12 +39,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
+            build-essential pkg-config \
             libssl-dev \
             libgl1-mesa-dev libopengl-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
-            libxi-dev libxext-dev libxfixes-dev libwayland-dev libwayland-bin \
-            libxkbcommon-dev libatomic-dev
+            libxi-dev libxext-dev libxfixes-dev libatomic-dev
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
@@ -53,42 +54,29 @@ jobs:
               libgl1-mesa-dev:i386 libopengl-dev:i386 \
               libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
               libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
-              libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386 \
-              libatomic-dev:i386
+              libxfixes-dev:i386 libatomic-dev:i386
           fi
 
-      - name: Clone raylib
+      - name: Download prebuilt raylib (${{ matrix.label }})
         run: |
-          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
-            https://github.com/raysan5/raylib.git raylib
-
-      - name: Configure raylib (software renderer, static)
-        run: |
-          cmake -S raylib -B raylib/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPLATFORM=Desktop \
-            -DOPENGL_VERSION=Software \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DUSE_EXTERNAL_GLFW=OFF \
-            -DGLFW_BUILD_X11=ON \
-            -DGLFW_BUILD_WAYLAND=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
-            ${{ matrix.bits == '32' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
-
-      - name: Build + install raylib
-        run: |
-          cmake --build raylib/build --parallel
-          cmake --install raylib/build
+          raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
+          echo "Downloading $raylib_url"
+          curl -sSL -o raylib.tar.gz "$raylib_url"
+          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
+          tar xzf raylib.tar.gz
+          raylib_dir=$(tar tzf raylib.tar.gz | head -1 | cut -d/ -f1)
+          echo "raylib_dir=$raylib_dir"
+          echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
+          ls -R "$raylib_dir"
 
       - name: Build Claycord
         run: |
-          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
-          make clean
           set -o pipefail
-          # Linux 32-bit target: raylib was built with -m32, so Claycord must too.
+          make clean
+          # Linux 32-bit target: the i386 prebuilt raylib is built with -m32,
+          # so Claycord must be compiled and linked with -m32 too.
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/raylib-install" 2>&1 | tee claycord-build.log
+            RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
       - name: Upload build log (Linux)
@@ -105,85 +93,10 @@ jobs:
           path: claycord-${{ matrix.label }}${{ matrix.ext }}
           if-no-files-found: error
 
-  # --------------------------------------------------------- Windows builds
-  build-windows:
-    name: Build (${{ matrix.label }})
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, msystem: mingw64, label: windows-64, bits: '64', ext: '.exe' }
-          - { arch: i686,   msystem: mingw32, label: windows-32, bits: '32', ext: '.exe' }
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: ${{ matrix.msystem }}
-          path-type: minimal
-          update: true
-          suppress-deprecation-warnings: "msystem-mingw64 msystem-mingw32"
-          install: |
-            git
-            mingw-w64-${{ matrix.arch }}-toolchain
-            mingw-w64-${{ matrix.arch }}-cmake
-            mingw-w64-${{ matrix.arch }}-make
-            mingw-w64-${{ matrix.arch }}-openssl
-            mingw-w64-${{ matrix.arch }}-pkgconf
-
-      - name: Clone raylib
-        run: |
-          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
-            https://github.com/raysan5/raylib.git raylib
-
-      - name: Configure raylib (software renderer, static)
-        run: |
-          cmake -S raylib -B raylib/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPLATFORM=Desktop \
-            -DOPENGL_VERSION=Software \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DUSE_EXTERNAL_GLFW=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install"
-
-      - name: Build + install raylib
-        run: |
-          cmake --build raylib/build --parallel
-          cmake --install raylib/build
-
-      - name: Build Claycord
-        run: |
-          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
-          make clean
-          set -o pipefail
-          make RAYLIB_PREFIX="$PWD/raylib-install" 2>&1 | tee claycord-build.log
-          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
-
-      - name: Upload build log (Windows)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: claycord-build-log-${{ matrix.label }}
-          path: claycord-build.log
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: claycord-${{ matrix.label }}
-          path: claycord-${{ matrix.label }}${{ matrix.ext }}
-          if-no-files-found: error
-
   # --------------------------------------------------------------- Release
   release:
     name: Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -212,8 +125,6 @@ jobs:
           files: |
             release/claycord-linux-64
             release/claycord-linux-32
-            release/claycord-windows-64.exe
-            release/claycord-windows-32.exe
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
