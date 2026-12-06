@@ -1,0 +1,16 @@
+# Build artifacts
+*.o
+claycord
+claycord-*
+claycord-*.exe
+
+# Local build dirs (raylib cloned during CI / manual builds)
+raylib/
+raylib-install/
+build/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

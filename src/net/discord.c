@@ -1,0 +1,619 @@
+/*
+ * discord.c - authentication, REST helpers and the Discord gateway lifecycle.
+ *
+ * Responsibilities:
+ *   - Token / email+password / 2FA login (turn credentials into a token).
+ *   - Fetching the gateway URL, the current user, channel history and sending.
+ *   - Running the gateway WebSocket: HELLO -> IDENTIFY/RESUME -> heartbeat ->
+ *     DISPATCH events into the shared AppState (under its mutex).
+ *
+ * All REST + socket I/O happens on a single background thread; the UI thread
+ * only reads g_app and pushes work through discord_fetch_messages()/send().
+ */
+#include "discord.h"
+#include "http.h"
+#include "websocket.h"
+#include "json.h"
+#include "state.h"
+#include "util.h"
+#include "config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <time.h>
+#include <pthread.h>
+#include <sys/time.h>
+#include <cJSON.h>
+
+/* ---- static state -------------------------------------------------------- */
+static pthread_t   g_thread;
+static bool        g_running = false;
+static bool        g_stop    = false;
+
+static char g_fingerprint[160];
+static char g_auth_hdr[384];
+static char g_super_hdr[1024];
+static char g_fp_hdr[256];
+static bool g_super_init = false;
+
+/* Outgoing command queue (UI -> net thread). */
+#define QMAX 64
+typedef struct { int type; char channel_id[32]; char content[CONTENT_MAX]; } NetCmd;
+static NetCmd        g_queue[QMAX];
+static int           g_q_head = 0, g_q_tail = 0;
+static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define NETCMD_FETCH 1
+#define NETCMD_SEND  2
+
+static const char *SUPER_PROPERTIES =
+    "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
+    "\"en-US\",\"browser_user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\","
+    "\"browser_version\":\"120.0.0.0\",\"os_version\":\"6.1\","
+    "\"release_channel\":\"stable\",\"client_build_number\":287439,"
+    "\"client_event_source\":null}";
+
+/* ---- small helpers ------------------------------------------------------- */
+static long long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static void init_super(void) {
+    if (g_super_init) return;
+    g_super_init = true;
+    int off = snprintf(g_super_hdr, sizeof g_super_hdr, "X-Super-Properties: ");
+    base64_encode((const unsigned char *)SUPER_PROPERTIES,
+                  strlen(SUPER_PROPERTIES), g_super_hdr + off);
+}
+
+static void set_auth(const char *token) {
+    str_cpy(g_app.token, sizeof g_app.token, token);
+    snprintf(g_auth_hdr, sizeof g_auth_hdr, "Authorization: %s", token);
+}
+
+static int build_headers(char **hdrs, int max, bool with_auth) {
+    int n = 0;
+    if (with_auth && n < max) hdrs[n++] = g_auth_hdr;
+    if (n < max) hdrs[n++] = g_super_hdr;
+    if (g_fingerprint[0] && n < max) hdrs[n++] = g_fp_hdr;
+    return n;
+}
+
+static bool rest_get_json(const char *url, cJSON **out) {
+    *out = NULL;
+    char *hdrs[8];
+    int n = build_headers(hdrs, 8, true);
+    HttpResponse r;
+    if (!http_request("GET", url, NULL, (const char **)hdrs, n, &r))
+        return false;
+    bool ok = false;
+    if (r.body) {
+        cJSON *parsed = cJSON_Parse(r.body);
+        if (parsed) { *out = parsed; ok = true; }
+    }
+    http_response_free(&r);
+    return ok;
+}
+
+/* ---- REST endpoints ------------------------------------------------------ */
+static bool fetch_fingerprint(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/experiments", DISCORD_API_BASE);
+    char *hdrs[4];
+    int n = 0;
+    hdrs[n++] = g_super_hdr;
+    HttpResponse r;
+    if (!http_request("GET", url, NULL, (const char **)hdrs, n, &r)) return false;
+    if (r.body) {
+        cJSON *j = cJSON_Parse(r.body);
+        if (j) {
+            j_copy_str(j, "fingerprint", g_fingerprint, sizeof g_fingerprint);
+            int off = snprintf(g_fp_hdr, sizeof g_fp_hdr, "X-Fingerprint: ");
+            str_cpy(g_fp_hdr + off, sizeof g_fp_hdr - (size_t)off, g_fingerprint);
+            cJSON_Delete(j);
+        }
+    }
+    http_response_free(&r);
+    return g_fingerprint[0] != '\0';
+}
+
+static bool get_gateway_url(char *out, size_t out_sz) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/gateway", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j)) return false;
+    const char *u = j_get_str_path(j, "url", NULL);
+    if (!u) { cJSON_Delete(j); return false; }
+    snprintf(out, out_sz, "%s?v=10&encoding=json", u);
+    cJSON_Delete(j);
+    return true;
+}
+
+static bool get_me(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j)) return false;
+    j_copy_str(j, "id", g_app.user_id, sizeof g_app.user_id);
+    const char *global = j_get_str(j, "global_name");
+    j_copy_str(j, global ? "global_name" : "username", g_app.user_name,
+               sizeof g_app.user_name);
+    j_copy_str(j, "discriminator", g_app.user_discriminator,
+               sizeof g_app.user_discriminator);
+    char avatar[128];
+    j_copy_str(j, "avatar", avatar, sizeof avatar);
+    if (avatar[0])
+        snprintf(g_app.avatar_url, sizeof g_app.avatar_url,
+                 "%s/avatars/%s/%s.png?size=64", DISCORD_CDN_BASE,
+                 g_app.user_id, avatar);
+    cJSON_Delete(j);
+    return g_app.user_id[0] != '\0';
+}
+
+static void get_messages(const char *channel_id) {
+    if (!channel_id || !channel_id[0]) return;
+    char url[640];
+    snprintf(url, sizeof url, "%s/channels/%s/messages?limit=50",
+             DISCORD_API_BASE, channel_id);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j)) return;
+    if (!cJSON_IsArray(j)) { cJSON_Delete(j); return; }
+    /* API returns newest-first; add oldest-first so display order is correct. */
+    int arrlen = cJSON_GetArraySize(j);
+    for (int i = arrlen - 1; i >= 0; i--) {
+        cJSON *m = cJSON_GetArrayItem(j, i);
+        if (!cJSON_IsObject(m)) continue;
+        Message msg;
+        memset(&msg, 0, sizeof msg);
+        j_copy_str(m, "id", msg.id, sizeof msg.id);
+        j_copy_str(m, "content", msg.content, sizeof msg.content);
+        j_copy_str(m, "timestamp", msg.timestamp, sizeof msg.timestamp);
+        cJSON *author = cJSON_GetObjectItemCaseSensitive(m, "author");
+        if (author) {
+            j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
+            const char *an = j_get_str(author, "global_name");
+            j_copy_str(author, an ? "global_name" : "username", msg.author_name,
+                       sizeof msg.author_name);
+            msg.bot = j_get_bool(author, "bot", false);
+        }
+        if (msg.author_id[0] && strcmp(msg.author_id, g_app.user_id) == 0)
+            msg.is_self = true;
+        state_add_message(channel_id, &msg);
+    }
+    cJSON_Delete(j);
+}
+
+static void send_message(const char *channel_id, const char *content) {
+    if (!channel_id || !channel_id[0] || !content || !content[0]) return;
+    char url[640];
+    snprintf(url, sizeof url, "%s/channels/%s/messages", DISCORD_API_BASE,
+             channel_id);
+
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "content", content);
+    char *body_str = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+
+    char *hdrs[8];
+    int n = build_headers(hdrs, 8, true);
+    HttpResponse r;
+    http_request("POST", url, body_str, (const char **)hdrs, n, &r);
+    http_response_free(&r);
+    free(body_str);
+}
+
+/* ---- queue --------------------------------------------------------------- */
+static void enqueue(int type, const char *channel_id, const char *content) {
+    pthread_mutex_lock(&g_q_mutex);
+    int next = (g_q_tail + 1) % QMAX;
+    if (next == g_q_head) { /* full: drop */ pthread_mutex_unlock(&g_q_mutex); return; }
+    str_cpy(g_queue[g_q_tail].channel_id, sizeof g_queue[g_q_tail].channel_id,
+            channel_id ? channel_id : "");
+    if (content)
+        str_cpy(g_queue[g_q_tail].content, sizeof g_queue[g_q_tail].content, content);
+    else g_queue[g_q_tail].content[0] = '\0';
+    g_queue[g_q_tail].type = type;
+    g_q_tail = next;
+    pthread_mutex_unlock(&g_q_mutex);
+}
+
+static void process_queue(void) {
+    pthread_mutex_lock(&g_q_mutex);
+    while (g_q_head != g_q_tail) {
+        NetCmd cmd = g_queue[g_q_head];
+        g_q_head = (g_q_head + 1) % QMAX;
+        pthread_mutex_unlock(&g_q_mutex);
+        if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id);
+        else if (cmd.type == NETCMD_SEND) send_message(cmd.channel_id, cmd.content);
+        pthread_mutex_lock(&g_q_mutex);
+    }
+    pthread_mutex_unlock(&g_q_mutex);
+}
+
+void discord_fetch_messages(const char *channel_id) {
+    if (g_running) enqueue(NETCMD_FETCH, channel_id, NULL);
+}
+void discord_send_message(const char *channel_id, const char *content) {
+    if (g_running) enqueue(NETCMD_SEND, channel_id, content);
+}
+
+/* ---- gateway frame sending ---------------------------------------------- */
+static void ws_send_json(WsConnection *ws, cJSON *root) {
+    char *s = cJSON_PrintUnformatted(root);
+    if (s) { ws_send_text(ws, s); free(s); }
+}
+
+static void send_identify(WsConnection *ws) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "op", 2);
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddItemToObject(root, "d", d);
+    cJSON_AddStringToObject(d, "token", g_app.token);
+    cJSON_AddNumberToObject(d, "intents", (double)DISCORD_INTENTS);
+    cJSON *props = cJSON_CreateObject();
+    cJSON_AddItemToObject(d, "properties", props);
+    cJSON_AddStringToObject(props, "$os", "Linux");
+    cJSON_AddStringToObject(props, "$browser", "claycord");
+    cJSON_AddStringToObject(props, "$device", "claycord");
+    cJSON_AddStringToObject(props, "os", "Linux");
+    cJSON_AddStringToObject(props, "browser", "claycord");
+    cJSON_AddStringToObject(props, "device", "claycord");
+    cJSON *pres = cJSON_CreateObject();
+    cJSON_AddItemToObject(d, "presence", pres);
+    cJSON_AddStringToObject(pres, "status", "online");
+    cJSON_AddFalseToObject(pres, "afk");
+    ws_send_json(ws, root);
+    cJSON_Delete(root);
+}
+
+static void send_resume(WsConnection *ws, const char *session_id, long last_seq) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "op", 6);
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddItemToObject(root, "d", d);
+    cJSON_AddStringToObject(d, "token", g_app.token);
+    cJSON_AddStringToObject(d, "session_id", session_id);
+    if (last_seq < 0) cJSON_AddItemToObject(d, "seq", cJSON_CreateNull());
+    else cJSON_AddNumberToObject(d, "seq", (double)last_seq);
+    ws_send_json(ws, root);
+    cJSON_Delete(root);
+}
+
+static long long g_last_hb = 0;
+static long g_hb_interval = 0; /* set by HELLO, read by the loop */
+static void send_heartbeat(WsConnection *ws, long last_seq) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "op", 1);
+    if (last_seq < 0) cJSON_AddItemToObject(root, "d", cJSON_CreateNull());
+    else cJSON_AddNumberToObject(root, "d", (double)last_seq);
+    ws_send_json(ws, root);
+    cJSON_Delete(root);
+    g_last_hb = now_ms();
+}
+
+/* ---- gateway event handling --------------------------------------------- */
+enum { HM_NORMAL = 0, HM_HELLO = 1, HM_RECONNECT = 2 };
+
+static void add_channels_from_array(Guild *g, cJSON *channels) {
+    if (!channels || !cJSON_IsArray(channels)) return;
+    int n = cJSON_GetArraySize(channels);
+    for (int i = 0; i < n; i++) {
+        cJSON *c = cJSON_GetArrayItem(channels, i);
+        if (!cJSON_IsObject(c)) continue;
+        int type = j_get_int(c, "type", 0);
+        /* Show text + announcement channels; skip voice/category/forum here. */
+        if (type != 0 && type != 5 && type != 4) continue;
+        char id[32], name[USERNAME_MAX], topic[1024];
+        j_copy_str(c, "id", id, sizeof id);
+        const char *nm = j_get_str(c, "name");
+        str_cpy(name, sizeof name, nm ? nm : "(unnamed)");
+        j_copy_str(c, "topic", topic, sizeof topic);
+        state_add_channel(g, id, name, type, topic);
+    }
+}
+
+static void on_ready(cJSON *d, char **session_id) {
+    g_app.gateway_ready = true;
+    str_cpy(g_app.status_text, sizeof g_app.status_text, "Connected");
+    const char *sid = j_get_str(d, "session_id");
+    if (sid) { free(*session_id); *session_id = str_dup(sid); }
+
+    cJSON *user = cJSON_GetObjectItemCaseSensitive(d, "user");
+    if (user) {
+        j_copy_str(user, "id", g_app.user_id, sizeof g_app.user_id);
+        const char *gn = j_get_str(user, "global_name");
+        j_copy_str(user, gn ? "global_name" : "username", g_app.user_name,
+                   sizeof g_app.user_name);
+        j_copy_str(user, "discriminator", g_app.user_discriminator,
+                   sizeof g_app.user_discriminator);
+    }
+    /* Minimal guild list from READY (full data arrives via GUILD_CREATE). */
+    cJSON *guilds = cJSON_GetObjectItemCaseSensitive(d, "guilds");
+    if (cJSON_IsArray(guilds)) {
+        int n = cJSON_GetArraySize(guilds);
+        for (int i = 0; i < n; i++) {
+            cJSON *g = cJSON_GetArrayItem(guilds, i);
+            char id[32], name[USERNAME_MAX];
+            j_copy_str(g, "id", id, sizeof id);
+            j_copy_str(g, "name", name, sizeof name);
+            state_add_guild(id, name, false);
+        }
+    }
+    /* Direct messages. */
+    cJSON *pcs = cJSON_GetObjectItemCaseSensitive(d, "private_channels");
+    if (cJSON_IsArray(pcs) && cJSON_GetArraySize(pcs) > 0) {
+        Guild *dm = state_add_guild("__dm__", "Direct Messages", true);
+        int n = cJSON_GetArraySize(pcs);
+        for (int i = 0; i < n; i++) {
+            cJSON *pc = cJSON_GetArrayItem(pcs, i);
+            char id[32];
+            j_copy_str(pc, "id", id, sizeof id);
+            /* Use the first recipient's name as the DM title. */
+            char name[USERNAME_MAX] = "DM";
+            cJSON *recips = cJSON_GetObjectItemCaseSensitive(pc, "recipients");
+            if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
+                cJSON *r0 = cJSON_GetArrayItem(recips, 0);
+                const char *rn = j_get_str(r0, "global_name");
+                j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
+            }
+            state_add_channel(dm, id, name, 1, "");
+        }
+    }
+}
+
+static void on_guild_create(cJSON *d) {
+    char id[32], name[USERNAME_MAX];
+    j_copy_str(d, "id", id, sizeof id);
+    j_copy_str(d, "name", name, sizeof name);
+    if (!id[0]) return;
+    Guild *g = state_add_guild(id, name, false);
+    cJSON *channels = cJSON_GetObjectItemCaseSensitive(d, "channels");
+    add_channels_from_array(g, channels);
+    g_app.gateway_ready = true;
+}
+
+static void on_message_create(cJSON *d) {
+    if (!d) return;
+    char channel_id[32];
+    j_copy_str(d, "channel_id", channel_id, sizeof channel_id);
+    if (!channel_id[0]) return;
+    Message msg;
+    memset(&msg, 0, sizeof msg);
+    j_copy_str(d, "id", msg.id, sizeof msg.id);
+    j_copy_str(d, "content", msg.content, sizeof msg.content);
+    j_copy_str(d, "timestamp", msg.timestamp, sizeof msg.timestamp);
+    cJSON *author = cJSON_GetObjectItemCaseSensitive(d, "author");
+    if (author) {
+        j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
+        const char *an = j_get_str(author, "global_name");
+        j_copy_str(author, an ? "global_name" : "username", msg.author_name,
+                   sizeof msg.author_name);
+        msg.bot = j_get_bool(author, "bot", false);
+    }
+    if (msg.author_id[0] && strcmp(msg.author_id, g_app.user_id) == 0)
+        msg.is_self = true;
+    state_add_message(channel_id, &msg);
+}
+
+static int handle_dispatch(const char *t, cJSON *d, char **session_id) {
+    if (!t) return HM_NORMAL;
+    if (strcmp(t, "READY") == 0)               on_ready(d, session_id);
+    else if (strcmp(t, "GUILD_CREATE") == 0)    on_guild_create(d);
+    else if (strcmp(t, "MESSAGE_CREATE") == 0)  on_message_create(d);
+    /* Other events (PRESENCE, TYPING, etc.) are intentionally ignored. */
+    return HM_NORMAL;
+}
+
+static int handle_message(const char *json, char **session_id, long *last_seq,
+                          long *hb_interval, bool *resume) {
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return HM_NORMAL;
+    int op = j_get_int(root, "op", -1);
+    cJSON *s_item = cJSON_GetObjectItemCaseSensitive(root, "s");
+    if (cJSON_IsNumber(s_item)) *last_seq = (long)s_item->valuedouble;
+    const char *t = j_get_str(root, "t");
+    cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "d");
+    int result = HM_NORMAL;
+
+    switch (op) {
+        case 10: { /* HELLO */
+            *hb_interval = j_get_int(d, "heartbeat_interval", 0);
+            long long iv = (*hb_interval > 0) ? *hb_interval : 1;
+            g_last_hb = now_ms() - iv; /* fire first heartbeat immediately */
+            result = HM_HELLO;
+            break;
+        }
+        case 11: /* HEARTBEAT_ACK */ break;
+        case 9: { /* INVALID_SESSION */
+            bool can_resume = cJSON_IsTrue(d);
+            *resume = can_resume;
+            if (!can_resume) { free(*session_id); *session_id = NULL; }
+            result = HM_RECONNECT;
+            break;
+        }
+        case 7: /* RECONNECT */
+            *resume = true;
+            result = HM_RECONNECT;
+            break;
+        case 0: /* DISPATCH */
+            result = handle_dispatch(t, d, session_id);
+            break;
+        default: break;
+    }
+    cJSON_Delete(root);
+    return result;
+}
+
+/* ---- network thread ------------------------------------------------------ */
+static void *net_thread(void *arg) {
+    (void)arg;
+    http_global_init();
+    init_super();
+    fetch_fingerprint();
+
+    char gw_url[640];
+    if (!get_gateway_url(gw_url, sizeof gw_url)) {
+        str_cpy(g_app.error, sizeof g_app.error,
+                "Could not reach Discord gateway");
+        g_app.connecting = false;
+        g_running = false;
+        return NULL;
+    }
+
+    char *session_id = NULL;
+    bool resume = false;
+    long last_seq = -1;
+    g_running = true;
+
+    while (!g_stop) {
+        WsConnection *ws = ws_connect(gw_url);
+        if (!ws) { sleep(2); continue; }
+
+        /* Wait for HELLO before identifying. */
+        bool hello = false;
+        for (int tries = 0; tries < 100 && !hello && !g_stop; tries++) {
+            char *msg = NULL;
+            WsStatus st = ws_recv_message(ws, &msg, 200);
+            if (st == WS_OK && msg) {
+                long seq = last_seq;
+                if (handle_message(msg, &session_id, &seq, &g_hb_interval,
+                                  &resume) == HM_HELLO)
+                    hello = true;
+                last_seq = seq;
+                free(msg);
+            } else if (st == WS_CLOSED || st == WS_ERROR) {
+                break;
+            }
+        }
+        if (!hello) { ws_close(ws); sleep(1); continue; }
+
+        if (resume && session_id) send_resume(ws, session_id, last_seq);
+        else                      send_identify(ws);
+
+        bool inner_stop = false;
+        while (!g_stop && !inner_stop) {
+            process_queue();
+
+            char *msg = NULL;
+            WsStatus st = ws_recv_message(ws, &msg, 100);
+            long long now = now_ms();
+            if (st == WS_OK && msg) {
+                long seq = last_seq;
+                int r = handle_message(msg, &session_id, &seq, &g_hb_interval,
+                                      &resume);
+                last_seq = seq;
+                free(msg);
+                if (r == HM_RECONNECT) inner_stop = true;
+            } else if (st == WS_CLOSED || st == WS_ERROR) {
+                inner_stop = true;
+            }
+            /* Heartbeat. */
+            if (g_hb_interval > 0 && (now - g_last_hb) >= g_hb_interval)
+                send_heartbeat(ws, last_seq);
+        }
+        ws_close(ws);
+        if (g_stop) break;
+        sleep(1);
+    }
+    free(session_id);
+    g_running = false;
+    g_app.connecting = false;
+    return NULL;
+}
+
+/* ---- public API ---------------------------------------------------------- */
+bool discord_login_token(const char *token) {
+    if (!token || !token[0]) return false;
+    g_app.error[0] = '\0';
+    init_super();
+    set_auth(token);
+    state_clear();
+    g_app.connecting = true;
+    g_app.logged_in = false;
+    str_cpy(g_app.status_text, sizeof g_app.status_text, "Authenticating...");
+    if (!get_me()) {
+        str_cpy(g_app.error, sizeof g_app.error, "Invalid token");
+        g_app.connecting = false;
+        return false;
+    }
+    g_app.logged_in = true;
+    g_stop = false;
+    if (pthread_create(&g_thread, NULL, net_thread, NULL) != 0) {
+        str_cpy(g_app.error, sizeof g_app.error, "Failed to start network thread");
+        g_app.connecting = false;
+        return false;
+    }
+    return true;
+}
+
+bool discord_login_credentials(const char *email, const char *password,
+                              const char *mfa_code) {
+    g_app.error[0] = '\0';
+    init_super();
+    char url[512];
+    snprintf(url, sizeof url, "%s/auth/%s", DISCORD_API_BASE,
+             mfa_code ? "mfa/totp" : "login");
+
+    cJSON *body = cJSON_CreateObject();
+    if (mfa_code) {
+        cJSON_AddStringToObject(body, "code", mfa_code);
+        cJSON_AddStringToObject(body, "ticket", g_app.mfa_ticket);
+    } else {
+        cJSON_AddStringToObject(body, "email", email);
+        cJSON_AddStringToObject(body, "password", password);
+    }
+    char *body_str = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+
+    char *hdrs[4];
+    int n = 0;
+    hdrs[n++] = g_super_hdr;
+    if (g_fingerprint[0]) hdrs[n++] = g_fp_hdr;
+
+    HttpResponse r;
+    bool ok = http_request("POST", url, body_str, (const char **)hdrs, n, &r);
+    free(body_str);
+
+    bool success = false;
+    if (ok && r.body) {
+        cJSON *j = cJSON_Parse(r.body);
+        if (j) {
+            const char *tok = j_get_str(j, "token");
+            if (tok) {
+                success = discord_login_token(tok);
+            } else if (j_get_str(j, "ticket")) {
+                j_copy_str(j, "ticket", g_app.mfa_ticket, sizeof g_app.mfa_ticket);
+                g_app.needs_mfa = true;
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Two-factor authentication required");
+            } else if (j_get_str(j, "captcha_key")) {
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Captcha required - please use a token instead");
+            } else {
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Login failed (check email/password)");
+            }
+            cJSON_Delete(j);
+        }
+    } else {
+        str_cpy(g_app.error, sizeof g_app.error, "Login request failed");
+    }
+    http_response_free(&r);
+    return success;
+}
+
+void discord_shutdown(void) {
+    g_stop = true;
+    /* Give the thread a moment; we do not strictly need to join at exit. */
+    struct timespec ts = {0, 50000000};
+    nanosleep(&ts, NULL);
+    g_running = false;
+}
+
+bool discord_running(void) { return g_running; }
