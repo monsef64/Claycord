@@ -72,21 +72,24 @@ jobs:
           set -euo pipefail
           raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
           echo "Downloading $raylib_url"
-          if ! curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url" 2>&1 | tee /tmp/curl.log; then
-            echo "::error::curl failed to download $raylib_url"
-            tail -20 /tmp/curl.log | while IFS= read -r line; do echo "::error::$line"; done
-            exit 1
-          fi
+          curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url"
           ls -l raylib.tar.gz
-          file raylib.tar.gz 2>/dev/null || true
           if ! tar xzf raylib.tar.gz; then
             echo "::error::tar xzf failed on raylib.tar.gz"
-            echo "::error::file type: $(file raylib.tar.gz 2>/dev/null || echo unknown)"
-            echo "::error::first bytes:"
-            head -c 300 raylib.tar.gz | cat -v | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::size=$(wc -c < raylib.tar.gz) bytes"
+            if command -v file >/dev/null 2>&1; then
+              file raylib.tar.gz | while IFS= read -r l; do echo "::error::$l"; done
+            fi
+            od -An -c raylib.tar.gz | head -4 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           fi
-          raylib_dir=$(tar tzf raylib.tar.gz | head -1 | cut -d/ -f1)
+          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
+          raylib_dir="$(find . -maxdepth 1 -type d -name 'raylib-*' | head -n1)"
+          if [ -z "$raylib_dir" ] || [ ! -f "$raylib_dir/lib/libraylib.a" ]; then
+            echo "::error::could not locate extracted raylib dir with lib/libraylib.a"
+            echo "::error::top-level dirs: $(find . -maxdepth 1 -type d | tr '\n' ' ')"
+            exit 1
+          fi
           echo "raylib_dir=$raylib_dir"
           echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
           ls -R "$raylib_dir"
