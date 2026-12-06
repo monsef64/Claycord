@@ -42,7 +42,7 @@ jobs:
             libgl1-mesa-dev libopengl-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
             libxi-dev libxext-dev libxfixes-dev libwayland-dev libwayland-bin \
-            libxkbcommon-dev
+            libxkbcommon-dev libatomic-dev
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
@@ -53,7 +53,8 @@ jobs:
               libgl1-mesa-dev:i386 libopengl-dev:i386 \
               libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
               libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
-              libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386
+              libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386 \
+              libatomic-dev:i386
           fi
 
       - name: Clone raylib
@@ -70,6 +71,8 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_EXAMPLES=OFF \
             -DUSE_EXTERNAL_GLFW=OFF \
+            -DGLFW_BUILD_X11=ON \
+            -DGLFW_BUILD_WAYLAND=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
             ${{ matrix.bits == '32' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
 
@@ -123,7 +126,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.msystem }}
-          release: true
+          path-type: minimal
           update: true
           suppress-deprecation-warnings: "msystem-mingw64 msystem-mingw32"
           install: |

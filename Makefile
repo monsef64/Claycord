@@ -15,7 +15,9 @@
 # on every platform. Set RAYLIB_PREFIX to point pkg-config at a raylib
 # installed in a non-standard location (used by CI).
 
-CC      ?= cc
+# gcc is used instead of cc: it is guaranteed present in both the Linux
+# build environments and the MSYS2 MinGW toolchains used by CI.
+CC      ?= gcc
 # _DEFAULT_SOURCE exposes POSIX APIs (setenv, nanosleep, ...) under strict -std=c11
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -g -D_DEFAULT_SOURCE
 
@@ -33,10 +35,11 @@ ifneq ($(RAYLIB_PREFIX),)
   export PKG_CONFIG_PATH := $(RAYLIB_PREFIX)/lib/pkgconfig:$(PKG_CONFIG_PATH)
 endif
 
-# --static pulls in raylib's private/transitive libs (X11, OpenGL, ...)
-# which are required to link against the static raylib.
+# raylib is resolved through pkg-config for the include paths and the -lraylib
+# flag. Set RAYLIB_PREFIX to point pkg-config at a raylib installed in a
+# non-standard location (used by CI).
 RAYLIB_CFLAGS := $(shell pkg-config --cflags --static raylib 2>/dev/null)
-RAYLIB_LIBS   := $(shell pkg-config --libs   --static raylib 2>/dev/null)
+RAYLIB_LIBS   := $(shell pkg-config --libs   raylib 2>/dev/null)
 
 CPPFLAGS += $(RAYLIB_CFLAGS) -Ivendor -Ivendor/cjson -Isrc -Isrc/net
 LDLIBS   += $(RAYLIB_LIBS) -lssl -lcrypto -lpthread -lm
@@ -46,6 +49,14 @@ LDLIBS   += $(RAYLIB_LIBS) -lssl -lcrypto -lpthread -lm
 UNAME := $(shell uname 2>/dev/null || echo Windows)
 ifneq (,$(findstring MINGW,$(UNAME)))
   LDLIBS += -lws2_32 -lcrypt32 -lgdi32 -lwinmm -lopengl32 -ladvapi32
+else ifeq ($(UNAME),Linux)
+  # When raylib is built static with its *bundled* GLFW (USE_EXTERNAL_GLFW=OFF),
+  # the installed raylib.pc has an empty Libs.private: the bundled GLFW objects
+  # are linked into libraylib.a but their X11/GL/pthread dependencies are not
+  # exported through pkg-config. Link them explicitly so the final executable
+  # resolves every symbol. (With a shared/system raylib these are harmless.)
+  LDLIBS += -lGL -ldl -latomic \
+            -lX11 -lXrandr -lXcursor -lXinerama -lXi -lXfixes -lXext
 endif
 
 SRC := \
