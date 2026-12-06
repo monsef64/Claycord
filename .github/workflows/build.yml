@@ -69,9 +69,19 @@ jobs:
 
       - name: Download prebuilt raylib (${{ matrix.label }})
         run: |
+          set -euo pipefail
           raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
           echo "Downloading $raylib_url"
-          curl -sSL -o raylib.tar.gz "$raylib_url"
+          if ! curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url" 2>&1 | tee /tmp/curl.log; then
+            echo "::error::curl failed to download $raylib_url"
+            tail -20 /tmp/curl.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          ls -l raylib.tar.gz
+          if [ ! -s raylib.tar.gz ]; then
+            echo "::error::raylib.tar.gz is empty after download"
+            exit 1
+          fi
           # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
           tar xzf raylib.tar.gz
           raylib_dir=$(tar tzf raylib.tar.gz | head -1 | cut -d/ -f1)
