@@ -39,6 +39,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config \
             libssl-dev \
+            libgl1-mesa-dev libopengl-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
             libxi-dev libxext-dev libxfixes-dev libwayland-dev libwayland-bin \
             libxkbcommon-dev
@@ -49,6 +50,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends \
               gcc-multilib g++-multilib \
               libssl-dev:i386 \
+              libgl1-mesa-dev:i386 libopengl-dev:i386 \
               libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
               libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
               libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386
@@ -103,8 +105,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, label: windows-64, bits: '64', ext: '.exe' }
-          - { arch: i686,   label: windows-32, bits: '32', ext: '.exe' }
+          - { arch: x86_64, msystem: mingw64, label: windows-64, bits: '64', ext: '.exe' }
+          - { arch: i686,   msystem: mingw32, label: windows-32, bits: '32', ext: '.exe' }
 
     steps:
       - uses: actions/checkout@v4
@@ -112,10 +114,12 @@ jobs:
       - name: Set up MSYS2
         uses: msys2/setup-msys2@v2
         with:
-          architecture: ${{ matrix.arch }}
+          msystem: ${{ matrix.msystem }}
           release: true
           update: true
+          suppress-deprecation-warnings: true
           install: |
+            git
             mingw-w64-${{ matrix.arch }}-toolchain
             mingw-w64-${{ matrix.arch }}-cmake
             mingw-w64-${{ matrix.arch }}-make
