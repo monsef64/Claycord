@@ -125,7 +125,7 @@ jobs:
           msystem: ${{ matrix.msystem }}
           release: true
           update: true
-          suppress-deprecation-warnings: [msystem-mingw64, msystem-mingw32]
+          suppress-deprecation-warnings: "msystem-mingw64 msystem-mingw32"
           install: |
             git
             mingw-w64-${{ matrix.arch }}-toolchain
