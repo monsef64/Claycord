@@ -37,24 +37,34 @@ jobs:
 
       - name: Install Linux build deps
         run: |
+          set -o pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libssl-dev \
-            libgl1-mesa-dev libopengl-dev \
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
-            libxi-dev libxext-dev libxfixes-dev libatomic-dev
+          pkgs=(
+            build-essential pkg-config
+            libssl-dev
+            libgl1-mesa-dev libopengl-dev
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev
+            libxi-dev libxext-dev libxfixes-dev
+          )
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends \
-              gcc-multilib g++-multilib \
-              libssl-dev:i386 \
-              libgl1-mesa-dev:i386 libopengl-dev:i386 \
-              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
-              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
-              libxfixes-dev:i386 libatomic-dev:i386
+            pkgs+=(
+              gcc-multilib g++-multilib
+              libssl-dev:i386
+              libgl1-mesa-dev:i386 libopengl-dev:i386
+              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386
+              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386
+              libxfixes-dev:i386
+            )
+          fi
+          if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
+            # Surface the apt error as a readable annotation (raw logs are not fetchable).
+            grep -E "^E:|Unable to locate|not be installed|conflict|held back" /tmp/apt-install.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
           fi
 
       - name: Download prebuilt raylib (${{ matrix.label }})
