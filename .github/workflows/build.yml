@@ -82,10 +82,18 @@ jobs:
         run: |
           export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
           make clean
+          set -o pipefail
           # Linux 32-bit target: raylib was built with -m32, so Claycord must too.
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/raylib-install"
+            RAYLIB_PREFIX="$PWD/raylib-install" 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+
+      - name: Upload build log (Linux)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-build-log-${{ matrix.label }}
+          path: claycord-build.log
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -117,7 +125,7 @@ jobs:
           msystem: ${{ matrix.msystem }}
           release: true
           update: true
-          suppress-deprecation-warnings: true
+          suppress-deprecation-warnings: [msystem-mingw64, msystem-mingw32]
           install: |
             git
             mingw-w64-${{ matrix.arch }}-toolchain
@@ -151,8 +159,16 @@ jobs:
         run: |
           export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
           make clean
-          make RAYLIB_PREFIX="$PWD/raylib-install"
+          set -o pipefail
+          make RAYLIB_PREFIX="$PWD/raylib-install" 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+
+      - name: Upload build log (Windows)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-build-log-${{ matrix.label }}
+          path: claycord-build.log
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

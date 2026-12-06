@@ -33,8 +33,10 @@ ifneq ($(RAYLIB_PREFIX),)
   export PKG_CONFIG_PATH := $(RAYLIB_PREFIX)/lib/pkgconfig:$(PKG_CONFIG_PATH)
 endif
 
-RAYLIB_CFLAGS := $(shell pkg-config --cflags raylib 2>/dev/null)
-RAYLIB_LIBS   := $(shell pkg-config --libs   raylib 2>/dev/null)
+# --static pulls in raylib's private/transitive libs (X11, OpenGL, ...)
+# which are required to link against the static raylib.
+RAYLIB_CFLAGS := $(shell pkg-config --cflags --static raylib 2>/dev/null)
+RAYLIB_LIBS   := $(shell pkg-config --libs   --static raylib 2>/dev/null)
 
 CPPFLAGS += $(RAYLIB_CFLAGS) -Ivendor -Ivendor/cjson -Isrc -Isrc/net
 LDLIBS   += $(RAYLIB_LIBS) -lssl -lcrypto -lpthread -lm
