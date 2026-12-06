@@ -1,0 +1,154 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RAYLIB_VERSION: '6.2'
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  arch: x86_64, label: linux-64,    bits: '64', ext: '' }
+          - { os: ubuntu-latest,  arch: i686,   label: linux-32,    bits: '32', ext: '' }
+          - { os: windows-latest, arch: x86_64, label: windows-64,   bits: '64', ext: '.exe' }
+          - { os: windows-latest, arch: i686,   label: windows-32,   bits: '32', ext: '.exe' }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------- Linux
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libssl-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxi-dev libxext-dev libxfixes-dev libwayland-dev libwayland-bin \
+            libxkbcommon-dev
+          # 32-bit builds need the multilib toolchain + i386 dev headers.
+          if [ "${{ matrix.bits }}" = "32" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              gcc-multilib g++-multilib \
+              libssl-dev:i386 \
+              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
+              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
+              libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386
+          fi
+
+      # ------------------------------------------------------------- Windows
+      - name: Set up MSYS2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          architecture: ${{ matrix.arch }}
+          release: true
+          update: true
+          install: |
+            mingw-w64-${{ matrix.arch }}-toolchain
+            mingw-w64-${{ matrix.arch }}-cmake
+            mingw-w64-${{ matrix.arch }}-make
+            mingw-w64-${{ matrix.arch }}-openssl
+            mingw-w64-${{ matrix.arch }}-pkgconf
+
+      # --------------------------------------------------------- Build raylib
+      - name: Clone raylib
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
+            https://github.com/raysan5/raylib.git raylib
+
+      - name: Configure raylib (software renderer, static)
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          cmake -S raylib -B raylib/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLATFORM=Desktop \
+            -DOPENGL_VERSION=Software \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DUSE_EXTERNAL_GLFW=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
+            ${{ matrix.bits == '32' && runner.os == 'Linux' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
+
+      - name: Build + install raylib
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          cmake --build raylib/build -j"$(nproc 2>/dev/null || echo 4)"
+          cmake --install raylib/build
+
+      # -------------------------------------------------------- Build Claycord
+      - name: Build Claycord
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
+          make clean
+          # Linux 32-bit target: the raylib was built with -m32, so Claycord
+          # must be too. Windows 32-bit uses the native i686 MinGW toolchain.
+          ${{ matrix.bits == '32' && runner.os == 'Linux' && 'make M32=1' || 'make' }} \
+            RAYLIB_PREFIX="$PWD/raylib-install"
+          # Stable, release-style artifact names.
+          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-${{ matrix.label }}
+          path: claycord-${{ matrix.label }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- Release
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+
+      - name: Collect release assets
+        run: |
+          set -e
+          mkdir -p release
+          for d in release/claycord-*; do
+            [ -d "$d" ] && cp "$d"/* release/ 2>/dev/null || true
+          done
+          ls -la release/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/claycord-linux-64
+            release/claycord-linux-32
+            release/claycord-windows-64.exe
+            release/claycord-windows-32.exe
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
