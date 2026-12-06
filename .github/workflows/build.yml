@@ -78,12 +78,14 @@ jobs:
             exit 1
           fi
           ls -l raylib.tar.gz
-          if [ ! -s raylib.tar.gz ]; then
-            echo "::error::raylib.tar.gz is empty after download"
+          file raylib.tar.gz 2>/dev/null || true
+          if ! tar xzf raylib.tar.gz; then
+            echo "::error::tar xzf failed on raylib.tar.gz"
+            echo "::error::file type: $(file raylib.tar.gz 2>/dev/null || echo unknown)"
+            echo "::error::first bytes:"
+            head -c 300 raylib.tar.gz | cat -v | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
-          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
-          tar xzf raylib.tar.gz
           raylib_dir=$(tar tzf raylib.tar.gz | head -1 | cut -d/ -f1)
           echo "raylib_dir=$raylib_dir"
           echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
