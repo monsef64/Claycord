@@ -69,24 +69,24 @@ under a mutex.
 
 ## Continuous Integration & Releases
 
-`.github/workflows/build.yml` builds **four** targets on every push / PR and
-produces a GitHub Release on version tags (`v*`):
+`.github/workflows/build.yml` builds **two** Linux targets on every push / PR
+and produces a GitHub Release on version tags (`v*`):
 
 | Target | Runner | Renderer |
 | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | raylib software renderer (static) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | raylib software renderer (static) |
-| Windows 64-bit | `windows-latest` (MSYS2 / MinGW) | raylib software renderer (static) |
-| Windows 32-bit | `windows-latest` (MSYS2 / MinGW i686) | raylib software renderer (static) |
+| Linux 64-bit | `ubuntu-latest` | raylib (static) |
+| Linux 32-bit | `ubuntu-latest` (multilib) | raylib (static) |
 
 Each job:
 
-1. Clones and builds **raylib** from source with the **software renderer**
-   (`-DOPENGL_VERSION=Software`) as a **static** library (`-DBUILD_SHARED_LIBS=OFF`).
-2. Builds Claycord against it via `pkg-config`, then uploads the binary as a
-   release artifact.
-3. On a `v*` tag push, a final job gathers all four binaries and attaches them
-   to a GitHub Release.
+1. Downloads the official **prebuilt static raylib** release tarball for the
+   matching architecture (`raylib-<ver>_linux_amd64.tar.gz` /
+   `raylib-<ver>_linux_i386.tar.gz`) — no raylib source build needed. The
+   prebuilt lib ships with bundled GLFW (X11 backend) compiled in.
+2. Builds Claycord against it via `make RAYLIB_PREFIX=<raylib dir>`, then
+   uploads the binary as a release artifact.
+3. On a `v*` tag push, a final job gathers both binaries and attaches them to
+   a GitHub Release.
 
 To cut a release, push a tag:
 
@@ -95,6 +95,5 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The workflow then builds all four targets and publishes a release with
-`claycord-linux-64`, `claycord-linux-32`, `claycord-windows-64.exe` and
-`claycord-windows-32.exe`.
+The workflow then builds both targets and publishes a release with
+`claycord-linux-64` and `claycord-linux-32`.

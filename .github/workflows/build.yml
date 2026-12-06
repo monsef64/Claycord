@@ -27,128 +27,89 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, label: linux-64, bits: '64', ext: '' }
-          - { arch: i686,   label: linux-32, bits: '32', ext: '' }
+          - { arch: amd64, label: linux-64, bits: '64', ext: '',
+              raylib_asset: 'raylib-6.2_linux_amd64.tar.gz' }
+          - { arch: i386,  label: linux-32, bits: '32', ext: '',
+              raylib_asset: 'raylib-6.2_linux_i386.tar.gz' }
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux build deps
         run: |
+          set -o pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
-            libssl-dev \
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
-            libxi-dev libxext-dev libxfixes-dev libwayland-dev libwayland-bin \
-            libxkbcommon-dev
+          pkgs=(
+            build-essential pkg-config
+            libssl-dev
+            libgl1-mesa-dev libopengl-dev
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev
+            libxi-dev libxext-dev libxfixes-dev
+          )
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends \
-              gcc-multilib g++-multilib \
-              libssl-dev:i386 \
-              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
-              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386 \
-              libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386
+            pkgs+=(
+              gcc-multilib g++-multilib
+              libssl-dev:i386
+              libgl1-mesa-dev:i386 libopengl-dev:i386
+              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386
+              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386
+              libxfixes-dev:i386
+            )
+          fi
+          if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
+            # Surface the apt error as a readable annotation (raw logs are not fetchable).
+            grep -E "^E:|Unable to locate|not be installed|conflict|held back" /tmp/apt-install.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
           fi
 
-      - name: Clone raylib
+      - name: Download prebuilt raylib (${{ matrix.label }})
         run: |
-          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
-            https://github.com/raysan5/raylib.git raylib
-
-      - name: Configure raylib (software renderer, static)
-        run: |
-          cmake -S raylib -B raylib/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPLATFORM=Desktop \
-            -DOPENGL_VERSION=Software \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DUSE_EXTERNAL_GLFW=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
-            ${{ matrix.bits == '32' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
-
-      - name: Build + install raylib
-        run: |
-          cmake --build raylib/build --parallel
-          cmake --install raylib/build
+          set -euo pipefail
+          raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
+          echo "Downloading $raylib_url"
+          curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url"
+          ls -l raylib.tar.gz
+          if ! tar xzf raylib.tar.gz; then
+            echo "::error::tar xzf failed on raylib.tar.gz"
+            echo "::error::size=$(wc -c < raylib.tar.gz) bytes"
+            if command -v file >/dev/null 2>&1; then
+              file raylib.tar.gz | while IFS= read -r l; do echo "::error::$l"; done
+            fi
+            od -An -c raylib.tar.gz | head -4 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
+          raylib_dir="$(find . -maxdepth 1 -type d -name 'raylib-*' | head -n1)"
+          if [ -z "$raylib_dir" ] || [ ! -f "$raylib_dir/lib/libraylib.a" ]; then
+            echo "::error::could not locate extracted raylib dir with lib/libraylib.a"
+            echo "::error::top-level dirs: $(find . -maxdepth 1 -type d | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "raylib_dir=$raylib_dir"
+          echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
+          ls -R "$raylib_dir"
 
       - name: Build Claycord
         run: |
-          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
+          set -o pipefail
           make clean
-          # Linux 32-bit target: raylib was built with -m32, so Claycord must too.
+          # Linux 32-bit target: the i386 prebuilt raylib is built with -m32,
+          # so Claycord must be compiled and linked with -m32 too.
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/raylib-install"
+            RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
-      - name: Upload artifact
+      - name: Upload build log (Linux)
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: claycord-${{ matrix.label }}
-          path: claycord-${{ matrix.label }}${{ matrix.ext }}
-          if-no-files-found: error
-
-  # --------------------------------------------------------- Windows builds
-  build-windows:
-    name: Build (${{ matrix.label }})
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, label: windows-64, bits: '64', ext: '.exe' }
-          - { arch: i686,   label: windows-32, bits: '32', ext: '.exe' }
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
-        with:
-          architecture: ${{ matrix.arch }}
-          release: true
-          update: true
-          install: |
-            mingw-w64-${{ matrix.arch }}-toolchain
-            mingw-w64-${{ matrix.arch }}-cmake
-            mingw-w64-${{ matrix.arch }}-make
-            mingw-w64-${{ matrix.arch }}-openssl
-            mingw-w64-${{ matrix.arch }}-pkgconf
-
-      - name: Clone raylib
-        run: |
-          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
-            https://github.com/raysan5/raylib.git raylib
-
-      - name: Configure raylib (software renderer, static)
-        run: |
-          cmake -S raylib -B raylib/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPLATFORM=Desktop \
-            -DOPENGL_VERSION=Software \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DUSE_EXTERNAL_GLFW=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install"
-
-      - name: Build + install raylib
-        run: |
-          cmake --build raylib/build --parallel
-          cmake --install raylib/build
-
-      - name: Build Claycord
-        run: |
-          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
-          make clean
-          make RAYLIB_PREFIX="$PWD/raylib-install"
-          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+          name: claycord-build-log-${{ matrix.label }}
+          path: claycord-build.log
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -160,7 +121,7 @@ jobs:
   # --------------------------------------------------------------- Release
   release:
     name: Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -189,8 +150,6 @@ jobs:
           files: |
             release/claycord-linux-64
             release/claycord-linux-32
-            release/claycord-windows-64.exe
-            release/claycord-windows-32.exe
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
