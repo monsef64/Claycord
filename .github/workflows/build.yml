@@ -16,24 +16,24 @@ env:
   RAYLIB_VERSION: '6.2'
 
 jobs:
-  build:
+  # ----------------------------------------------------------- Linux builds
+  build-linux:
     name: Build (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  arch: x86_64, label: linux-64,    bits: '64', ext: '' }
-          - { os: ubuntu-latest,  arch: i686,   label: linux-32,    bits: '32', ext: '' }
-          - { os: windows-latest, arch: x86_64, label: windows-64,   bits: '64', ext: '.exe' }
-          - { os: windows-latest, arch: i686,   label: windows-32,   bits: '32', ext: '.exe' }
+          - { arch: x86_64, label: linux-64, bits: '64', ext: '' }
+          - { arch: i686,   label: linux-32, bits: '32', ext: '' }
 
     steps:
       - uses: actions/checkout@v4
 
-      # ---------------------------------------------------------------- Linux
       - name: Install Linux build deps
-        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -54,9 +54,62 @@ jobs:
               libxfixes-dev:i386 libwayland-dev:i386 libxkbcommon-dev:i386
           fi
 
-      # ------------------------------------------------------------- Windows
+      - name: Clone raylib
+        run: |
+          git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
+            https://github.com/raysan5/raylib.git raylib
+
+      - name: Configure raylib (software renderer, static)
+        run: |
+          cmake -S raylib -B raylib/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLATFORM=Desktop \
+            -DOPENGL_VERSION=Software \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DUSE_EXTERNAL_GLFW=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
+            ${{ matrix.bits == '32' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
+
+      - name: Build + install raylib
+        run: |
+          cmake --build raylib/build --parallel
+          cmake --install raylib/build
+
+      - name: Build Claycord
+        run: |
+          export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
+          make clean
+          # Linux 32-bit target: raylib was built with -m32, so Claycord must too.
+          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
+            RAYLIB_PREFIX="$PWD/raylib-install"
+          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-${{ matrix.label }}
+          path: claycord-${{ matrix.label }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  # --------------------------------------------------------- Windows builds
+  build-windows:
+    name: Build (${{ matrix.label }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, label: windows-64, bits: '64', ext: '.exe' }
+          - { arch: i686,   label: windows-32, bits: '32', ext: '.exe' }
+
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Set up MSYS2
-        if: matrix.os == 'windows-latest'
         uses: msys2/setup-msys2@v2
         with:
           architecture: ${{ matrix.arch }}
@@ -69,15 +122,12 @@ jobs:
             mingw-w64-${{ matrix.arch }}-openssl
             mingw-w64-${{ matrix.arch }}-pkgconf
 
-      # --------------------------------------------------------- Build raylib
       - name: Clone raylib
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
         run: |
           git clone --depth 1 --branch ${{ env.RAYLIB_VERSION }} \
             https://github.com/raysan5/raylib.git raylib
 
       - name: Configure raylib (software renderer, static)
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
         run: |
           cmake -S raylib -B raylib/build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -86,26 +136,18 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_EXAMPLES=OFF \
             -DUSE_EXTERNAL_GLFW=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install" \
-            ${{ matrix.bits == '32' && matrix.os == 'ubuntu-latest' && '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32' || '' }}
+            -DCMAKE_INSTALL_PREFIX="$PWD/raylib-install"
 
       - name: Build + install raylib
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
         run: |
-          cmake --build raylib/build -j"$(nproc 2>/dev/null || echo 4)"
+          cmake --build raylib/build --parallel
           cmake --install raylib/build
 
-      # -------------------------------------------------------- Build Claycord
       - name: Build Claycord
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
         run: |
           export PKG_CONFIG_PATH="$PWD/raylib-install/lib/pkgconfig:$PKG_CONFIG_PATH"
           make clean
-          # Linux 32-bit target: the raylib was built with -m32, so Claycord
-          # must be too. Windows 32-bit uses the native i686 MinGW toolchain.
-          ${{ matrix.bits == '32' && matrix.os == 'ubuntu-latest' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/raylib-install"
-          # Stable, release-style artifact names.
+          make RAYLIB_PREFIX="$PWD/raylib-install"
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
       - name: Upload artifact
@@ -118,7 +160,7 @@ jobs:
   # --------------------------------------------------------------- Release
   release:
     name: Release
-    needs: build
+    needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
