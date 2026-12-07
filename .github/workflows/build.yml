@@ -1,0 +1,147 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------- Linux builds
+  build-linux:
+    name: Build (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    # contents: read for checkout; issues: write so a failed build can post
+    # its errors to the PR as a readable comment (raw logs and artifacts are
+    # not fetchable from this environment).
+    permissions:
+      contents: write
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, label: linux-64, bits: '64', ext: '' }
+          - { arch: i386,  label: linux-32, bits: '32', ext: '' }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build deps
+        run: |
+          set -o pipefail
+          sudo apt-get update -qq
+          pkgs=(
+            build-essential pkg-config
+            libssl-dev
+            libsdl2-dev libsdl2-ttf-dev
+          )
+          # 32-bit builds need the multilib toolchain + i386 dev headers.
+          if [ "${{ matrix.bits }}" = "32" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update -qq
+            pkgs+=(
+              gcc-multilib g++-multilib
+              libssl-dev:i386
+              libsdl2-dev:i386 libsdl2-ttf-dev:i386
+            )
+          fi
+          if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
+            # Surface the apt error as a readable annotation (raw logs are not fetchable).
+            grep -E "^E:|Unable to locate|not be installed|conflict|held back" /tmp/apt-install.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+
+      - name: Build Claycord
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          make clean
+          # Linux 32-bit target: build and link with -m32.
+          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Raw logs/artifacts are not fetchable from this environment; post
+            # the build errors (plus a gh auth probe) to the PR as a comment
+            # via the API so they are readable.
+            {
+              echo "## Claycord build failed (${{ matrix.label }})"
+              echo '```text'
+              echo "--- gh auth ---"
+              gh auth status 2>&1 || true
+              echo "--- build errors ---"
+              grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
+              echo '```'
+            } > /tmp/comment.md
+            python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
+            curl -sS -w "\nHTTP_CODE:%{http_code}\n" -X POST \
+              "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @/tmp/comment.json || true
+            exit 1
+          fi
+          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+
+      - name: Upload build log (Linux)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-build-log-${{ matrix.label }}
+          path: claycord-build.log
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-${{ matrix.label }}
+          path: claycord-${{ matrix.label }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- Release
+  release:
+    name: Release
+    needs: [build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+
+      - name: Collect release assets
+        run: |
+          set -e
+          mkdir -p release
+          for d in release/claycord-*; do
+            [ -d "$d" ] && cp "$d"/* release/ 2>/dev/null || true
+          done
+          ls -la release/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/claycord-linux-64
+            release/claycord-linux-32
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

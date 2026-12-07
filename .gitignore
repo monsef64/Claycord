@@ -1,0 +1,14 @@
+# Build artifacts
+*.o
+claycord
+claycord-*
+claycord-*.exe
+
+# Local build dirs
+build/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,357 @@
+/*
+ * websocket.c - RFC 6455 client implementation (see websocket.h).
+ */
+#include "websocket.h"
+#include "util.h"
+#include "config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <sys/select.h>
+#include <openssl/ssl.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+
+#define WS_GUID WS_HANDSHAKE_GUID
+
+static WsConnection *ws_alloc(void) {
+    WsConnection *ws = calloc(1, sizeof(*ws));
+    if (!ws) return NULL;
+    ws->rbuf_cap = 65536;
+    ws->rbuf = malloc(ws->rbuf_cap);
+    if (!ws->rbuf) { free(ws); return NULL; }
+    return ws;
+}
+
+static void ws_consume(WsConnection *ws, size_t n) {
+    if (n >= ws->rbuf_len) { ws->rbuf_len = 0; return; }
+    memmove(ws->rbuf, ws->rbuf + n, ws->rbuf_len - n);
+    ws->rbuf_len -= n;
+}
+
+static bool ws_ensure_rbuf(WsConnection *ws, size_t need) {
+    if (need <= ws->rbuf_cap) return true;
+    size_t ncap = ws->rbuf_cap;
+    while (ncap < need) ncap *= 2;
+    unsigned char *nb = realloc(ws->rbuf, ncap);
+    if (!nb) return false;
+    ws->rbuf = nb;
+    ws->rbuf_cap = ncap;
+    return true;
+}
+
+WsConnection *ws_connect(const char *wss_url) {
+    char host[256], path[2048];
+    int port;
+    bool tls;
+    if (!url_parse(wss_url, host, sizeof host, &port, path, sizeof path, &tls) || !tls) {
+        fprintf(stderr, "[ws] invalid wss url: %s\n", wss_url);
+        return NULL;
+    }
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return NULL;
+    SSL_CTX_set_default_verify_paths(ctx);
+    if (getenv("CLAYCORD_INSECURE")) SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+
+    BIO *bio = BIO_new_ssl_connect(ctx);
+    if (!bio) { SSL_CTX_free(ctx); return NULL; }
+    char conn[320];
+    snprintf(conn, sizeof conn, "%s:%d", host, port);
+    BIO_set_conn_hostname(bio, conn);
+
+    SSL *ssl = NULL;
+    BIO_get_ssl(bio, &ssl);
+    if (!ssl) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+    SSL_set_tlsext_host_name(ssl, host);
+
+    int fd = -1;
+    BIO_get_fd(bio, &fd);
+
+    if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+        fprintf(stderr, "[ws] TLS connect/handshake to %s failed\n", conn);
+        BIO_free_all(bio); SSL_CTX_free(ctx);
+        return NULL;
+    }
+
+    /* Generate Sec-WebSocket-Key (16 random bytes, base64). */
+    unsigned char key[16];
+    rand_bytes(key, sizeof key);
+    char key_b64[32];
+    base64_encode(key, sizeof key, key_b64);
+
+    char req[1024];
+    int n = snprintf(req, sizeof req,
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: %s\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "User-Agent: Claycord/%s\r\n"
+        "\r\n",
+        path, host, key_b64, CLAYCORD_VERSION);
+    if (BIO_write(bio, req, n) <= 0) {
+        BIO_free_all(bio); SSL_CTX_free(ctx);
+        return NULL;
+    }
+
+    /* Read the handshake response headers. */
+    size_t hcap = 8192, hlen = 0;
+    char *hdr = malloc(hcap);
+    bool done = false;
+    while (!done) {
+        if (hlen + 1024 > hcap) { hcap *= 2; char *nh = realloc(hdr, hcap); if(!nh){free(hdr);BIO_free_all(bio);SSL_CTX_free(ctx);return NULL;} hdr = nh; }
+        int r = BIO_read(bio, hdr + hlen, 1024);
+        if (r <= 0) { if (BIO_should_retry(bio)) continue; break; }
+        hlen += r;
+        if (hlen >= 4 && memmem_portable(hdr, hlen, "\r\n\r\n", 4)) done = true;
+    }
+    hdr[hlen] = '\0';
+
+    bool ok = false;
+    if (strncasecmp(hdr, "HTTP/1.1 101", 12) == 0 ||
+        strncasecmp(hdr, "HTTP/1.0 101", 12) == 0) {
+        const char *acc = strcasestr_portable(hdr, "\r\nSec-WebSocket-Accept:");
+        if (acc) {
+            char *v = acc + strlen("\r\nSec-WebSocket-Accept:");
+            while (*v == ' ') v++;
+            char server_accept[128];
+            int i = 0;
+            while (*v && *v != '\r' && *v != '\n' && i < 127) server_accept[i++] = *v++;
+            server_accept[i] = '\0';
+
+            /* Expected = base64(sha1(key + GUID)). */
+            char concat[160];
+            snprintf(concat, sizeof concat, "%s%s", key_b64, WS_GUID);
+            unsigned char dig[20];
+            sha1((const unsigned char *)concat, strlen(concat), dig);
+            char expect[64];
+            base64_encode(dig, 20, expect);
+            if (str_casecmp(server_accept, expect) == 0) ok = true;
+            else fprintf(stderr, "[ws] accept mismatch: got %s want %s\n", server_accept, expect);
+        }
+    } else {
+        fprintf(stderr, "[ws] handshake failed: %s\n", hdr);
+    }
+    free(hdr);
+
+    if (!ok) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+
+    WsConnection *ws = ws_alloc();
+    if (!ws) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+    ws->ssl = ssl;
+    ws->bio = bio;
+    ws->fd = fd;
+    ws->connected = true;
+    return ws;
+}
+
+void ws_close(WsConnection *ws) {
+    if (!ws) return;
+    if (ws->connected && ws->bio) {
+        /* Best-effort close frame (unmasked, server->client not required to mask). */
+        unsigned char frame[2] = { 0x88, 0x00 };
+        BIO_write((BIO *)ws->bio, frame, 2);
+    }
+    if (ws->bio) BIO_free_all((BIO *)ws->bio);
+    if (ws->rbuf) free(ws->rbuf);
+    if (ws->acc) free(ws->acc);
+    free(ws);
+}
+
+static bool ws_raw_send(WsConnection *ws, unsigned char opcode, bool mask,
+                        const unsigned char *data, size_t len) {
+    /* opcode in low nibble; FIN always set here. */
+    unsigned char hdr[10];
+    size_t hlen = 0;
+    hdr[0] = (unsigned char)(0x80 | (opcode & 0x0F));
+    if (len < 126) {
+        hdr[1] = (unsigned char)(len | (mask ? 0x80 : 0));
+        hlen = 2;
+    } else if (len < 65536) {
+        hdr[1] = (unsigned char)(126 | (mask ? 0x80 : 0));
+        hdr[2] = (unsigned char)((len >> 8) & 0xFF);
+        hdr[3] = (unsigned char)(len & 0xFF);
+        hlen = 4;
+    } else {
+        hdr[1] = (unsigned char)(127 | (mask ? 0x80 : 0));
+        for (int i = 0; i < 8; i++)
+            hdr[2 + i] = (unsigned char)((len >> (8 * (7 - i))) & 0xFF);
+        hlen = 10;
+    }
+    if (BIO_write((BIO *)ws->bio, hdr, (int)hlen) <= 0) return false;
+
+    if (mask) {
+        unsigned char mask_key[4];
+        rand_bytes(mask_key, 4);
+        if (BIO_write((BIO *)ws->bio, mask_key, 4) <= 0) return false;
+        /* Send masked copy. */
+        unsigned char *buf = malloc(len ? len : 1);
+        if (!buf) return false;
+        for (size_t i = 0; i < len; i++) buf[i] = data[i] ^ mask_key[i & 3];
+        int w = BIO_write((BIO *)ws->bio, buf, (int)len);
+        free(buf);
+        if (w <= 0) return false;
+    } else {
+        if (len && BIO_write((BIO *)ws->bio, data, (int)len) <= 0) return false;
+    }
+    return true;
+}
+
+bool ws_send_text(WsConnection *ws, const char *text) {
+    if (!ws || !ws->connected) return false;
+    return ws_raw_send(ws, 0x1, true, (const unsigned char *)text, strlen(text));
+}
+
+bool ws_send_pong(WsConnection *ws, const unsigned char *payload, size_t len) {
+    if (!ws || !ws->connected) return false;
+    return ws_raw_send(ws, 0xA, true, payload, len);
+}
+
+/* Parse the next frame from rbuf. Returns:
+ *   1  -> frame parsed; *ppayload holds malloc'd unmasked payload (may be NULL),
+ *        *plen its length, *pfin and *popcode set, and the frame bytes were consumed.
+ *   0  -> need more bytes (nothing consumed).
+ *  -1  -> malformed frame (treat as error).  */
+static int ws_parse_frame(WsConnection *ws, unsigned char **ppayload,
+                          size_t *plen, bool *pfin, int *popcode) {
+    if (ws->rbuf_len < 2) return 0;
+    unsigned char b0 = ws->rbuf[0];
+    unsigned char b1 = ws->rbuf[1];
+    bool fin = (b0 & 0x80) != 0;
+    int opcode = b0 & 0x0F;
+    bool masked = (b1 & 0x80) != 0;
+    size_t len = b1 & 0x7F;
+    size_t idx = 2;
+    if (len == 126) {
+        if (ws->rbuf_len < 4) return 0;
+        len = ((size_t)ws->rbuf[2] << 8) | ws->rbuf[3];
+        idx = 4;
+    } else if (len == 127) {
+        if (ws->rbuf_len < 10) return 0;
+        len = 0;
+        for (int i = 0; i < 8; i++)
+            len = (len << 8) | ws->rbuf[2 + i];
+        idx = 10;
+    }
+    unsigned char mask_key[4] = {0};
+    if (masked) {
+        if (ws->rbuf_len < idx + 4) return 0;
+        memcpy(mask_key, ws->rbuf + idx, 4);
+        idx += 4;
+    }
+    if (ws->rbuf_len < idx + len) return 0;
+
+    unsigned char *payload = NULL;
+    if (len > 0) {
+        payload = malloc(len + 1);
+        if (!payload) return -1;
+        memcpy(payload, ws->rbuf + idx, len);
+        if (masked)
+            for (size_t i = 0; i < len; i++) payload[i] ^= mask_key[i & 3];
+        payload[len] = '\0';
+    }
+    ws_consume(ws, idx + len);
+    *ppayload = payload;
+    *plen = len;
+    *pfin = fin;
+    *popcode = opcode;
+    return 1;
+}
+
+WsStatus ws_recv_message(WsConnection *ws, char **out, int timeout_ms) {
+    if (!ws || !ws->connected) return WS_ERROR;
+    *out = NULL;
+
+    for (;;) {
+        /* Try to complete a message from whatever we already have buffered. */
+        unsigned char *payload = NULL;
+        size_t plen = 0;
+        bool fin = false;
+        int opcode = 0;
+        int r = ws_parse_frame(ws, &payload, &plen, &fin, &opcode);
+        if (r == 0) {
+            /* Need more bytes: wait for them with a timeout. */
+            if (ws->fd < 0) return WS_ERROR;
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(ws->fd, &set);
+            struct timeval tv;
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            int s = select(ws->fd + 1, &set, NULL, NULL, &tv);
+            if (s < 0) return WS_ERROR;
+            if (s == 0) return WS_TIMEOUT;
+            unsigned char tmp[16384];
+            int n = BIO_read((BIO *)ws->bio, tmp, sizeof tmp);
+            if (n <= 0) {
+                if (n < 0 && BIO_should_retry((BIO *)ws->bio)) continue;
+                return WS_CLOSED;
+            }
+            if (!ws_ensure_rbuf(ws, ws->rbuf_len + (size_t)n)) return WS_ERROR;
+            memcpy(ws->rbuf + ws->rbuf_len, tmp, (size_t)n);
+            ws->rbuf_len += (size_t)n;
+            continue;
+        }
+        if (r < 0) return WS_ERROR;
+
+        /* We got a frame. Handle control frames, accumulate data ones. */
+        switch (opcode) {
+            case 0x8: /* close */
+                free(payload);
+                return WS_CLOSED;
+            case 0x9: /* ping -> reply with pong */
+                ws_send_pong(ws, payload, plen);
+                free(payload);
+                continue;
+            case 0xA: /* pong */
+                free(payload);
+                continue;
+            case 0x0: /* continuation */
+            case 0x1: /* text */
+            case 0x2: /* binary */
+            {
+                if (!ws->frag_active) {
+                    /* Start of a (possibly multi-frame) message. */
+                    if (opcode == 0x0) { free(payload); continue; } /* unexpected */
+                    ws->frag_active = true;
+                    ws->frag_opcode = opcode;
+                    if (ws->acc) ws->acc_len = 0;
+                }
+                /* append payload to accumulator */
+                if (plen > 0) {
+                    size_t need = ws->acc_len + plen;
+                    if (need > ws->acc_cap) {
+                        size_t nc = ws->acc_cap ? ws->acc_cap * 2 : 4096;
+                        while (nc < need) nc *= 2;
+                        unsigned char *na = realloc(ws->acc, nc);
+                        if (!na) { free(payload); return WS_ERROR; }
+                        ws->acc = na;
+                        ws->acc_cap = nc;
+                    }
+                    memcpy(ws->acc + ws->acc_len, payload, plen);
+                    ws->acc_len += plen;
+                }
+                free(payload);
+                if (fin) {
+                    char *msg = malloc(ws->acc_len + 1);
+                    if (!msg) return WS_ERROR;
+                    memcpy(msg, ws->acc, ws->acc_len);
+                    msg[ws->acc_len] = '\0';
+                    ws->acc_len = 0;
+                    ws->frag_active = false;
+                    *out = msg;
+                    return WS_OK;
+                }
+                continue;
+            }
+            default:
+                free(payload);
+                continue;
+        }
+    }
+}
