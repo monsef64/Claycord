@@ -51,6 +51,7 @@ APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/nuklear -Ivendo
 COMMON_SRC := \
     src/main.c \
     src/ui.c \
+    src/theme.c \
     src/nk_app.c \
     src/nk_impl.c \
     src/stb_impl.c \

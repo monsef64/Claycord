@@ -61,8 +61,25 @@ make M32=1      # 32-bit build
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
 ./claycord --fps 30                          # cap the frame rate (default 60)
+./claycord --theme mono                      # pick a palette (graphite is default)
+./claycord --theme list                      # show the palettes
 ./claycord --help
 ```
+
+### Theme
+
+The palette is resolved at runtime, so it can be changed without a rebuild
+(`--theme NAME`, or `CLAYCORD_THEME=NAME`). The default, `graphite`, is
+deliberately neutral: grey surfaces with a muted slate accent. Discord's own
+blurple is available but not the default, because a saturated blue on every
+button, focus ring and selected row makes the whole window read as blue.
+
+| Theme | Look |
+| --- | --- |
+| `graphite` (default) | neutral dark grey surfaces, muted slate accent |
+| `mono` | greys only, light accent, no chroma at all |
+| `midnight` | cool blue-grey surfaces, soft steel accent |
+| `discord` | Discord's dark palette with blurple accents |
 
 ### Keyboard
 

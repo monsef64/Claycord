@@ -7,6 +7,7 @@
  * pixels Claycord produces are identical either way.
  */
 #include "nk_app.h"
+#include "theme.h"
 #include "util.h"
 
 #include <dirent.h>
@@ -195,7 +196,9 @@ void nk_app_begin(NkApp *app) {
 void nk_app_end(NkApp *app) {
     if (!app || !app->ok) return;
 
-    nk_rawfb_render(app->rawfb, nk_rgb(30, 31, 34), 1);
+    /* Cleared with the theme's app background: the UI paints over it, but a
+     * resize can expose a strip for one frame. */
+    nk_rawfb_render(app->rawfb, theme_color(T_BG_APP), 1);
     platform_present(&app->plat);
 }
 

@@ -102,6 +102,8 @@ static void print_usage(void) {
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
+    printf("  --theme NAME         palette: graphite (default), mono, midnight,\n");
+    printf("                       discord; `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --check-token TOKEN  check a token against Discord and exit\n");
     printf("  --frames N           render N frames and exit (testing)\n");
@@ -179,6 +181,7 @@ int main(int argc, char **argv) {
     int fps = 60;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     const char *check_token = NULL;
+    const char *theme = getenv("CLAYCORD_THEME");
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
@@ -194,6 +197,13 @@ int main(int argc, char **argv) {
             scale = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             fps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--theme") == 0 && i + 1 < argc) {
+            theme = argv[++i];
+            if (strcmp(theme, "list") == 0) {
+                printf("Available themes:\n");
+                theme_list();
+                return 0;
+            }
         } else if (strcmp(argv[i], "--debug-input") == 0) {
             debug_input = true;
         } else if (strcmp(argv[i], "--check-token") == 0) {
@@ -223,6 +233,11 @@ int main(int argc, char **argv) {
     /* Token check: no window, no renderer, just the HTTP round trip. */
     if (check_token) return discord_check_token(check_token) ? 0 : 1;
 
+    if (theme && theme[0] && !theme_set(theme)) {
+        fprintf(stderr, "claycord: unknown theme '%s' (try --theme list)\n", theme);
+        return 2;
+    }
+
     if (scale > 0.0f) {
         if (scale < UI_SCALE_MIN) scale = UI_SCALE_MIN;
         if (scale > UI_SCALE_MAX) scale = UI_SCALE_MAX;
@@ -245,8 +260,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Claycord %s - renderer: Nuklear raw framebuffer (software, CPU only)\n",
-           CLAYCORD_VERSION);
+    printf("Claycord %s - renderer: Nuklear raw framebuffer (software, CPU only), "
+           "theme: %s\n", CLAYCORD_VERSION, theme_name());
     if (!headless)
         printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
                "arrow keys move between guilds/channels\n");
