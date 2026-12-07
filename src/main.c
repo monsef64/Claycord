@@ -387,10 +387,13 @@ int main(int argc, char **argv) {
             platform_present(&app);
             g_stage = STAGE_IDLE;
 
-            g_heartbeat++;
             drawn++;
             g_frames_drawn = (unsigned)drawn;
         }
+
+        /* The watchdog asks "is the loop still turning", not "is it drawing":
+         * an idle window draws nothing on purpose, and that is not a stall. */
+        g_heartbeat++;
 
         if (debug_input && drawn > 0 && ((unsigned)drawn % (unsigned)fps) == 0) {
             UiInputStats stats;
