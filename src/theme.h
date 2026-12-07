@@ -19,6 +19,8 @@ enum ThemeSlot {
     T_BG_SIDEBAR,
     T_BG_CHAT,
     T_BG_INPUT,
+    T_BG_COMPOSER, /* the message box: always a shade off the chat pane, so an
+                    * empty channel still shows where to type */
     T_BG_HOVER,
     T_BG_ACTIVE,
     T_BG_MODAL,

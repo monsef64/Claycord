@@ -1209,13 +1209,20 @@ static void build_chat(void) {
                         * the composer when the list is scrolled to the end. */
                        .padding = {0, 0, ui_f(8), ui_f(22)}},
             .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
-            if (state_selected_message_count() == 0)
+            if (state_selected_message_count() == 0) {
+                /* Say where you are, not just that the box is empty: a DM with
+                 * no history looks like a broken pane otherwise. */
+                const char *empty = state_selected_is_dm()
+                    ? fs("This is the beginning of your direct messages with %s.",
+                         cname[0] ? cname : "them")
+                    : "No messages in this channel yet";
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                          .padding = {ui_f(16), ui_f(16), ui_f(8), ui_f(8)}}}) {
-                    CLAY_TEXT(CLAY_STRING("No messages in this channel yet"),
+                    CLAY_TEXT(DSTR(empty),
                               CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(14),
                                                 .textColor = slot(T_TEXT_MUTED)}));
                 }
+            }
             state_for_each_message(message_row, NULL);
         }
 
@@ -1314,26 +1321,23 @@ static void build_chat(void) {
                                  .childGap = (uint16_t)ui_f(6),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                     CLAY_ALIGN_Y_CENTER}}}) {
+        /* The box is filled with a colour of its own, so it is visible even
+         * when the channel above it is empty - that is where typing happens,
+         * and it has to look like it. The text, the placeholder and the caret
+         * are drawn in draw_fields(), on top of this box. */
         CLAY(CLAY_ID("composer_field"), {
-            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(52))},
+            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(48))},
                        .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
-                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER},
-                       .childGap = (uint16_t)ui_f(6)},
-            .backgroundColor = slot(T_BG_INPUT),
-            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
-            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
-            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()}}}) {
-                CLAY_TEXT(CLAY_STRING("|"), CLAY_TEXT_CONFIG(
-                    {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_ACCENT_SOFT)}));
-            }
+                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_COMPOSER),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8))}) {
         }
         CLAY(CLAY_ID("AttachButton"), {
             .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(30)),
                                   CLAY_SIZING_FIXED(ui_f(30))},
                        .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
-            .backgroundColor = slot(T_BG_INPUT),
-            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
-            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            .backgroundColor = slot(T_BG_COMPOSER),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8))}) {
             CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG(
                 {.fontSize = (uint16_t)ui_f(18), .textColor = slot(T_TEXT_MUTED)}));
         }
@@ -2127,7 +2131,10 @@ static void draw_fields(void) {
         /* The composer draws its own hint when empty. */
         FieldSpec spec = {"Message", &g_tf_composer, g_composer, CONTENT_MAX,
                           F_COMPOSER, false, CLAY_ID("composer_field")};
-        if (!g_composer[0] && g_focus != F_COMPOSER) {
+        /* The placeholder is what makes the box a box: show it whenever there
+         * is nothing typed, focused or not (the caret is drawn on top of it,
+         * the way every chat client does it). */
+        if (!g_composer[0]) {
             Surface surf = platform_surface(g_pl);
             float pad = ui_f(12);
             gfx_scissor_push((int)(g_box_composer.box.x + pad),
@@ -2141,14 +2148,18 @@ static void draw_fields(void) {
             char cname[USERNAME_MAX] = "";
             state_selected_channel_name(cname, sizeof cname);
             int ctype = state_selected_channel_type();
-            snprintf(hint, sizeof hint, "Message %s%s",
-                     (ctype == 1 || ctype == 3) ? "@" : "#", cname);
-            font_draw(&surf, g_box_composer.box.x + pad + ui_f(10), baseline, px,
+            if (cname[0])
+                snprintf(hint, sizeof hint, "Message %s%s",
+                         (ctype == 1 || ctype == 3) ? "@" : "#", cname);
+            else
+                snprintf(hint, sizeof hint, "Message");
+            font_draw(&surf, g_box_composer.box.x + pad, baseline, px,
                       color(T_TEXT_MUTED), hint, -1);
             gfx_scissor_pop();
-        } else {
-            draw_field(&spec, &g_box_composer, fg, sel, color(T_TEXT_BRIGHT), px);
         }
+        /* Text, selection and the blinking caret. On an empty box this only
+         * draws the caret, over the placeholder. */
+        draw_field(&spec, &g_box_composer, fg, sel, color(T_TEXT_BRIGHT), px);
     }
 }
 
