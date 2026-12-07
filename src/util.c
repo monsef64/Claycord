@@ -139,18 +139,25 @@ bool url_parse(const char *url, char *host, size_t host_sz, int *port,
         p = url;
     }
 
-    /* host[:port] */
+    /* host[:port]
+     *
+     * A '?' ends the authority even without a '/': Discord's /gateway answers
+     * "wss://gateway.discord.gg" and the caller appends "?v=10&encoding=json",
+     * which used to be read as a hostname with a '?' in it and failed DNS. */
     const char *slash = strchr(p, '/');
+    const char *qmark = strchr(p, '?');
+    const char *auth_end = slash;
+    if (qmark && (!auth_end || qmark < auth_end)) auth_end = qmark;
     const char *colon2 = strchr(p, ':');
     size_t host_len;
-    if (colon2 && (!slash || colon2 < slash)) {
+    if (colon2 && (!auth_end || colon2 < auth_end)) {
         host_len = (size_t)(colon2 - p);
         if (host_len >= host_sz) host_len = host_sz - 1;
         memcpy(host, p, host_len);
         host[host_len] = '\0';
         *port = atoi(colon2 + 1);
     } else {
-        if (slash) host_len = (size_t)(slash - p);
+        if (auth_end) host_len = (size_t)(auth_end - p);
         else host_len = strlen(p);
         if (host_len >= host_sz) host_len = host_sz - 1;
         memcpy(host, p, host_len);
@@ -163,6 +170,12 @@ bool url_parse(const char *url, char *host, size_t host_sz, int *port,
         if (plen >= path_sz) plen = path_sz - 1;
         memcpy(path, slash, plen);
         path[plen] = '\0';
+    } else if (qmark) {
+        size_t plen = strlen(qmark);
+        if (plen + 1 >= path_sz) plen = path_sz - 2;
+        path[0] = '/';
+        memcpy(path + 1, qmark, plen);
+        path[plen + 1] = '\0';
     } else {
         str_cpy(path, path_sz, "/");
     }
@@ -285,6 +298,36 @@ bool util_selftest(void) {
         ok = false;
     }
 
+    /* The gateway URL is "wss://host" or "wss://host/?query": both must give a
+     * bare hostname, and the query has to survive into the request path. */
+    {
+        char h[128], pa[256];
+        int pn = -1;
+        bool tls = false;
+        if (!url_parse("wss://gateway.discord.gg?v=10&encoding=json",
+                       h, sizeof h, &pn, pa, sizeof pa, &tls) ||
+            strcmp(h, "gateway.discord.gg") != 0 || pn != 443 || !tls ||
+            strcmp(pa, "/?v=10&encoding=json") != 0) {
+            fprintf(stderr, "util: url_parse mangled the bare-host gateway URL "
+                            "(host=%s port=%d path=%s)\n", h, pn, pa);
+            ok = false;
+        }
+        if (!url_parse("wss://gateway.discord.gg/?v=10", h, sizeof h, &pn,
+                       pa, sizeof pa, &tls) ||
+            strcmp(h, "gateway.discord.gg") != 0 ||
+            strcmp(pa, "/?v=10") != 0) {
+            fprintf(stderr, "util: url_parse mangled a gateway URL with a path\n");
+            ok = false;
+        }
+        if (!url_parse("https://localhost:8443/api?x=1", h, sizeof h, &pn,
+                       pa, sizeof pa, &tls) ||
+            strcmp(h, "localhost") != 0 || pn != 8443 || !tls ||
+            strcmp(pa, "/api?x=1") != 0) {
+            fprintf(stderr, "util: url_parse mangled host:port with a query\n");
+            ok = false;
+        }
+    }
+
     char b64[16];
     base64_encode((const unsigned char *)"hi", 2, b64);
     if (strcmp(b64, "aGk=") != 0) {
@@ -292,7 +335,7 @@ bool util_selftest(void) {
         ok = false;
     }
 
-    if (ok) printf("util self-test: ok (memmem, strcasestr, base64)\n");
+    if (ok) printf("util self-test: ok (memmem, strcasestr, base64, url_parse)\n");
     return ok;
 }
 

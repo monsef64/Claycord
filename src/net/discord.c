@@ -224,7 +224,21 @@ static bool get_gateway_url(char *out, size_t out_sz) {
     if (!rest_get_json(url, &j)) return false;
     const char *u = j_get_str_path(j, "url", NULL);
     if (!u) { cJSON_Delete(j); return false; }
-    snprintf(out, out_sz, "%s?v=10&encoding=json", u);
+    /* Discord answers "wss://gateway.discord.gg" with no path at all. The
+     * query has to be attached to a path ("/?v=10&encoding=json"), otherwise
+     * it becomes part of the hostname and DNS fails. */
+    if (strchr(u, '?')) {
+        snprintf(out, out_sz, "%s&v=10&encoding=json", u);
+    } else {
+        size_t n = strlen(u);
+        bool has_path = false;
+        const char *scheme = strstr(u, "://");
+        if (scheme && strchr(scheme + 3, '/')) has_path = true;
+        if (has_path || (n && u[n - 1] == '/'))
+            snprintf(out, out_sz, "%s?v=10&encoding=json", u);
+        else
+            snprintf(out, out_sz, "%s/?v=10&encoding=json", u);
+    }
     cJSON_Delete(j);
     return true;
 }
@@ -715,7 +729,16 @@ static void *net_thread(void *arg) {
 
     while (!g_stop) {
         WsConnection *ws = ws_connect(gw_url);
-        if (!ws) { sleep(2); continue; }
+        if (!ws) {
+            /* REST worked (the token got this far), so say that only the
+             * gateway is unreachable instead of leaving an empty window. */
+            if (g_app.error[0] == '\0')
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Connected to Discord, but not to its gateway: "
+                        "a proxy or firewall is blocking the WebSocket");
+            sleep(2);
+            continue;
+        }
 
         /* Wait for HELLO before identifying. */
         bool hello = false;

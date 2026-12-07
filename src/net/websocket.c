@@ -11,6 +11,8 @@
 #include <strings.h>
 #include <unistd.h>
 #include <sys/select.h>
+#include <netdb.h>
+#include <errno.h>
 #include <openssl/ssl.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -43,6 +45,29 @@ static bool ws_ensure_rbuf(WsConnection *ws, size_t need) {
     return true;
 }
 
+/* BIO_do_connect() reports "everything failed" whatever went wrong, so ask DNS
+ * again to say something a user can act on. */
+static void explain_connect_failure(const char *host, int port) {
+    char svc[16];
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    snprintf(svc, sizeof svc, "%d", port);
+    int rc = getaddrinfo(host, svc, &hints, &res);
+    if (rc != 0) {
+        fprintf(stderr, "claycord: cannot resolve '%s': %s\n", host,
+                gai_strerror(rc));
+        if (strchr(host, '?') || strchr(host, '/'))
+            fprintf(stderr, "claycord: that looks like a URL, not a host name\n");
+    } else {
+        fprintf(stderr, "claycord: '%s' resolves, so the TCP connection itself "
+                        "was refused or timed out (network, proxy or firewall)\n",
+                host);
+        freeaddrinfo(res);
+    }
+}
+
 WsConnection *ws_connect(const char *wss_url) {
     char host[256], path[2048];
     int port;
@@ -68,8 +93,30 @@ WsConnection *ws_connect(const char *wss_url) {
     if (!ssl) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
     SSL_set_tlsext_host_name(ssl, host);
 
-    if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
-        fprintf(stderr, "[ws] TLS connect/handshake to %s failed\n", conn);
+    ERR_clear_error();
+    if (BIO_do_connect(bio) <= 0) {
+        char ebuf[256] = "";
+        unsigned long e = ERR_get_error();
+        if (e) ERR_error_string_n(e, ebuf, sizeof ebuf);
+        if (!ebuf[0]) str_cpy(ebuf, sizeof ebuf, "TCP connect failed");
+        fprintf(stderr, "[ws] cannot open %s: %s\n", conn, ebuf);
+        explain_connect_failure(host, port);
+        BIO_free_all(bio); SSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (BIO_do_handshake(bio) <= 0) {
+        char ebuf[256] = "";
+        unsigned long e = ERR_get_error();
+        if (e) ERR_error_string_n(e, ebuf, sizeof ebuf);
+        if (!ebuf[0]) str_cpy(ebuf, sizeof ebuf, "handshake rejected");
+        long vr = SSL_get_verify_result(ssl);
+        if (vr != X509_V_OK)
+            fprintf(stderr, "[ws] TLS handshake with %s failed: %s "
+                            "(certificate: %s - start Claycord with "
+                            "CLAYCORD_INSECURE=1 only if you trust the network)\n",
+                    conn, ebuf, X509_verify_cert_error_string(vr));
+        else
+            fprintf(stderr, "[ws] TLS handshake with %s failed: %s\n", conn, ebuf);
         BIO_free_all(bio); SSL_CTX_free(ctx);
         return NULL;
     }

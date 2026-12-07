@@ -132,7 +132,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in routes:
             self.send_chunked(200, routes[path])
         elif path == "/api/v10/gateway":
-            self.send_chunked(200, {"url": "wss://localhost:%d/gateway" % PORT[0]})
+            # Discord really answers with a bare host and no path; the client
+            # has to turn that into "wss://host/?v=10&encoding=json" or the
+            # query ends up inside the hostname.
+            self.send_chunked(200, {"url": "wss://localhost:%d" % PORT[0]})
         elif path == "/api/v10/experiments":
             self.send_chunked(200, {"fingerprint": "mockfingerprint"})
         else:
@@ -141,6 +144,14 @@ class Handler(BaseHTTPRequestHandler):
     def websocket(self):
         """101 + HELLO in ONE write, so the client has to keep the bytes that
         follow the handshake (Discord sends HELLO straight away too)."""
+        # Discord's gateway is "wss://gateway.discord.gg" plus a query; if the
+        # client drops or mangles that query the request line arrives as "/".
+        sys.stderr.write("mock: ws upgrade path=%s host=%s\n"
+                         % (self.path, self.headers.get("Host", "")))
+        if "encoding=json" not in self.path:
+            sys.stderr.write("mock: ws upgrade WITHOUT the gateway query\n")
+            self.send_chunked(400, {"message": "missing gateway query"})
+            return
         key = self.headers.get("Sec-WebSocket-Key", "")
         accept = base64.b64encode(
             hashlib.sha1((key + GUID).encode()).digest()).decode()
