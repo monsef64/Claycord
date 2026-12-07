@@ -337,9 +337,18 @@ jobs:
           set -uo pipefail
           sudo apt-get install -y --no-install-recommends xvfb x11-utils \
             libgl1-mesa-dri mesa-utils || true
+          # An explicit server with GLX asked for, rather than xvfb-run: the
+          # point of this step is also to exercise the OpenGL present path, and
+          # xvfb-run's default extension set is not guaranteed to include GLX.
+          Xvfb :99 -screen 0 1280x800x24 +extension GLX +render -noreset \
+            > xvfb.log 2>&1 &
+          XVFB_PID=$!
+          sleep 2
+          export DISPLAY=:99
+          export LIBGL_ALWAYS_SOFTWARE=1
+          echo "glxinfo: $(glxinfo -B 2>&1 | sed -n 's/^OpenGL renderer string: //p' | head -1)"
           status=0
-          timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" \
-            env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
+          timeout 120 env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
             --screenshot build/window.png > window.log 2>&1 || status=$?
           cat window.log
           if [ "$status" -ne 0 ]; then
@@ -348,9 +357,8 @@ jobs:
             # trace. GitHub keeps only a handful of annotations per step, so
             # print the frames alone.
             sudo apt-get install -y --no-install-recommends gdb || true
-            timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" \
-              gdb -batch -ex "set pagination off" -ex run -ex "bt 8" \
-              -ex "thread apply all bt 4" \
+            timeout 180 env DISPLAY=:99 gdb -batch -ex "set pagination off" \
+              -ex run -ex "bt 8" -ex "thread apply all bt 4" \
               --args ./claycord --width 1280 --height 800 --frames 2 \
               > gdb.log 2>&1 || true
             echo "::error::---- gdb ----"
@@ -368,8 +376,9 @@ jobs:
             echo "GPU present path exercised ($(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p'))"
           else
             echo "::warning::no GLX on this display; the X11 fallback was exercised instead"
-            grep -q "using the X11 blitter\|no GLX on this display\|no GLX FBConfig" window.log || true
+            grep -iE "GLX|blitter" window.log || true
           fi
+          grep -iE "present:|blitter|GLX" window.log || true
           if ! grep -q "renderer: Clay + software rasteriser" window.log; then
             echo "::error::windowed binary is not using the software rasteriser"
             exit 1
