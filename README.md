@@ -393,6 +393,13 @@ where you are. `Enter` posts the text (and any attachments) to the channel that
 is open. Focus is in the box from the moment a conversation opens, so typing
 works without clicking first.
 
+The box is filled a shade off the chat pane (`T_BG_COMPOSER` in every palette)
+and always carries its placeholder - "Message #general", "Message @someone" -
+so it is visible as an input even in a direct message with no history at all,
+where there is nothing else on screen to give it contrast. A DM with nothing in
+it says "This is the beginning of your direct messages with ...", which is also
+how you know the pane loaded.
+
 The box is cleared when the message is handed to the network thread, and the
 reply body comes back from `POST /channels/{id}/messages` and is added to the
 list straight away; the gateway echoes the same message a moment later and the
