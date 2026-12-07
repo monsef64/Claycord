@@ -256,8 +256,9 @@ jobs:
             --screenshot build/demo-light.png | tee demo-light.log
           CLAYCORD_DEMO=1 CLAYCORD_UI_SETTINGS=1 ./build/claycord-headless \
             --frames 6 --screenshot build/settings.png | tee settings.log
+          # 2>&1: the theme log lines go to stderr.
           CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light ./build/claycord-headless \
-            --frames 4 --screenshot build/fade-mid.png | tee fade.log
+            --frames 4 --screenshot build/fade-mid.png >fade.log 2>&1
           grep -q "theme -> light (light)" fade.log ||
             { echo "::error::the palette switch never ran"; exit 1; }
           ./build/claycord-headless --theme list | tee themes.log
