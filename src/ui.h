@@ -36,4 +36,10 @@ typedef struct {
 
 void ui_input_stats(UiInputStats *out);
 
+/* Drive a few synthetic frames through the real UI - type into the composer,
+ * backspace, click the settings button, press Escape - and check that the
+ * input plumbing actually runs. Run by --self-test in headless builds; it is
+ * what catches "the handlers are no longer called from ui_frame()". */
+bool ui_selftest(void);
+
 #endif /* CLAYCORD_UI_H */

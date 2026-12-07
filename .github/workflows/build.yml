@@ -236,6 +236,7 @@ jobs:
           grep -q "pixfmt self-test: ok" selftest.log
           grep -q "gfx self-test: ok" selftest.log
           grep -q "image self-test: ok" selftest.log
+          grep -q "ui self-test: ok" selftest.log
           grep -q "font self-test: ok" selftest.log
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log

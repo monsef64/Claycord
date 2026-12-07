@@ -257,6 +257,10 @@ int main(int argc, char **argv) {
         ok = tf_selftest() && ok;
         ok = gfx_selftest() && ok;
         ok = image_selftest() && ok;
+#ifdef CLAYCORD_HEADLESS
+        /* Needs a window; only the headless build can conjure one anywhere. */
+        ok = ui_selftest() && ok;
+#endif
         /* Text needs a font; CI installs one, and CLAYCORD_FONT can point at
          * any TrueType file. Without one the drawing checks are skipped. */
         if (font_init()) {

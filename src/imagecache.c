@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define IMAGE_MAX      96
@@ -45,6 +46,7 @@ static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_thread;
 static bool            g_thread_live;
 static bool            g_stop;
+static bool            g_worker_done;
 
 static char g_queue[IMAGE_QUEUE][IMAGE_URL_MAX];
 static int  g_q_head, g_q_tail;
@@ -152,6 +154,11 @@ static void *worker(void *arg) {
         }
         pthread_mutex_unlock(&g_mu);
     }
+
+    pthread_mutex_lock(&g_mu);
+    g_worker_done = true;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
     return NULL;
 }
 
@@ -176,11 +183,24 @@ void image_shutdown(void) {
     if (!g_thread_live) { pthread_mutex_unlock(&g_mu); return; }
     g_stop = true;
     pthread_cond_broadcast(&g_cv);
+
+    /* A download in flight can sit in a 10 s socket timeout; quitting must not
+     * wait for it. Give the worker two seconds, then leave it detached - the
+     * process is on its way out anyway. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+    while (!g_worker_done) {
+        if (pthread_cond_timedwait(&g_cv, &g_mu, &deadline) != 0) break;
+    }
+    bool joined = g_worker_done;
     pthread_mutex_unlock(&g_mu);
 
-    pthread_join(g_thread, NULL);
+    if (joined) pthread_join(g_thread, NULL);
+    else pthread_detach(g_thread);
 
     pthread_mutex_lock(&g_mu);
+    g_worker_done = false;
     for (int i = 1; i < IMAGE_MAX; i++) {
         free(g_slots[i].px);
         memset(&g_slots[i], 0, sizeof g_slots[i]);

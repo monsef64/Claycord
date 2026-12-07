@@ -13,6 +13,7 @@
  * GTK_THEME, then whatever is available) and is re-resolved every time the
  * theme is set, so plugging a laptop into a dark-mode monitor behaves.
  */
+#define _GNU_SOURCE   /* strcasestr */
 #include "theme.h"
 
 #include <math.h>

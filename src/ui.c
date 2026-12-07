@@ -991,6 +991,8 @@ static void insert_text(TextField *tf, char *buf, int cap, const char *text) {
 
 static void handle_shortcuts(void) {
     Platform *p = g_pl;
+    /* The settings sheet owns the keyboard while it is up. */
+    if (g_settings_open) return;
     char *buf = NULL;
     TextField *tf = tf_for(g_focus, &buf);
     int cap = 0;
@@ -1448,6 +1450,10 @@ void ui_frame(Platform *p, float dt) {
         }
     }
 
+    handle_click();
+    handle_shortcuts();
+    handle_keys();
+
     strpool_reset();
     g_img_count = 0;
     Clay_BeginLayout();
@@ -1482,6 +1488,120 @@ void ui_frame(Platform *p, float dt) {
     }
 
     (void)g_channel_index;
+}
+
+bool ui_selftest(void) {
+    Platform p;
+    if (!platform_open(&p, 1000, 700, "claycord selftest")) {
+        fprintf(stderr, "ui: cannot open a headless surface\n");
+        return false;
+    }
+    bool ok = true;
+
+    state_seed_demo();
+    g_app.logged_in = true;
+    str_cpy(g_app.user_name, sizeof g_app.user_name, "you");
+    if (!ui_init(&p)) {
+        platform_shutdown(&p);
+        fprintf(stderr, "ui: init failed\n");
+        return false;
+    }
+
+    const float dt = 1.0f / 60.0f;
+    g_focus = F_NONE;
+
+    /* Two frames: the first lays out, the second gives every box a position. */
+    ui_frame(&p, dt);
+    ui_frame(&p, dt);
+
+    /* 1. Clicking the composer must move the caret there. */
+    if (g_box_composer.found) {
+        p.mouse_x = g_box_composer.box.x + g_box_composer.box.width * 0.5f;
+        p.mouse_y = g_box_composer.box.y + g_box_composer.box.height * 0.5f;
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        if (g_focus != F_COMPOSER) {
+            fprintf(stderr, "ui: a click in the composer did not focus it\n");
+            ok = false;
+        }
+    } else {
+        fprintf(stderr, "ui: the composer was never laid out\n");
+        ok = false;
+    }
+
+    /* 2. Typed text has to reach the buffer. */
+    str_cpy(p.text, sizeof p.text, "hi");
+    p.text_len = 2;
+    ui_frame(&p, dt);
+    p.text_len = 0;
+    p.text[0] = '\0';
+    if (strcmp(g_composer, "hi") != 0) {
+        fprintf(stderr, "ui: typed text did not arrive ('%s')\n", g_composer);
+        ok = false;
+    }
+
+    /* 3. ... and Backspace has to remove it. */
+    p.key_pressed[PK_BACKSPACE] = true;
+    ui_frame(&p, dt);
+    p.key_pressed[PK_BACKSPACE] = false;
+    if (strcmp(g_composer, "h") != 0) {
+        fprintf(stderr, "ui: Backspace did not delete ('%s')\n", g_composer);
+        ok = false;
+    }
+
+    /* 4. The settings button opens the sheet, Escape closes it. */
+    Clay_ElementData btn = Clay_GetElementData(CLAY_ID("SettingsButton"));
+    if (btn.found) {
+        p.mouse_x = btn.boundingBox.x + btn.boundingBox.width * 0.5f;
+        p.mouse_y = btn.boundingBox.y + btn.boundingBox.height * 0.5f;
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        ui_frame(&p, dt);
+        if (!g_settings_open) {
+            fprintf(stderr, "ui: the settings button did nothing\n");
+            ok = false;
+        }
+        p.key_pressed[PK_ESCAPE] = true;
+        ui_frame(&p, dt);
+        p.key_pressed[PK_ESCAPE] = false;
+        if (g_settings_open) {
+            fprintf(stderr, "ui: Escape did not close the settings sheet\n");
+            ok = false;
+        }
+    } else {
+        fprintf(stderr, "ui: the settings button was never laid out\n");
+        ok = false;
+    }
+
+    /* 5. A palette switch has to start a fade and finish on the palette. */
+    if (theme_set("light")) {
+        if (!theme_transition_active()) {
+            fprintf(stderr, "ui: switching to light did not start a fade\n");
+            ok = false;
+        }
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+        if (theme_transition_active()) {
+            fprintf(stderr, "ui: the palette fade never finished\n");
+            ok = false;
+        }
+        theme_set("dark");
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+    }
+
+    ui_shutdown();
+    platform_shutdown(&p);
+    state_clear();
+    g_app.logged_in = false;
+    g_focus = F_TOKEN;
+
+    if (ok) printf("ui self-test: ok (click, type, backspace, settings, theme fade)\n");
+    return ok;
 }
 
 void ui_input_stats(UiInputStats *out) {
