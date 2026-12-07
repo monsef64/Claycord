@@ -64,6 +64,8 @@ jobs:
           fi
 
       - name: Build Claycord
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
           make clean
