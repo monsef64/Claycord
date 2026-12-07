@@ -3,9 +3,10 @@
  *
  * Two screens are built every frame: a login card (token / email+password /
  * 2FA) and, once connected, a three-pane Discord layout (guild rail, channel
- * list, message view + composer). Clay produces the layout; the raylib renderer
- * draws it. Mouse/keyboard input is fed into Clay, and element clicks are
- * captured via Clay_OnHover callbacks that set a pending action.
+ * list, message view + composer). Clay produces the layout; the SDL2 renderer
+ * draws it. Mouse/keyboard/text input is fed into Clay from SDL2 events, and
+ * element clicks are captured via Clay_OnHover callbacks that set a pending
+ * action.
  */
 #include "ui.h"
 #include "clay_renderer.h"
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <unistd.h>
 
 /* ---- interaction model --------------------------------------------------- */
 #define ACT_LOGIN_TOKEN     1
@@ -39,17 +41,33 @@
                                 .isStaticallyAllocated = false })
 
 /* ---- module state -------------------------------------------------------- */
-Font g_fonts[2];
+SDL_Window *g_window = NULL;
+void ui_set_window(SDL_Window *window) { g_window = window; }
 
 static int   g_pending_click = 0;     /* (action << 16) | index */
 static int   g_focused_field = 0;    /* one of the ACT_FOCUS_* */
 static int   g_login_mode = 0;       /* 0 = token, 1 = credentials */
+static bool  g_quit = false;         /* set by SDL quit/close events */
 
 static char g_token_input[TOKEN_MAX] = {0};
 static char g_email_input[256] = {0};
 static char g_password_input[256] = {0};
 static char g_mfa_input[32] = {0};
 static char g_composer[CONTENT_MAX] = {0};
+
+/* Edge-detected key presses this frame (set on SDL_KEYDOWN, cleared per frame). */
+static bool g_keys_pressed[SDL_SCANCODE_COUNT];
+
+/* Queued text-input characters from SDL_TEXTINPUT events. */
+static char g_text_queue[8192];
+static int  g_text_len = 0;
+
+static void ui_push_text(const char *s) {
+    while (*s && g_text_len < (int)sizeof(g_text_queue) - 1) {
+        g_text_queue[g_text_len++] = *s++;
+    }
+    g_text_queue[g_text_len] = '\0';
+}
 
 static const Clay_Color AVATAR_PALETTE[] = {
     {88, 101, 242, 255}, {235, 69, 90, 255},  {67, 181, 129, 255},
@@ -85,6 +103,7 @@ static void ui_click(Clay_ElementId id, Clay_PointerData pd, void *userData) {
 /* ---- login screen -------------------------------------------------------- */
 static void input_field(const char *label, const char *buf, int maxlen,
                         int focus_action, bool mask) {
+    (void)maxlen;
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(16)},
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
         CLAY_TEXT(CSTR(label),
@@ -138,7 +157,7 @@ static void build_login_screen(void) {
             CLAY_TEXT(CLAY_STRING("Claycord"),
                       CLAY_TEXT_CONFIG({ .fontSize = 34, .textColor = C(COLOR_TEXT_BRIGHT),
                                          .letterSpacing = 1 }));
-            CLAY_TEXT(CLAY_STRING("Native Discord client - pure C + Clay + raylib"),
+            CLAY_TEXT(CLAY_STRING("Native Discord client - pure C + Clay + SDL2"),
                       CLAY_TEXT_CONFIG({ .fontSize = 13, .textColor = C(COLOR_TEXT_MUTED) }));
 
             /* Mode toggle */
@@ -147,7 +166,7 @@ static void build_login_screen(void) {
                   .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)ACT_TOGGLE_MODE);
                 CLAY_TEXT(CSTR(g_login_mode ? "Use a token instead"
-                                                  : "Login with email & password"),
+                                              : "Login with email & password"),
                           CLAY_TEXT_CONFIG({ .fontSize = 12, .textColor = C(COLOR_ACCENT_SOFT) }));
             }
 
@@ -393,6 +412,11 @@ static void build_main_ui(void) {
     }
 }
 
+/* ---- input helpers ------------------------------------------------------ */
+static bool key_pressed(SDL_Scancode sc) {
+    return sc < SDL_SCANCODE_COUNT && g_keys_pressed[sc];
+}
+
 /* ---- click + text handling ---------------------------------------------- */
 static void handle_click(void) {
     if (!g_pending_click) return;
@@ -486,18 +510,23 @@ static void handle_text_input(void) {
         default: return;
     }
 
-    int ch;
-    while ((ch = GetCharPressed()) != 0) {
+    /* Consume queued text-input characters. */
+    for (int i = 0; i < g_text_len; ) {
+        int ch = (unsigned char)g_text_queue[i];
+        ++i;
         if (ch >= 32 && ch <= 126) {
             int len = (int)strlen(buf);
             if (len < maxlen) { buf[len] = (char)ch; buf[len + 1] = '\0'; }
         }
     }
-    if (IsKeyPressed(KEY_BACKSPACE)) {
+    g_text_len = 0;
+    g_text_queue[0] = '\0';
+
+    if (key_pressed(SDL_SCANCODE_BACKSPACE)) {
         int len = (int)strlen(buf);
         if (len > 0) buf[len - 1] = '\0';
     }
-    if (IsKeyPressed(KEY_ENTER)) {
+    if (key_pressed(SDL_SCANCODE_RETURN) || key_pressed(SDL_SCANCODE_KP_ENTER)) {
         if (g_focused_field == ACT_FOCUS_COMPOSER) {
             g_pending_click = (ACT_SEND << 16);
         } else {
@@ -508,18 +537,72 @@ static void handle_text_input(void) {
     }
 }
 
+/* ---- font loading ------------------------------------------------------- */
+void ui_load_fonts(void) {
+    static const char *candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        NULL,
+    };
+    for (int i = 0; candidates[i]; i++) {
+        if (access(candidates[i], R_OK) == 0) {
+            ClaySDL_Init(candidates[i]);
+            return;
+        }
+    }
+    /* No system font found: renderer will fall back to approximate metrics. */
+    ClaySDL_Init(NULL);
+}
+
 /* ---- frame --------------------------------------------------------------- */
-void ui_frame(float dt) {
+bool ui_frame(void) {
     if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
 
-    int w = GetScreenWidth(), h = GetScreenHeight();
-    Vector2 mouse = GetMousePosition();
-    float wheel = GetMouseWheelMove();
+    /* Poll SDL2 events (input + quit). */
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        switch (ev.type) {
+            case SDL_QUIT:
+                g_quit = true;
+                break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_CLOSE)
+                    g_quit = true;
+                break;
+            case SDL_TEXTINPUT:
+                ui_push_text(ev.text.text);
+                break;
+            case SDL_KEYDOWN:
+                if (ev.key.scancode < SDL_SCANCODE_COUNT)
+                    g_keys_pressed[ev.key.scancode] = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    /* Frame timing. */
+    static Uint32 last = 0;
+    Uint32 now = SDL_GetTicks();
+    float dt = (last == 0) ? 0.0f : (float)(now - last) / 1000.0f;
+    last = now;
+
+    int w = 0, h = 0;
+    SDL_GetWindowSize(g_window, &w, &h);
+    int mx = 0, my = 0;
+    uint32_t buttons = 0;
+    SDL_GetMouseState(&mx, &my, &buttons);
+    int wheel_x = 0, wheel_y = 0;
+    SDL_GetMouseWheel(&wheel_x, &wheel_y);
 
     Clay_SetLayoutDimensions((Clay_Dimensions){(float)w, (float)h});
-    Clay_SetPointerState((Clay_Vector2){mouse.x, mouse.y},
-                         IsMouseButtonDown(MOUSE_LEFT_BUTTON));
-    Clay_UpdateScrollContainers(true, (Clay_Vector2){0, wheel}, dt);
+    Clay_SetPointerState((Clay_Vector2){(float)mx, (float)my},
+                         (buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0);
+    Clay_UpdateScrollContainers(true, (Clay_Vector2){0, (float)wheel_y}, dt);
 
     g_pending_click = 0;
 
@@ -540,28 +623,15 @@ void ui_frame(float dt) {
         g_app.auto_scroll = false;
     }
 
-    ClayRaylib_Render(cmds, g_fonts);
+    /* Render the frame. */
+    ClaySDL_Render(cmds);
+    ClaySDL_Present();
 
     handle_text_input();
     handle_click();
-}
 
-void ui_load_fonts(void) {
-    static const char *candidates[] = {
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        NULL,
-    };
-    g_fonts[0] = GetFontDefault();
-    g_fonts[1] = g_fonts[0];
-    for (int i = 0; candidates[i]; i++) {
-        if (FileExists(candidates[i])) {
-            Font f = LoadFont(candidates[i]);
-            if (f.glyphs) { g_fonts[0] = f; g_fonts[1] = f; break; }
-        }
-    }
+    /* Clear edge-detected key presses for the next frame. */
+    memset(g_keys_pressed, 0, sizeof(g_keys_pressed));
+
+    return !g_quit;
 }

@@ -12,9 +12,6 @@ on:
 permissions:
   contents: read
 
-env:
-  RAYLIB_VERSION: '6.2'
-
 jobs:
   # ----------------------------------------------------------- Linux builds
   build-linux:
@@ -27,10 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, label: linux-64, bits: '64', ext: '',
-              raylib_asset: 'raylib-6.2_linux_amd64.tar.gz' }
-          - { arch: i386,  label: linux-32, bits: '32', ext: '',
-              raylib_asset: 'raylib-6.2_linux_i386.tar.gz' }
+          - { arch: amd64, label: linux-64, bits: '64', ext: '' }
+          - { arch: i386,  label: linux-32, bits: '32', ext: '' }
 
     steps:
       - uses: actions/checkout@v4
@@ -42,9 +37,7 @@ jobs:
           pkgs=(
             build-essential pkg-config
             libssl-dev
-            libgl1-mesa-dev libopengl-dev
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev
-            libxi-dev libxext-dev libxfixes-dev
+            libsdl2-dev libsdl2-ttf-dev
           )
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
@@ -53,10 +46,7 @@ jobs:
             pkgs+=(
               gcc-multilib g++-multilib
               libssl-dev:i386
-              libgl1-mesa-dev:i386 libopengl-dev:i386
-              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386
-              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386
-              libxfixes-dev:i386
+              libsdl2-dev:i386 libsdl2-ttf-dev:i386
             )
           fi
           if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
@@ -67,53 +57,13 @@ jobs:
             exit 1
           fi
 
-      - name: Download prebuilt raylib (${{ matrix.label }})
-        run: |
-          set -euo pipefail
-          raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
-          echo "Downloading $raylib_url"
-          curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url"
-          ls -l raylib.tar.gz
-          if ! tar xzf raylib.tar.gz; then
-            echo "::error::tar xzf failed on raylib.tar.gz"
-            echo "::error::size=$(wc -c < raylib.tar.gz) bytes"
-            if command -v file >/dev/null 2>&1; then
-              file raylib.tar.gz | while IFS= read -r l; do echo "::error::$l"; done
-            fi
-            od -An -c raylib.tar.gz | head -4 | while IFS= read -r l; do echo "::error::$l"; done
-            exit 1
-          fi
-          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
-          raylib_dir="$(find . -maxdepth 1 -type d -name 'raylib-*' | head -n1)"
-          if [ -z "$raylib_dir" ] || [ ! -f "$raylib_dir/lib/libraylib.a" ]; then
-            echo "::error::could not locate extracted raylib dir with lib/libraylib.a"
-            echo "::error::top-level dirs: $(find . -maxdepth 1 -type d | tr '\n' ' ')"
-            exit 1
-          fi
-          echo "raylib_dir=$raylib_dir"
-          echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
-          ls -R "$raylib_dir"
-
       - name: Build Claycord
         run: |
           set -o pipefail
           make clean
-          # Linux 32-bit target: the i386 prebuilt raylib is built with -m32,
-          # so Claycord must be compiled and linked with -m32 too.
-          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
+          # Linux 32-bit target: build and link with -m32.
+          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
-
-      - name: Verify raylib is statically linked
-        run: |
-          set -euo pipefail
-          echo "Dynamic dependencies of claycord:"
-          ldd "claycord-${{ matrix.label }}${{ matrix.ext }}"
-          if ldd "claycord-${{ matrix.label }}${{ matrix.ext }}" | grep -qi raylib; then
-            echo "::error::claycord dynamically links a raylib shared library; raylib must be static"
-            exit 1
-          fi
-          echo "OK: raylib is statically linked (no libraylib.* in ldd output)"
 
       - name: Upload build log (Linux)
         if: failure()
