@@ -134,8 +134,9 @@ endif
 # Detected, never required: without them the X11 blitter is used (and a machine
 # without a GL-capable server falls back to it at run time as well).
 # Probe with the real compiler flags and a real link, so a missing 32-bit
-# libGL cannot turn into a link error later.
-GL_PROBE := $(shell printf '\#include <GL/glx.h>\nint main(void){return 0;}\n' | $(CC) $(CFLAGS) -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
+# libGL cannot turn into a link error later. `-include` rather than a #include
+# line: make would hand the shell a literal backslash-hash.
+GL_PROBE := $(shell printf 'int main(void){return 0;}\n' | $(CC) $(CFLAGS) -include GL/glx.h -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
 ifeq ($(GL_PROBE),yes)
   GL_CFLAGS := -DCLAYCORD_OPENGL
   GL_LIBS   := -lGL
