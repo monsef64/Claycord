@@ -454,6 +454,86 @@ void font_draw(Surface *surf, float x, float baseline, int px, Color c,
     }
 }
 
+/* ---- probe -------------------------------------------------------------- */
+
+/* Encode one code point as UTF-8 into `out` (4 bytes max). Returns the length. */
+static int utf8_encode(uint32_t cp, char out[4]) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+bool font_probe(const char *s, int px) {
+    if (!g_font.ready || !s) return false;
+    if (px <= 0) px = 16;
+
+    printf("text-probe: px=%d shaping=%s\n", px,
+           font_shaping_available() ? "on (HarfBuzz + FriBidi)" : "off");
+
+    uint32_t cp[MAX_CP];
+    int n = utf8_decode(s, -1, cp, MAX_CP);
+    printf("text-probe: %d code points:", n);
+    for (int i = 0; i < n; i++) printf(" U+%04X", (unsigned)cp[i]);
+    printf("\n");
+
+#ifdef CLAYCORD_HAVE_HARFBUZZ
+    /* What the bidi pass decided: the visual order is what gets drawn, so this
+     * is the part worth printing. */
+    {
+        uint32_t visual[MAX_CP];
+        FriBidiStrIndex v2l[MAX_CP];
+        FriBidiLevel levels[MAX_CP];
+        FriBidiParType par = FRIBIDI_PAR_ON;
+        memset(levels, 0, sizeof levels);
+        memset(v2l, 0, sizeof v2l);
+        if (fribidi_log2vis(cp, n, &par, visual, NULL, v2l, levels)) {
+            printf("text-probe: base direction %s\n",
+                   FRIBIDI_IS_RTL(par) ? "RTL" : "LTR");
+            printf("text-probe: visual order:");
+            for (int i = 0; i < n; i++) printf(" U+%04X", (unsigned)visual[i]);
+            printf("\n");
+        }
+    }
+#endif
+
+    ShapedGlyph glyphs[MAX_GLYPHS];
+    int g = shape_text(s, -1, px, glyphs, MAX_GLYPHS);
+    float total = 0.0f;
+    for (int i = 0; i < g; i++) total += glyphs[i].xa;
+    printf("text-probe: %d glyphs in visual order:", g);
+    for (int i = 0; i < g && i < 24; i++) printf(" %u", glyphs[i].gid);
+    printf("%s\n", g > 24 ? " ..." : "");
+    printf("text-probe: shaped width %.1f px\n", total);
+
+    /* The same characters shaped one at a time, i.e. what a missing shaper
+     * looks like. Joining makes a word narrower than its isolated letters. */
+    float isolated = 0.0f;
+    for (int i = 0; i < n; i++) {
+        char one[4];
+        int len = utf8_encode(cp[i], one);
+        ShapedGlyph tmp[16];
+        int k = shape_text(one, len, px, tmp, 16);
+        for (int j = 0; j < k; j++) isolated += tmp[j].xa;
+    }
+    printf("text-probe: isolated width %.1f px (%s)\n", isolated,
+           total < isolated ? "joined" : "NOT joined");
+    return g > 0;
+}
+
 /* ---- self test ---------------------------------------------------------- */
 
 bool font_selftest(void) {

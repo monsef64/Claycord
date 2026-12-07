@@ -117,6 +117,7 @@ static void print_usage(void) {
     printf("                       discord; `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --check-token TOKEN  check a token against Discord and exit\n");
+    printf("  --text-probe STRING  print how STRING is shaped and exit\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
     printf("  -h, --help           show this help\n");
@@ -193,12 +194,15 @@ int main(int argc, char **argv) {
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     bool self_test = false;
     const char *check_token = NULL;
+    const char *text_probe = NULL;
     const char *theme = getenv("CLAYCORD_THEME");
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
             /* Everything is software rendered now; keep accepting the flag so
              * older launch scripts keep working. */
+        } else if (strcmp(argv[i], "--text-probe") == 0 && i + 1 < argc) {
+            text_probe = argv[++i];
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             token = argv[++i];
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -265,6 +269,16 @@ int main(int argc, char **argv) {
     if (height < 240) height = 240;
     if (fps < 1) fps = 1;
     if (fps > 240) fps = 240;
+
+    /* Text probe: no window either, just the bidi + shaping pipeline. */
+    if (text_probe) {
+        if (!font_init()) return 1;
+        bool ok = font_probe(text_probe, 16);
+        if (!font_shaping_available())
+            fprintf(stderr, "claycord: built without HarfBuzz/FriBidi; "
+                            "Arabic will not join or reorder\n");
+        return ok ? 0 : 1;
+    }
 
     /* Token check: no window, no renderer, just the HTTP round trip. */
     if (check_token) return discord_check_token(check_token) ? 0 : 1;

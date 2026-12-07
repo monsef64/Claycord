@@ -173,8 +173,16 @@ jobs:
           # The demo has a line that mixes Arabic, Latin and a number, i.e. the
           # case where bidi and shaping have to agree. Render it and keep the
           # PNG as an artifact so the result can be looked at, not just trusted.
+          # What the pipeline did, in numbers: shaped narrower than isolated
+          # letters (joining), and a mixed Arabic/Latin line whose visual order
+          # starts with the Latin word (bidi). A picture cannot prove either.
+          ./build/claycord-headless --text-probe "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 Claycord 0.2" | tee arabic.log
+          grep -q "text-probe: shaping=on" arabic.log
+          grep -q "(joined)" arabic.log
+          grep -q "text-probe: base direction RTL" arabic.log
+          grep -q "text-probe: visual order: U+0043" arabic.log
           CLAYCORD_DEMO=1 ./build/claycord-headless --width 1280 --height 800 \
-            --frames 6 --screenshot build/arabic.png | tee arabic.log
+            --frames 6 --screenshot build/arabic.png | tee -a arabic.log
           test -s build/arabic.png || { echo "::error::no Arabic screenshot"; exit 1; }
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' arabic.log)
           echo "distinct colours sampled (Arabic demo): ${colours:-0}"

@@ -43,6 +43,12 @@ float font_measure(int px, const char *s, int len);
 void font_draw(Surface *surf, float x, float baseline, int px, Color c,
                const char *s, int len);
 
+/* Print, for `s`, the bidi runs and the shaped glyphs: direction, glyph ids
+ * and advances. `--text-probe` uses it so CI (and a bug report) can show what
+ * the text pipeline actually did instead of only a picture. Returns false when
+ * the string could not be shaped. */
+bool font_probe(const char *s, int px);
+
 /* Counters for the self test / --font-stats. */
 int font_cache_entries(void);
 int font_atlas_height(void);
