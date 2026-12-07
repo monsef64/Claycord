@@ -85,59 +85,56 @@ jobs:
           # Ubuntu's libharfbuzz-dev ships no static archive, and the release
           # binary is supposed to run without libharfbuzz.so.0 installed. Build
           # a minimal static HarfBuzz (no freetype/glib/icu/cairo: the shaper
-          # does not need them) and a static FriBidi into /opt/static-text.
+          # does not need them) and a static FriBidi.
           #
-          # --libdir=lib matters: on Debian-ish systems meson would otherwise
-          # install into $prefix/lib/x86_64-linux-gnu and pkg-config would go
-          # on resolving the *system* harfbuzz, so the archive would never be
-          # found. Everything is logged and replayed as annotations, because
-          # job logs are not always downloadable from automation.
+          # Everything goes into a prefix under $RUNNER_TEMP so no sudo is
+          # needed: sudo would hide the pip-installed meson from root's
+          # sys.path. --libdir=lib matters too - on Debian-ish systems meson
+          # would otherwise install into $prefix/lib/x86_64-linux-gnu, where
+          # pkg-config never looks.
+          #
+          # The log is replayed as annotations, because job logs are not always
+          # downloadable from automation.
           set -o pipefail
+          prefix="$RUNNER_TEMP/static-text"
           log=/tmp/static-text.log
           : > "$log"
           status=0
           (
             set -eux
-            sudo apt-get install -y --no-install-recommends ninja-build pkg-config
             python3 -m pip install --quiet --break-system-packages meson \
-              || sudo apt-get install -y meson
+              || python3 -m pip install --quiet --user meson
+            export PATH="$HOME/.local/bin:$PATH"
             meson --version
+            ninja --version || sudo apt-get install -y --no-install-recommends ninja-build
 
-            if [ ! -f /opt/static-text/lib/libharfbuzz.a ]; then
+            if [ ! -f "$prefix/lib/libharfbuzz.a" ]; then
               curl -sSL -o /tmp/hb.tar.xz \
                 https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz
               tar -C /tmp -xf /tmp/hb.tar.xz
               meson setup /tmp/hb-build /tmp/harfbuzz-10.1.0 \
                 --default-library=static --buildtype=release \
-                --prefix=/opt/static-text --libdir=lib \
+                --prefix="$prefix" --libdir=lib \
                 -Dtests=disabled -Ddocs=disabled -Dutilities=disabled \
                 -Dintrospection=disabled -Dfreetype=disabled -Dglib=disabled \
                 -Dgobject=disabled -Dicu=disabled -Dcairo=disabled -Dgraphite2=disabled
               ninja -C /tmp/hb-build
-              sudo ninja -C /tmp/hb-build install
+              ninja -C /tmp/hb-build install
             fi
 
-            if [ ! -f /opt/static-text/lib/libfribidi.a ]; then
+            if [ ! -f "$prefix/lib/libfribidi.a" ]; then
               curl -sSL -o /tmp/fb.tar.xz \
                 https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
               tar -C /tmp -xf /tmp/fb.tar.xz
               meson setup /tmp/fb-build /tmp/fribidi-1.0.16 \
                 --default-library=static --buildtype=release \
-                --prefix=/opt/static-text --libdir=lib \
+                --prefix="$prefix" --libdir=lib \
                 -Ddocs=false -Dtests=false -Dbin=false -Ddeprecated=true
               ninja -C /tmp/fb-build
-              sudo ninja -C /tmp/fb-build install
+              ninja -C /tmp/fb-build install
             fi
 
-            ls -l /opt/static-text/lib/libharfbuzz.a /opt/static-text/lib/libfribidi.a
-
-            # From here on every step resolves harfbuzz/fribidi to the static
-            # copies, which is what makes STATIC_HB work in the Makefile.
-            echo "PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
-
-            libdir=$(PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig pkg-config --variable=libdir harfbuzz)
-            echo "resolved harfbuzz libdir: $libdir"
-            test "$libdir" = "/opt/static-text/lib"
+            ls -l "$prefix/lib/libharfbuzz.a" "$prefix/lib/libfribidi.a"
           ) >> "$log" 2>&1 || status=$?
 
           if [ "$status" -ne 0 ]; then
@@ -147,7 +144,18 @@ jobs:
             tail -40 "$log" | while IFS= read -r line; do echo "::error::${line:0:300}"; done
             exit "$status"
           fi
-          tail -6 "$log"
+          tail -4 "$log"
+
+          # From here on every step resolves harfbuzz/fribidi to the static
+          # copies, which is what makes STATIC_HB work in the Makefile.
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          libdir=$(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --variable=libdir harfbuzz)
+          echo "resolved harfbuzz libdir: $libdir"
+          if [ "$libdir" != "$prefix/lib" ]; then
+            echo "::error::pkg-config still resolves harfbuzz to $libdir, not $prefix/lib"
+            exit 1
+          fi
+          echo "static HarfBuzz + FriBidi installed in $prefix"
 
       - name: Build Claycord
         run: |
