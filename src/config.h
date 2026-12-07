@@ -53,6 +53,7 @@
 #define COLOR_BG_MODAL      ((Clay_Color){17, 18, 20, 255})    /* #111214 */
 #define COLOR_ACCENT        ((Clay_Color){88, 101, 242, 255})  /* #5865f2 blurple */
 #define COLOR_ACCENT_SOFT   ((Clay_Color){78, 89, 215, 255})
+#define COLOR_ACCENT_HOVER  ((Clay_Color){104, 116, 245, 255})
 #define COLOR_TEXT_NORMAL   ((Clay_Color){219, 222, 225, 255}) /* #dbdee1 */
 #define COLOR_TEXT_MUTED    ((Clay_Color){128, 132, 142, 255}) /* #80848e */
 #define COLOR_TEXT_BRIGHT   ((Clay_Color){255, 255, 255, 255})

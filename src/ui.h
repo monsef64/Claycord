@@ -20,4 +20,20 @@ float ui_scale(void);
 /* Build and render one frame. */
 void ui_frame(float dt);
 
+/* Input snapshot for diagnostics (--debug-input). Cumulative counters are for
+ * the whole session; mouse/focus state is the current frame's. */
+typedef struct {
+    Vector2  mouse;
+    bool     mouseDown;
+    bool     windowFocused;
+    unsigned hovers;          /* Clay hover callbacks seen */
+    unsigned clicks;          /* presses Clay registered */
+    unsigned chars;           /* text (keyChar) characters received */
+    unsigned keys;            /* raw key presses received */
+    bool     textEventsWork;  /* at least one keyChar event ever arrived */
+    int      focusedField;
+} UiInputStats;
+
+void ui_input_stats(UiInputStats *out);
+
 #endif /* CLAYCORD_UI_H */

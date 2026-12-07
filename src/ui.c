@@ -136,6 +136,14 @@ static int   g_login_mode = 0;       /* 0 = token, 1 = credentials */
 static int   g_sel_guild = 0;
 static int   g_sel_channel = 0;
 
+/* Input diagnostics (see ui_input_stats()): lets `--debug-input` tell apart
+ * "events never arrive" from "events arrive but nothing reacts". */
+static bool     g_saw_char_input = false;
+static unsigned g_stat_hovers = 0;
+static unsigned g_stat_clicks = 0;
+static unsigned g_stat_chars = 0;
+static unsigned g_stat_keys = 0;
+
 static char g_token_input[TOKEN_MAX] = {0};
 static char g_email_input[256] = {0};
 static char g_password_input[256] = {0};
@@ -170,11 +178,18 @@ static void fmt_time(const char *iso, char *out, size_t n) {
  * the press happened this frame. */
 static void ui_click(Clay_ElementId id, Clay_PointerData pd, void *userData) {
     (void)id;
-    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME)
+    g_stat_hovers++;
+    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME) {
+        g_stat_clicks++;
         g_pending_click = (int)(intptr_t)userData;
+    }
 }
 
 /* ---- login screen -------------------------------------------------------- */
+
+/* Everything the user types goes through here; `caret` is drawn as a literal
+ * block so a focused field is unmistakable (there is no text cursor in a
+ * software-rendered Clay layout otherwise). */
 static void input_field(const char *label, const char *buf,
                         int focus_action, bool mask) {
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(16))},
@@ -183,39 +198,58 @@ static void input_field(const char *label, const char *buf,
     }
 
     char disp[1024];
+    int n = 0;
     if (mask) {
-        int n = (int)strlen(buf);
-        if (n > (int)sizeof(disp) - 1) n = (int)sizeof(disp) - 1;
-        for (int i = 0; i < n; i++) disp[i] = '*';
-        disp[n] = '\0';
+        int len = (int)strlen(buf);
+        if (len > (int)sizeof(disp) - 4) len = (int)sizeof(disp) - 4;
+        for (int i = 0; i < len; i++) disp[n++] = '*';
     } else {
-        str_cpy(disp, sizeof disp, buf[0] ? buf : "");
+        n = (int)strlen(buf);
+        if (n > (int)sizeof(disp) - 4) n = (int)sizeof(disp) - 4;
+        memcpy(disp, buf, (size_t)n);
     }
 
     bool focused = (g_focused_field == focus_action);
-    Clay_Color bg = focused ? C(COLOR_BG_INPUT) : C(COLOR_BG_HOVER);
+    Clay_ElementId fid = CLAY_IDI("InputField", focus_action);
+    bool hovered = Clay_PointerOver(fid);
+    bool pressed = hovered && IsMouseButtonDown(MOUSE_LEFT_BUTTON);
+
+    /* Blinking caret: visible as soon as the field has focus, which is the
+     * only feedback that tells the user their typing will land here. */
+    if (focused && ((int)(GetTime() * 2.0) % 2) == 0) disp[n++] = '|';
+    disp[n] = '\0';
+
+    Clay_Color bg = focused ? C(COLOR_BG_INPUT)
+                           : (pressed ? C(COLOR_BG_ACTIVE)
+                                      : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_HOVER)));
     Clay_BorderElementConfig border = focused
         ? (Clay_BorderElementConfig){ .width = {2, 2, 2, 2}, .color = C(COLOR_ACCENT) }
-        : (Clay_BorderElementConfig){0};
+        : (Clay_BorderElementConfig){ .width = {1, 1, 1, 1}, .color = C(COLOR_DIVIDER) };
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
+    CLAY(fid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
                        .padding = CLAY_PADDING_ALL(ui_f(10)),
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-          .backgroundColor = bg,
-          .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)),
-          .border = border }) {
+           .backgroundColor = bg,
+           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)),
+           .border = border }) {
         Clay_OnHover(ui_click, (void *)(intptr_t)focus_action);
-        CLAY_TEXT(disp[0] ? CSTR(disp) : CLAY_STRING(""), TXT(15, C(COLOR_TEXT_NORMAL)));
+        CLAY_TEXT(CSTR(disp), TXT(15, disp[0] ? C(COLOR_TEXT_NORMAL) : C(COLOR_TEXT_MUTED)));
     }
 }
 
 static void build_login_screen(void) {
+    const char *login_hint = g_app.needs_mfa
+        ? "Type the 6-digit 2FA code, then press Enter"
+        : (g_login_mode == 0
+            ? "Paste your token (Ctrl+V) or type it, then press Enter"
+            : "Type your email and password, then press Enter");
+
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
                        .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
           .backgroundColor = C(COLOR_BG_APP) }) {
         CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(420)),
-                                              CLAY_SIZING_FIXED(ui_f(520))},
+                                              CLAY_SIZING_FIT()},
                            .layoutDirection = CLAY_TOP_TO_BOTTOM,
                            .padding = CLAY_PADDING_ALL(ui_f(28)),
                            .childGap = ui_f(14),
@@ -230,13 +264,15 @@ static void build_login_screen(void) {
                       TXT(13, C(COLOR_TEXT_MUTED)));
 
             /* Mode toggle */
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(22))},
-                               .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
+            Clay_ElementId tid = CLAY_ID("ModeToggle");
+            bool toggled_hover = Clay_PointerOver(tid);
+            CLAY(tid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(22))},
+                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
                   .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)ACT_TOGGLE_MODE);
                 CLAY_TEXT(CSTR(g_login_mode ? "Use a token instead"
                                                   : "Login with email & password"),
-                          TXT(12, C(COLOR_ACCENT_SOFT)));
+                          TXT(12, toggled_hover ? C(COLOR_TEXT_BRIGHT) : C(COLOR_ACCENT_SOFT)));
             }
 
             if (g_app.needs_mfa) {
@@ -251,22 +287,33 @@ static void build_login_screen(void) {
             /* Login button */
             int login_action = g_app.needs_mfa ? ACT_LOGIN_CREDS
                                : (g_login_mode == 0 ? ACT_LOGIN_TOKEN : ACT_LOGIN_CREDS);
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(44))},
-                               .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-                  .backgroundColor = C(COLOR_ACCENT),
+            Clay_ElementId bid = CLAY_ID("LoginButton");
+            bool btn_hover = Clay_PointerOver(bid);
+            bool btn_down = btn_hover && IsMouseButtonDown(MOUSE_LEFT_BUTTON);
+            Clay_Color btn_bg = btn_down ? C(COLOR_ACCENT_SOFT)
+                                         : (btn_hover ? C(COLOR_ACCENT_HOVER) : C(COLOR_ACCENT));
+            CLAY(bid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(44))},
+                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
+                  .backgroundColor = btn_bg,
                   .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)(login_action << 16));
                 CLAY_TEXT(CSTR(g_app.connecting ? "Connecting..." : "Login"),
                           TXT(16, C(COLOR_TEXT_BRIGHT)));
             }
 
-            /* Status / error */
-            if (g_app.error[0] || g_app.status_text[0]) {
+            /* Status / error. Something is always shown, so a click or a
+             * keypress visibly does something even when the fields are empty. */
+            {
                 bool err = g_app.error[0] != '\0';
+                const char *msg = err ? g_app.error
+                                      : (g_app.status_text[0] ? g_app.status_text
+                                                              : login_hint);
                 CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                    .padding = CLAY_PADDING_ALL(ui_f(4)) } }) {
-                    CLAY_TEXT(CSTR(err ? g_app.error : g_app.status_text),
-                              TXT(13, err ? C(COLOR_RED) : C(COLOR_GREEN)));
+                    CLAY_TEXT(CSTR(msg),
+                              TXT(13, err ? C(COLOR_RED)
+                                          : (g_app.status_text[0] ? C(COLOR_GREEN)
+                                                                  : C(COLOR_TEXT_MUTED))));
                 }
             }
         }
@@ -469,13 +516,31 @@ static void handle_click(void) {
 
     switch (action) {
         case ACT_LOGIN_TOKEN:
+            if (!g_token_input[0]) {
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Enter your token first, then press Enter");
+                g_focused_field = ACT_FOCUS_TOKEN;
+                break;
+            }
             discord_login_token(g_token_input);
             break;
         case ACT_LOGIN_CREDS:
-            if (g_app.needs_mfa)
+            if (g_app.needs_mfa) {
+                if (!g_mfa_input[0]) {
+                    str_cpy(g_app.error, sizeof g_app.error, "Enter the 2FA code");
+                    g_focused_field = ACT_FOCUS_MFA;
+                    break;
+                }
                 discord_login_credentials(g_email_input, g_password_input, g_mfa_input);
-            else
+            } else {
+                if (!g_email_input[0] || !g_password_input[0]) {
+                    str_cpy(g_app.error, sizeof g_app.error,
+                            "Enter your email and password");
+                    g_focused_field = g_email_input[0] ? ACT_FOCUS_PASS : ACT_FOCUS_EMAIL;
+                    break;
+                }
                 discord_login_credentials(g_email_input, g_password_input, NULL);
+            }
             break;
         case ACT_TOGGLE_MODE:
             g_login_mode = g_login_mode ? 0 : 1;
@@ -517,6 +582,44 @@ static void handle_click(void) {
     }
 }
 
+/* Some X setups (XWayland without a working input method, for instance) never
+ * deliver keyChar events, so GetCharPressed() stays empty and typing appears
+ * completely dead. Map key codes to US-layout characters as a fallback. Most
+ * raylib key codes equal their ASCII value, which keeps this short. */
+static char key_to_ascii(int key, bool shift) {
+    if (key >= KEY_A && key <= KEY_Z) {
+        char c = (char)key;
+        return shift ? c : (char)(c - 'A' + 'a');
+    }
+    if (key >= KEY_ZERO && key <= KEY_NINE) {
+        static const char shifted[] = ")!@#$%^&*(";
+        return shift ? shifted[key - KEY_ZERO] : (char)key;
+    }
+    if (key >= KEY_KP_0 && key <= KEY_KP_9) return (char)('0' + (key - KEY_KP_0));
+
+    switch (key) {
+        case KEY_SPACE:         return ' ';
+        case KEY_PERIOD:        return shift ? '>' : '.';
+        case KEY_COMMA:         return shift ? '<' : ',';
+        case KEY_SLASH:         return shift ? '?' : '/';
+        case KEY_MINUS:         return shift ? '_' : '-';
+        case KEY_EQUAL:         return shift ? '+' : '=';
+        case KEY_SEMICOLON:     return shift ? ':' : ';';
+        case KEY_APOSTROPHE:    return shift ? '"' : '\'';
+        case KEY_LEFT_BRACKET:  return shift ? '{' : '[';
+        case KEY_RIGHT_BRACKET: return shift ? '}' : ']';
+        case KEY_BACKSLASH:     return shift ? '|' : '\\';
+        case KEY_GRAVE:         return shift ? '~' : '`';
+        case KEY_KP_ADD:        return '+';
+        case KEY_KP_SUBTRACT:   return '-';
+        case KEY_KP_MULTIPLY:   return '*';
+        case KEY_KP_DIVIDE:     return '/';
+        case KEY_KP_DECIMAL:    return '.';
+        case KEY_KP_EQUAL:      return '=';
+        default:                return 0;
+    }
+}
+
 static void handle_text_input(void) {
     char *buf = NULL;
     int maxlen = 0;
@@ -529,13 +632,56 @@ static void handle_text_input(void) {
         default: return;
     }
 
+    /* Append one character, ignoring overflow. */
+    #define APPEND_CHAR(c)                                                      \
+        do {                                                                    \
+            int len_ = (int)strlen(buf);                                        \
+            if (len_ < maxlen) { buf[len_] = (char)(c); buf[len_ + 1] = '\0'; } \
+        } while (0)
+
     int ch;
+    bool got_text = false;
     while ((ch = GetCharPressed()) != 0) {
-        if (ch >= 32 && ch <= 126) {
-            int len = (int)strlen(buf);
-            if (len < maxlen) { buf[len] = (char)ch; buf[len + 1] = '\0'; }
+        got_text = true;
+        g_saw_char_input = true;
+        g_stat_chars++;
+        if (ch >= 32 && ch <= 126) APPEND_CHAR(ch);
+    }
+
+    /* Ctrl+V pastes (tokens are long - nobody types them), Ctrl+U clears,
+     * Tab moves between the login fields. */
+    bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (ctrl && IsKeyPressed(KEY_V)) {
+        const char *clip = GetClipboardText();
+        if (clip) {
+            for (const char *p = clip; *p; p++)
+                if (*p >= 32 && *p <= 126) APPEND_CHAR(*p);
+            g_stat_chars++;
         }
     }
+    if (ctrl && IsKeyPressed(KEY_U)) buf[0] = '\0';
+    if (IsKeyPressed(KEY_TAB)) {
+        if (g_app.needs_mfa) {
+            g_focused_field = ACT_FOCUS_MFA;
+        } else if (g_login_mode == 0) {
+            g_focused_field = ACT_FOCUS_TOKEN;
+        } else {
+            g_focused_field = (g_focused_field == ACT_FOCUS_EMAIL) ? ACT_FOCUS_PASS
+                                                                  : ACT_FOCUS_EMAIL;
+        }
+    }
+
+    /* Raw key fallback (see key_to_ascii). Skipped once real text events have
+     * been seen, otherwise every character would be typed twice. */
+    bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    int key;
+    while ((key = GetKeyPressed()) != 0) {
+        g_stat_keys++;
+        if (got_text || g_saw_char_input) continue;
+        char c = key_to_ascii(key, shift);
+        if (c >= 32 && c <= 126) APPEND_CHAR(c);
+    }
+    #undef APPEND_CHAR
     if (IsKeyPressed(KEY_BACKSPACE)) {
         int len = (int)strlen(buf);
         if (len > 0) buf[len - 1] = '\0';
@@ -551,6 +697,44 @@ static void handle_text_input(void) {
     }
 }
 
+/* Keyboard navigation for the main screen: arrow keys move between guilds
+ * (left/right) and channels (up/down). Clicks are the normal path, but this
+ * keeps the app usable when a window never receives pointer events. */
+static void handle_navigation(void) {
+    if (!g_app.logged_in) return;
+
+    size_t guilds = state_guild_count();
+    size_t channels = state_selected_channel_count();
+    bool changed = false;
+
+    if (guilds > 0 && IsKeyPressed(KEY_LEFT)) {
+        size_t g = (size_t)(int)state_selected_guild();
+        state_select_guild((int)((g == 0) ? guilds - 1 : g - 1));
+        changed = true;
+    }
+    if (guilds > 0 && IsKeyPressed(KEY_RIGHT)) {
+        size_t g = (size_t)(int)state_selected_guild();
+        state_select_guild((int)((g + 1) % guilds));
+        changed = true;
+    }
+    if (channels > 0 && IsKeyPressed(KEY_DOWN)) {
+        size_t c = (size_t)(int)state_selected_channel();
+        state_select_channel((int)((c + 1) % channels));
+        changed = true;
+    }
+    if (channels > 0 && IsKeyPressed(KEY_UP)) {
+        size_t c = (size_t)(int)state_selected_channel();
+        state_select_channel((int)((c == 0) ? channels - 1 : c - 1));
+        changed = true;
+    }
+
+    if (changed && state_selected_message_count() == 0) {
+        char cid[32];
+        state_selected_channel_id(cid, sizeof cid);
+        if (cid[0]) discord_fetch_messages(cid);
+    }
+}
+
 /* ---- frame --------------------------------------------------------------- */
 void ui_frame(float dt) {
     frame_strings_reset();
@@ -558,7 +742,16 @@ void ui_frame(float dt) {
     int w = GetScreenWidth(), h = GetScreenHeight();
     g_ui_scale = ui_scale_for_height(h);
 
-    if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
+    /* Keyboard focus: the composer while chatting, otherwise a login field.
+     * Focus is set up front on purpose - before this, nothing was focused
+     * until the user managed to click a field, and typing appeared to do
+     * nothing at all. */
+    if (g_app.logged_in) {
+        g_focused_field = ACT_FOCUS_COMPOSER;
+    } else if (g_focused_field == 0) {
+        g_focused_field = g_app.needs_mfa ? ACT_FOCUS_MFA
+                        : (g_login_mode ? ACT_FOCUS_EMAIL : ACT_FOCUS_TOKEN);
+    }
 
     Vector2 mouse = GetMousePosition();
     float wheel = GetMouseWheelMove();
@@ -591,7 +784,21 @@ void ui_frame(float dt) {
     ClayRaylib_Render(cmds, ClayRaylib_Fonts());
 
     handle_text_input();
+    handle_navigation();
     handle_click();
+}
+
+void ui_input_stats(UiInputStats *out) {
+    if (!out) return;
+    out->mouse = GetMousePosition();
+    out->mouseDown = IsMouseButtonDown(MOUSE_LEFT_BUTTON);
+    out->windowFocused = IsWindowFocused();
+    out->hovers = g_stat_hovers;
+    out->clicks = g_stat_clicks;
+    out->chars = g_stat_chars;
+    out->keys = g_stat_keys;
+    out->textEventsWork = g_saw_char_input;
+    out->focusedField = g_focused_field;
 }
 
 void ui_load_fonts(void) {

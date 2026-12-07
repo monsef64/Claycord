@@ -170,6 +170,7 @@ static void print_usage(void) {
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60; lower it if the\n");
     printf("                       window feels sluggish on a slow X server)\n");
+    printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
@@ -184,6 +185,7 @@ int main(int argc, char **argv) {
     const char *token = NULL;
     float scale = 0.0f;             /* 0 = derive from the window height */
     int fps = 60;
+    bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
@@ -199,6 +201,8 @@ int main(int argc, char **argv) {
             scale = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             fps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--debug-input") == 0) {
+            debug_input = true;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -246,6 +250,10 @@ int main(int argc, char **argv) {
     }
 
     printf("Claycord %s - renderer: %s\n", CLAYCORD_VERSION, renderer_name());
+    printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
+           "arrow keys move between guilds/channels\n");
+    printf("claycord: run with --debug-input to print mouse/keyboard state\n");
+    fflush(stdout);
     start_watchdog();
 
     /* ---- Clay initialisation ---- */
@@ -285,8 +293,21 @@ int main(int argc, char **argv) {
         g_stage = STAGE_IDLE;
         g_heartbeat++;
         g_frames_drawn = (unsigned)drawn + 1u;
+        drawn++;
 
-        if (frames > 0 && ++drawn >= frames) break;
+        if (debug_input && (drawn % (unsigned)fps) == 0) {
+            UiInputStats stats;
+            ui_input_stats(&stats);
+            fprintf(stderr,
+                    "claycord: input mouse=(%.0f,%.0f) mouseDown=%d windowFocused=%d "
+                    "field=%d hovers=%u clicks=%u chars=%u keys=%u textEvents=%d\n",
+                    stats.mouse.x, stats.mouse.y, stats.mouseDown,
+                    stats.windowFocused, stats.focusedField,
+                    stats.hovers, stats.clicks, stats.chars, stats.keys,
+                    stats.textEventsWork);
+        }
+
+        if (frames > 0 && drawn >= frames) break;
     }
 
     if (screenshot) {

@@ -65,6 +65,35 @@ make M32=1      # 32-bit build
 ./claycord --help
 ```
 
+### Keyboard
+
+The token field (or email field) has focus as soon as the window opens, shown by
+a blinking caret, so typing works immediately:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+V` | paste the token from the clipboard |
+| `Ctrl+U` | clear the focused input |
+| `Tab` | switch between the email / password fields |
+| `Enter` | log in (or send, in the message composer) |
+| `Left` / `Right` | previous / next guild |
+| `Up` / `Down` | previous / next channel |
+| `Backspace` | delete the last character |
+
+If a window ever receives no pointer events, the arrow keys still navigate the
+guild and channel lists. `--debug-input` prints the mouse position, button
+state, window focus and how many hover/click/key/text events reached the UI
+once a second - that distinguishes "the window gets no events" from "events
+arrive but nothing reacts":
+
+```
+claycord: input mouse=(640,400) mouseDown=0 windowFocused=1 field=6 hovers=12 clicks=1 chars=24 keys=24 textEvents=1
+```
+
+If `textEvents` stays 0, the X input method is not delivering characters and
+claycord falls back to mapping key codes to US-layout characters, so typing
+still works.
+
 ### Text size and sharpness
 
 The layout is authored for a ~620px-tall window and scaled with the window
