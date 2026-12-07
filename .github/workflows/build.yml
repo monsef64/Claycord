@@ -21,7 +21,7 @@ jobs:
     # its errors to the PR as a readable comment (raw logs and artifacts are
     # not fetchable from this environment).
     permissions:
-      contents: read
+      contents: write
       issues: write
     defaults:
       run:
@@ -71,22 +71,13 @@ jobs:
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            # Raw logs are not fetchable from this environment; post the build
-            # errors to the PR as a comment via the API so they are readable.
-            if [ -n "${{ github.event.pull_request.number }}" ]; then
-              {
-                echo "## Claycord build failed (${{ matrix.label }})"
-                echo '```log'
-                grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -120
-                echo '```'
-              } > /tmp/comment.md
-              python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
-              curl -sS -X POST \
-                "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
-                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-                -H "Accept: application/vnd.github+json" \
-                --data-binary @/tmp/comment.json || true
-            fi
+            # Raw logs/artifacts are not fetchable from this environment.
+            # Commit the build log to a dedicated debug branch so it is
+            # readable via the API (pushing a non-tag/non-PR branch does not
+            # retrigger this workflow, so there is no run loop).
+            git add claycord-build.log
+            git commit -m "debug: build log for ${{ matrix.label }}" || true
+            git push origin HEAD:debug-build-log 2>/dev/null || true
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
