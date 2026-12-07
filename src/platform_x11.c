@@ -36,6 +36,7 @@ typedef struct {
     Window win;
     GC gc;
     XImage *img;
+    unsigned char *fb_mem;   /* the pixels XPutImage reads; owned by us */
     int screen;
     Atom wm_delete;
 
@@ -76,28 +77,55 @@ static struct rawfb_pl pl_from_visual(Visual *vis) {
     return pl;
 }
 
-/* (Re)create the XImage that wraps the framebuffer. X allocates the pixels;
- * Platform::pixels points into them. */
-static bool make_image(Platform *p, X11 *x, int w, int h) {
+/* (Re)create the framebuffer and the XImage that wraps it.
+ *
+ * XCreateImage() does NOT allocate pixels when it is handed a NULL data
+ * pointer - it stores the NULL and leaves the first draw to crash. So the
+ * buffer is allocated here, handed to Xlib, and owned by this file: X is told
+ * not to free it (data is cleared before XDestroyImage) and it is released
+ * with free(). */
+static void destroy_image(X11 *x) {
     if (x->img) {
-        x->img->data = NULL;         /* the buffer is X's; do not double free */
+        x->img->data = NULL;
         XDestroyImage(x->img);
         x->img = NULL;
     }
+    free(x->fb_mem);
+    x->fb_mem = NULL;
+}
+
+static bool make_image(Platform *p, X11 *x, int w, int h) {
+    destroy_image(x);
 
     Visual *vis = DefaultVisual(x->dpy, x->screen);
     int depth = DefaultDepth(x->dpy, x->screen);
 
-    x->img = XCreateImage(x->dpy, vis, (unsigned)depth, ZPixmap, 0, NULL,
-                          (unsigned)w, (unsigned)h, 32, 0);
-    if (!x->img) return false;
+    /* XPutImage wants a row stride that is a multiple of the bitmap pad (32). */
+    int bits_pp = (depth <= 16) ? 16 : 32;
+    int bytes_pp = bits_pp / 8;
+    int pitch = ((w * bits_pp + 31) / 32) * 4;
 
-    p->pixels = (unsigned char *)x->img->data;
+    unsigned char *mem = calloc((size_t)pitch * (size_t)h, 1);
+    if (!mem) {
+        fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
+        return false;
+    }
+
+    x->img = XCreateImage(x->dpy, vis, (unsigned)depth, ZPixmap, 0, (char *)mem,
+                          (unsigned)w, (unsigned)h, 32, pitch);
+    if (!x->img) {
+        free(mem);
+        return false;
+    }
+
+    trace("framebuffer allocated");
+    x->fb_mem = mem;
+    p->pixels = mem;
     p->width = w;
     p->height = h;
-    p->pitch = x->img->bytes_per_line;
+    p->pitch = pitch;
     p->pl = pl_from_visual(vis);
-    p->pl.bytesPerPixel = (unsigned char)(x->img->bits_per_pixel / 8);
+    p->pl.bytesPerPixel = (unsigned char)bytes_pp;
     return true;
 }
 
@@ -467,11 +495,7 @@ void platform_shutdown(Platform *p) {
     X11 *x = p->impl;
     if (!x) return;
 
-    if (x->img) {
-        x->img->data = NULL;
-        XDestroyImage(x->img);
-        x->img = NULL;
-    }
+    destroy_image(x);
     if (x->ic) XDestroyIC(x->ic);
     if (x->im) XCloseIM(x->im);
     if (x->gc) XFreeGC(x->dpy, x->gc);

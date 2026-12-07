@@ -7,10 +7,48 @@
  * pixels Claycord produces are identical either way.
  */
 #include "nk_app.h"
+#include "util.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+/* Last-resort font lookup: the first *.ttf under a font directory. Distributions
+ * disagree wildly about paths, so guessing a fixed list is not enough. */
+static const char *scan_font_dir(const char *dir, int depth, char *out, size_t out_sz) {
+    if (depth <= 0) return NULL;
+
+    DIR *d = opendir(dir);
+    if (!d) return NULL;
+
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+        if (entry->d_name[0] == '.') continue;
+
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
+
+        size_t len = strlen(entry->d_name);
+        if (len > 4 && strcasecmp(entry->d_name + len - 4, ".ttf") == 0) {
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                fclose(f);
+                closedir(d);
+                str_cpy(out, out_sz, path);
+                return out;
+            }
+        }
+
+        if (scan_font_dir(path, depth - 1, out, out_sz)) {
+            closedir(d);
+            return out;
+        }
+    }
+    closedir(d);
+    return NULL;
+}
 
 /* Font sizes baked into the atlas. Every size the UI asks for is snapped to
  * one of these, so glyphs are always drawn 1:1 from a 1:1 rasterisation (a
@@ -52,9 +90,12 @@ static const char *find_font(void) {
             fclose(f);
             return FONT_CANDIDATES[i];
         }
-        if (getenv("CLAYCORD_TRACE"))
-            fprintf(stderr, "trace: no font at %s\n", FONT_CANDIDATES[i]);
     }
+
+    static char found[1024];
+    if (scan_font_dir("/usr/share/fonts", 3, found, sizeof found)) return found;
+    if (scan_font_dir("/usr/local/share/fonts", 2, found, sizeof found)) return found;
+    if (getenv("CLAYCORD_TRACE")) fprintf(stderr, "trace: no .ttf under /usr/share/fonts\n");
     return NULL;
 }
 
