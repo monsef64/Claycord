@@ -127,6 +127,9 @@ void state_selected_guild_name(char *out, size_t out_sz);
 void state_selected_channel_info(char *name, size_t name_sz,
                                  char *topic, size_t topic_sz);
 void state_selected_channel_name(char *out, size_t out_sz);
+
+/* Discord channel type of the selection (1 = DM, 3 = group DM, 0 = text). */
+int  state_selected_channel_type(void);
 void state_selected_channel_id(char *out, size_t out_sz);
 
 /* Selection changes (called by the UI on click). */

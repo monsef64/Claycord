@@ -54,6 +54,7 @@ COMMON_SRC := \
     src/theme.c \
     src/nk_app.c \
     src/pixfmt.c \
+    src/textfield.c \
     src/nk_impl.c \
     src/stb_impl.c \
     src/util.c \

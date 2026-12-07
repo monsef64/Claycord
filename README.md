@@ -94,15 +94,26 @@ whole window read as blue — `graphite` is the neutral one.
 The token field (or email field) has focus as soon as the window opens, shown by
 a blinking caret, so typing works immediately:
 
+The login fields are a real single-line editor: the caret goes where you click,
+long values scroll instead of running out of the box, and the usual editing keys
+work.
+
 | Key | Action |
 | --- | --- |
-| `Ctrl+V` | paste the token from the clipboard |
-| `Ctrl+U` | clear the focused input |
+| `Ctrl+V` / `Ctrl+C` / `Ctrl+X` | paste / copy / cut (a selection, otherwise nothing) |
+| `Ctrl+A` | select all |
+| `Shift+Left/Right`, `Shift+Home/End` | extend the selection |
+| `Ctrl+Left/Right` | jump a word |
+| `Backspace` / `Delete` | delete the selection, or one character / the word with `Ctrl` |
+| `Home` / `End` | start / end |
 | `Tab` | switch between the email / password fields |
 | `Enter` | log in (or send, in the message composer) |
-| `Left` / `Right` | previous / next guild |
-| `Up` / `Down` | previous / next channel |
-| `Backspace` | delete the last character |
+| `Alt+Left` / `Alt+Right` | previous / next guild while the composer has focus |
+| `Alt+Up` / `Alt+Down` | previous / next channel while the composer has focus |
+
+Plain arrow keys move the caret inside the composer, so guild/channel
+navigation sits on `Alt` once you are typing (there is no composer on the login
+screen, where the arrows move between fields instead).
 
 If a window ever receives no pointer events, the arrow keys still navigate the
 guild and channel lists. `--debug-input` prints the mouse position, button
@@ -267,6 +278,10 @@ claycord prints `window teardown is taking too long, exiting anyway` and exits.
   for a TOTP code and posts `/auth/mfa/totp` with the returned ticket.
 - **Channels:** guild list, channel list, message history (`GET /channels/{id}/messages`)
   and sending (`POST /channels/{id}/messages`), plus live `MESSAGE_CREATE` events.
+- **Servers and DMs:** `READY` only carries guild *ids* (names come later with
+  `GUILD_CREATE`) and no longer lists DM channels at all, so after `READY` the
+  client also asks REST for `/users/@me/guilds` and `/users/@me/channels`. New
+  DMs arrive as `CHANNEL_CREATE`. "Direct Messages" sits at the top of the rail.
 
 > Discord's user-account gateway requires the appropriate intents (see
 > `src/config.h`). This project is an experiment and is not affiliated with Discord.

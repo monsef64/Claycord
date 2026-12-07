@@ -454,6 +454,79 @@ static void add_channels_from_array(const char *guild_id, cJSON *channels) {
     }
 }
 
+/* The rail entry that holds DM and group-DM channels. */
+#define DM_GUILD_ID "__dm__"
+#define DM_GUILD_NAME "Direct Messages"
+
+/* Discord's READY only lists guild *ids* (names arrive with GUILD_CREATE, which
+ * can be seconds later or not at all for unavailable guilds), and it stopped
+ * sending `private_channels` years ago. Both lists are therefore fetched once
+ * over REST so the rail is never empty on a healthy account. */
+static void fetch_guild_list(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me/guilds", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    int n = cJSON_GetArraySize(j), named = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *g = cJSON_GetArrayItem(j, i);
+        char id[32], name[USERNAME_MAX];
+        j_copy_str(g, "id", id, sizeof id);
+        j_copy_str(g, "name", name, sizeof name);
+        if (!id[0]) continue;
+        state_add_guild(id, name, false);
+        if (name[0]) named++;
+    }
+    cJSON_Delete(j);
+    fprintf(stderr, "claycord: /users/@me/guilds -> %d guilds (%d named)\n", n, named);
+}
+
+static void add_dm_channel(cJSON *c) {
+    int type = (int)j_get_int(c, "type", 0);
+    if (type != 1 && type != 3) return; /* 1 = DM, 3 = group DM */
+    char id[32], name[USERNAME_MAX] = "";
+    j_copy_str(c, "id", id, sizeof id);
+    if (!id[0]) return;
+
+    /* A named group DM has a name; otherwise use the other participant. */
+    j_copy_str(c, "name", name, sizeof name);
+    if (!name[0]) {
+        cJSON *recips = cJSON_GetObjectItemCaseSensitive(c, "recipients");
+        if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
+            cJSON *r0 = cJSON_GetArrayItem(recips, 0);
+            const char *rn = j_get_str(r0, "global_name");
+            j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
+        }
+    }
+    if (!name[0]) str_cpy(name, sizeof name, "Direct Message");
+
+    state_add_guild(DM_GUILD_ID, DM_GUILD_NAME, true);
+    state_add_channel(DM_GUILD_ID, id, name, type, "");
+}
+
+static void fetch_dm_list(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me/channels", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    int n = cJSON_GetArraySize(j), dms = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *c = cJSON_GetArrayItem(j, i);
+        int type = (int)j_get_int(c, "type", 0);
+        if (type != 1 && type != 3) continue;
+        add_dm_channel(c);
+        dms++;
+    }
+    cJSON_Delete(j);
+    fprintf(stderr, "claycord: /users/@me/channels -> %d DM channels\n", dms);
+}
+
 static void on_ready(cJSON *d, char **session_id) {
     g_app.gateway_ready = true;
     str_cpy(g_app.status_text, sizeof g_app.status_text, "Connected");
@@ -482,24 +555,13 @@ static void on_ready(cJSON *d, char **session_id) {
         }
     }
     /* Direct messages. */
+    /* Older payloads still carry private_channels; newer ones do not, which is
+     * why fetch_dm_list() runs after READY as well. */
     cJSON *pcs = cJSON_GetObjectItemCaseSensitive(d, "private_channels");
-    if (cJSON_IsArray(pcs) && cJSON_GetArraySize(pcs) > 0) {
-        state_add_guild("__dm__", "Direct Messages", true);
+    if (cJSON_IsArray(pcs)) {
         int n = cJSON_GetArraySize(pcs);
-        for (int i = 0; i < n; i++) {
-            cJSON *pc = cJSON_GetArrayItem(pcs, i);
-            char id[32];
-            j_copy_str(pc, "id", id, sizeof id);
-            /* Use the first recipient's name as the DM title. */
-            char name[USERNAME_MAX] = "DM";
-            cJSON *recips = cJSON_GetObjectItemCaseSensitive(pc, "recipients");
-            if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
-                cJSON *r0 = cJSON_GetArrayItem(recips, 0);
-                const char *rn = j_get_str(r0, "global_name");
-                j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
-            }
-            state_add_channel("__dm__", id, name, 1, "");
-        }
+        for (int i = 0; i < n; i++)
+            add_dm_channel(cJSON_GetArrayItem(pcs, i));
     }
 }
 
@@ -537,11 +599,40 @@ static void on_message_create(cJSON *d) {
     state_add_message(channel_id, &msg);
 }
 
+/* A DM/group DM can appear at any time (someone messages you). */
+static void on_channel_create(cJSON *d) {
+    if (!d) return;
+    int type = (int)j_get_int(d, "type", 0);
+    if (type == 1 || type == 3) {
+        add_dm_channel(d);
+        return;
+    }
+    /* A channel created inside a guild we already know about. */
+    char guild_id[32], id[32], name[USERNAME_MAX], topic[1024];
+    j_copy_str(d, "guild_id", guild_id, sizeof guild_id);
+    j_copy_str(d, "id", id, sizeof id);
+    if (!guild_id[0] || !id[0]) return;
+    const char *nm = j_get_str(d, "name");
+    str_cpy(name, sizeof name, nm ? nm : "");
+    j_copy_str(d, "topic", topic, sizeof topic);
+    state_add_channel(guild_id, id, name, type, topic);
+}
+
+static void on_guild_update(cJSON *d) {
+    if (!d) return;
+    char id[32], name[USERNAME_MAX];
+    j_copy_str(d, "id", id, sizeof id);
+    j_copy_str(d, "name", name, sizeof name);
+    if (id[0] && name[0]) state_add_guild(id, name, false);
+}
+
 static int handle_dispatch(const char *t, cJSON *d, char **session_id) {
     if (!t) return HM_NORMAL;
     if (strcmp(t, "READY") == 0)               on_ready(d, session_id);
     else if (strcmp(t, "GUILD_CREATE") == 0)    on_guild_create(d);
     else if (strcmp(t, "MESSAGE_CREATE") == 0)  on_message_create(d);
+    else if (strcmp(t, "CHANNEL_CREATE") == 0)  on_channel_create(d);
+    else if (strcmp(t, "GUILD_UPDATE") == 0)    on_guild_update(d);
     /* Other events (PRESENCE, TYPING, etc.) are intentionally ignored. */
     return HM_NORMAL;
 }
@@ -619,6 +710,7 @@ static void *net_thread(void *arg) {
     char *session_id = NULL;
     bool resume = false;
     long last_seq = -1;
+    bool lists_synced = false;
     g_running = true;
 
     while (!g_stop) {
@@ -660,6 +752,15 @@ static void *net_thread(void *arg) {
                 last_seq = seq;
                 free(msg);
                 if (r == HM_RECONNECT) inner_stop = true;
+
+                /* READY gave us user + guild ids; fill in the names and the DM
+                 * list from REST so the rail is populated even when
+                 * GUILD_CREATE is slow or the payload has no DM channels. */
+                if (!lists_synced && g_app.gateway_ready) {
+                    lists_synced = true;
+                    fetch_guild_list();
+                    fetch_dm_list();
+                }
             } else if (st == WS_CLOSED || st == WS_ERROR) {
                 inner_stop = true;
             }

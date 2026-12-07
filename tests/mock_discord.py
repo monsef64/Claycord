@@ -30,6 +30,12 @@ CHANNELS = [
     {"id": "201", "type": 0, "name": "rendering", "position": 1, "guild_id": "100"},
     {"id": "202", "type": 0, "name": "off-topic", "position": 2, "guild_id": "100"},
 ]
+DMS = [
+    {"id": "900", "type": 1, "recipients": [
+        {"id": "3", "username": "dmfriend", "global_name": "DM Friend", "discriminator": "0"}]},
+    {"id": "901", "type": 3, "name": "study group", "recipients": [
+        {"id": "3", "username": "dmfriend"}, {"id": "4", "username": "ada"}]},
+]
 MESSAGES = [
     {"id": "300", "channel_id": "200", "content": "hello from the mock", "timestamp": "2026-12-07T15:00:00.000000+00:00",
      "author": {"id": "1", "username": "ada", "global_name": "ada", "discriminator": "0"}},
@@ -121,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v10/users/@me/guilds": GUILDS,
             "/api/v10/guilds/100/channels": CHANNELS,
             "/api/v10/channels/200/messages": MESSAGES,
+            "/api/v10/users/@me/channels": DMS,
         }
         if path in routes:
             self.send_chunked(200, routes[path])

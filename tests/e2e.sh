@@ -66,6 +66,8 @@ grep -q "token accepted (logged in as mockuser)" "$SESSION_LOG" || fail "token n
 "$BIN" --token mocktoken123 --frames 150 --fps 30 \
     --screenshot "$TMP/session.png" >"$SESSION_LOG" 2>&1 || fail "session run exited non-zero"
 grep -q "ws identify" "$MOCK_LOG" || fail "client never sent IDENTIFY over the gateway"
+grep -q "guilds (" "$SESSION_LOG" || fail "client never fetched the guild list"
+grep -q "DM channels" "$SESSION_LOG" || fail "client never fetched the DM channels"
 grep -q "channel maxima r=.* g=.* b=" "$SESSION_LOG" || fail "no render statistics"
 
 colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$SESSION_LOG" | head -1)

@@ -89,7 +89,17 @@ Guild *state_add_guild(const char *id, const char *name, bool is_dm) {
         g_app.guilds = ng;
         g_app.guild_cap = ncap;
     }
-    Guild *g = &g_app.guilds[g_app.guild_count++];
+    /* "Direct Messages" belongs at the top of the rail, like Discord. */
+    Guild *g;
+    if (is_dm && g_app.guild_count > 0) {
+        memmove(&g_app.guilds[1], &g_app.guilds[0],
+                g_app.guild_count * sizeof(Guild));
+        if (g_app.selected_guild >= 0) g_app.selected_guild++;
+        g = &g_app.guilds[0];
+    } else {
+        g = &g_app.guilds[g_app.guild_count];
+    }
+    g_app.guild_count++;
     memset(g, 0, sizeof(*g));
     str_cpy(g->id, sizeof(g->id), id);
     str_cpy(g->name, sizeof(g->name), name);
@@ -249,6 +259,14 @@ void state_selected_guild_name(char *out, size_t out_sz) {
     Guild *g = selected_guild_locked();
     if (g) str_cpy(out, out_sz, g->name);
     state_unlock();
+}
+
+int state_selected_channel_type(void) {
+    state_lock();
+    Channel *c = selected_channel_locked();
+    int type = c ? c->type : -1;
+    state_unlock();
+    return type;
 }
 
 void state_selected_channel_info(char *name, size_t name_sz,

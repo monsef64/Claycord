@@ -27,6 +27,7 @@
 #include "config.h"
 #include "discord.h"
 #include "state.h"
+#include "textfield.h"
 #include "util.h"
 
 /* ---- focus targets ------------------------------------------------------- */
@@ -195,6 +196,9 @@ static int  g_focus = F_NONE;
 static bool g_focus_requested;
 static int  g_login_mode;          /* 0 = token, 1 = email + password */
 
+static TextField g_tf_token, g_tf_email, g_tf_pass, g_tf_mfa;
+static int g_drag_field = F_NONE;   /* field being drag-selected */
+
 static char g_token_input[TOKEN_MAX] = {0};
 static char g_email_input[256] = {0};
 static char g_password_input[256] = {0};
@@ -247,6 +251,16 @@ static char *field_buffer(int field) {
     }
 }
 
+static TextField *field_tf(int field) {
+    switch (field) {
+        case F_TOKEN: return &g_tf_token;
+        case F_EMAIL: return &g_tf_email;
+        case F_PASS:  return &g_tf_pass;
+        case F_MFA:   return &g_tf_mfa;
+        default:      return NULL;
+    }
+}
+
 static int field_max(int field) {
     switch (field) {
         case F_TOKEN: return TOKEN_MAX - 1;
@@ -263,36 +277,91 @@ static void feed_field(void) {
     if (g_app.logged_in) return;
 
     char *buf = field_buffer(g_focus);
-    if (!buf) return;
-    int maxlen = field_max(g_focus);
+    TextField *tf = field_tf(g_focus);
+    if (!buf || !tf) return;
+    int cap = field_max(g_focus) + 1;
+    tf_sync(tf, buf, cap);
 
-    #define APPEND_CHAR(c)                                                     \
-        do {                                                                   \
-            int len_ = (int)strlen(buf);                                       \
-            if (len_ < maxlen) { buf[len_] = (char)(c); buf[len_ + 1] = '\0'; } \
-        } while (0)
+    const struct nk_input *in = &g_ctx->input;
+    bool ctrl = nk_input_is_key_down(in, NK_KEY_CTRL) != 0;
+    bool shift = nk_input_is_key_down(in, NK_KEY_SHIFT) != 0;
 
-    for (int i = 0; i < g_ctx->input.keyboard.text_len; i++) {
-        unsigned char c = (unsigned char)g_ctx->input.keyboard.text[i];
-        if (c >= 32 && c <= 126) APPEND_CHAR(c);
+    /* Printable characters first: they replace any selection. */
+    for (int i = 0; i < in->keyboard.text_len; i++) {
+        unsigned char c = (unsigned char)in->keyboard.text[i];
+        if (c < 32 || c > 126) continue;
+        char one[2] = { (char)c, '\0' };
+        tf_insert(tf, buf, cap, one);
     }
 
-    bool ctrl = nk_input_is_key_down(&g_ctx->input, NK_KEY_CTRL) != 0;
-    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_PASTE)) {
-        char clip[8192];
-        if (platform_clipboard_get(&g_app_nk->plat, clip, sizeof clip))
-            for (const char *p = clip; *p; p++)
-                if (*p >= 32 && *p <= 126) APPEND_CHAR(*p);
+    /* Movement and editing keys. */
+    static const struct { enum nk_keys key; TfKey tf; } MAP[] = {
+        { NK_KEY_LEFT,             TF_KEY_LEFT },
+        { NK_KEY_RIGHT,            TF_KEY_RIGHT },
+        { NK_KEY_UP,               TF_KEY_HOME },
+        { NK_KEY_DOWN,             TF_KEY_END },
+        { NK_KEY_TEXT_LINE_START,  TF_KEY_HOME },
+        { NK_KEY_TEXT_LINE_END,    TF_KEY_END },
+        { NK_KEY_BACKSPACE,        TF_KEY_BACKSPACE },
+        { NK_KEY_DEL,              TF_KEY_DELETE },
+        { NK_KEY_TEXT_SELECT_ALL,  TF_KEY_SELECT_ALL },
+    };
+    for (size_t i = 0; i < sizeof MAP / sizeof MAP[0]; i++) {
+        if (!nk_input_is_key_pressed(in, MAP[i].key)) continue;
+        TfKey k = MAP[i].tf;
+        if (ctrl) {
+            if (k == TF_KEY_LEFT) k = TF_KEY_WORD_LEFT;
+            else if (k == TF_KEY_RIGHT) k = TF_KEY_WORD_RIGHT;
+            else if (k == TF_KEY_BACKSPACE) k = TF_KEY_WORD_BACKSPACE;
+        }
+        tf_key(tf, buf, cap, k, shift);
     }
-    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_CUT)) buf[0] = '\0';
-    if (nk_input_is_key_pressed(&g_ctx->input, NK_KEY_BACKSPACE)) {
-        int len = (int)strlen(buf);
-        if (len > 0) buf[len - 1] = '\0';
+
+    /* Clipboard. Only the characters the field accepts are pasted. */
+    if (ctrl && nk_input_is_key_pressed(in, NK_KEY_PASTE)) {
+        static char clip[8192];
+        if (platform_clipboard_get(&g_app_nk->plat, clip, sizeof clip)) {
+            char clean[TOKEN_MAX];
+            int n = 0;
+            for (const char *p = clip; *p && n < cap - 1; p++)
+                if ((unsigned char)*p >= 32 && (unsigned char)*p <= 126)
+                    clean[n++] = *p;
+            clean[n] = '\0';
+            if (n) tf_insert(tf, buf, cap, clean);
+        }
     }
-    #undef APPEND_CHAR
+    if (ctrl && nk_input_is_key_pressed(in, NK_KEY_CUT)) {
+        char sel[TOKEN_MAX];
+        if (tf_copy(tf, buf, sel, (int)sizeof sel)) {
+            platform_clipboard_set(&g_app_nk->plat, sel, strlen(sel));
+            tf_key(tf, buf, cap, TF_KEY_DELETE, false);
+        }
+    }
+    if (ctrl && nk_input_is_key_pressed(in, NK_KEY_COPY)) {
+        char sel[TOKEN_MAX];
+        if (tf_copy(tf, buf, sel, (int)sizeof sel))
+            platform_clipboard_set(&g_app_nk->plat, sel, strlen(sel));
+    }
 }
 
-/* Label above, box with the value (or asterisks) and a blinking caret. */
+/* Where a click at `mx` should put the caret, given the drawn text. */
+static int field_index_at(struct nk_rect input, UiFont f, const char *shown,
+                          int len, float scroll, float mx) {
+    float x0 = input.x + ui_f(12) - scroll;
+    float prev = 0.0f;
+    for (int i = 0; i <= len; i++) {
+        float w = text_width(f, shown, i);
+        if (i > 0 && mx < x0 + (prev + w) * 0.5f) return i - 1;
+        prev = w;
+    }
+    return len;
+}
+
+/* Label above, box with the value (or asterisks), selection and caret.
+ *
+ * Long values scroll horizontally instead of spilling out of the box, the
+ * caret sits where it was put (not at the end), and a selection is drawn behind
+ * the text - the three things that made typing a token feel broken. */
 static void login_field(struct nk_rect box, const char *label, int field, bool mask) {
     UiFont small = font(12);
     UiFont body = font(15);
@@ -300,14 +369,59 @@ static void login_field(struct nk_rect box, const char *label, int field, bool m
     draw_text(box.x, box.y, label, small, C(COLOR_TEXT_MUTED));
 
     struct nk_rect input = nk_rect(box.x, box.y + ui_f(18), box.w, ui_f(40));
+    char *buf = field_buffer(field);
+    TextField *tf = field_tf(field);
+    int cap = field_max(field) + 1;
+    if (!buf || !tf) return;
+    tf_sync(tf, buf, cap);
+
     bool focused = (g_focus == field);
     bool over = hovered(input);
     if (over) g_stat_hovers++;
 
+    /* Value as drawn: the password is masked, everything else verbatim. */
+    char shown[TOKEN_MAX + 8];
+    int len = tf->len;
+    if (len > (int)sizeof shown - 1) len = (int)sizeof shown - 1;
+    if (mask) {
+        memset(shown, '*', (size_t)len);
+    } else {
+        memcpy(shown, buf, (size_t)len);
+    }
+    shown[len] = '\0';
+
+    /* Scroll so the caret stays inside the field. */
+    {
+        const float inner = input.w - ui_f(24);
+        float caret_x = text_width(body, shown, tf->caret);
+        float total = text_width(body, shown, len);
+        float max_scroll = total - inner;
+        if (max_scroll < 0.0f) max_scroll = 0.0f;
+
+        if (caret_x - tf->scroll > inner) tf->scroll = caret_x - inner;
+        if (caret_x - tf->scroll < 0.0f) tf->scroll = caret_x;
+        if (tf->scroll > max_scroll) tf->scroll = max_scroll;
+        if (tf->scroll < 0.0f) tf->scroll = 0.0f;
+    }
+
+    /* Mouse: click places the caret, dragging extends the selection. */
+    const struct nk_input *in = &g_ctx->input;
+    bool shift = nk_input_is_key_down(in, NK_KEY_SHIFT) != 0;
+    float mx = in->mouse.pos.x;
     if (clicked(input)) {
         g_focus = field;
         g_focus_requested = true;
         focused = true;
+        tf_set_caret(tf, field_index_at(input, body, shown, len, tf->scroll, mx), shift);
+        g_drag_field = field;
+    } else if (g_drag_field == field) {
+        if (g_mouse_down) {
+            tf_set_caret(tf, field_index_at(input, body, shown, len, tf->scroll, mx), true);
+            focused = true;
+            g_focus = field;
+        } else {
+            g_drag_field = F_NONE;
+        }
     }
 
     nk_fill_rect(canvas(), input, ui_f(4),
@@ -317,33 +431,39 @@ static void login_field(struct nk_rect box, const char *label, int field, bool m
     else
         nk_stroke_rect(canvas(), input, ui_f(4), 1.0f, C(COLOR_DIVIDER));
 
-    const char *value = field_buffer(field);
-    char display[TOKEN_MAX + 8];
-    int n = 0;
-    if (mask) {
-        size_t len = strlen(value);
-        if (len > sizeof display - 2) len = sizeof display - 2;
-        for (size_t i = 0; i < len; i++) display[n++] = '*';
-    } else {
-        n = (int)strlen(value);
-        if (n > (int)sizeof display - 2) n = (int)sizeof display - 2;
-        memcpy(display, value, (size_t)n);
-    }
-    display[n] = '\0';
+    /* Everything inside the box is clipped to it. */
+    nk_push_scissor(canvas(), input);
 
-    float tx = input.x + ui_f(12);
+    float tx = input.x + ui_f(12) - tf->scroll;
     float ty = input.y + (input.h - body.height) * 0.5f;
 
-    if (display[0]) {
-        draw_text(tx, ty, display, body, C(COLOR_TEXT_NORMAL));
-        tx += text_width_s(body, display);
+    if (tf_has_selection(tf)) {
+        float a = text_width(body, shown, tf_sel_start(tf));
+        float b = text_width(body, shown, tf_sel_end(tf));
+        struct nk_rect sel = nk_rect(tx + a, input.y + ui_f(7), b - a,
+                                     input.h - ui_f(14));
+        nk_fill_rect(canvas(), sel, ui_f(2), C(COLOR_ACCENT_SOFT));
     }
 
-    /* Blinking caret: the only cue that typing will land in this field. */
+    if (len > 0)
+        draw_text(tx, ty, shown, body, C(COLOR_TEXT_NORMAL));
+
     if (focused && ((int)(g_time * 2.0) % 2) == 0) {
-        nk_fill_rect(canvas(), nk_rect(tx + 1.0f, input.y + ui_f(10), 1.5f,
+        float cx = tx + text_width(body, shown, tf->caret);
+        nk_fill_rect(canvas(), nk_rect(cx + 1.0f, input.y + ui_f(10), 1.5f,
                                        input.h - ui_f(20)), 0, C(COLOR_TEXT_BRIGHT));
     }
+
+    if (tf->scroll > 0.0f) {
+        /* Fade the text that is scrolled out, so the cut is not mistaken for
+         * the start of the value. */
+        nk_fill_rect(canvas(), nk_rect(input.x + ui_f(1), input.y + ui_f(1),
+                                       ui_f(10), input.h - ui_f(2)),
+                     0, C(COLOR_BG_INPUT));
+    }
+
+    nk_push_scissor(canvas(), nk_rect(0, 0, (float)g_app_nk->width,
+                                      (float)g_app_nk->height));
 }
 
 /* ---- login screen -------------------------------------------------------- */
@@ -547,7 +667,8 @@ static void channel_row(const Channel *c, size_t index, void *ud) {
     struct nk_color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
     float ty = row.y + (row_h - f.height) * 0.5f;
     char label[USERNAME_MAX + 4];
-    snprintf(label, sizeof label, "# %s", c->name);
+    snprintf(label, sizeof label, "%s %s",
+             (c->type == 1 || c->type == 3) ? "@" : "#", c->name);
     draw_text(row.x + ui_f(10), ty, label, f, fg);
 
     if (clicked(row)) g_pick_channel = (int)index;
@@ -656,8 +777,10 @@ static void build_chat(float x, float y, float w, float h, float dt) {
         UiFont bf = font(16);
         UiFont tf = font(13);
         float ty = y + (ui_f(48) - bf.height) * 0.5f;
-        draw_text(x + ui_f(16), ty, "#", bf, C(COLOR_TEXT_BRIGHT));
-        float nx = x + ui_f(16) + text_width_s(bf, "# ") + ui_f(4);
+        int ctype = state_selected_channel_type();
+        const char *sigil = (ctype == 1 || ctype == 3) ? "@" : "#";
+        draw_text(x + ui_f(16), ty, sigil, bf, C(COLOR_TEXT_BRIGHT));
+        float nx = x + ui_f(16) + text_width_s(bf, sigil) + ui_f(6);
         draw_text(nx, ty, cname, bf, C(COLOR_TEXT_BRIGHT));
         if (ctopic[0]) {
             float tx = nx + text_width_s(bf, cname) + ui_f(12);
@@ -739,7 +862,9 @@ static void build_chat(float x, float y, float w, float h, float dt) {
         if (g_focus == F_COMPOSER) nk_edit_focus(g_ctx, 0);
 
         char hint_text[USERNAME_MAX + 64];
-        snprintf(hint_text, sizeof hint_text, "Message #%s", cname);
+        int htype = state_selected_channel_type();
+        snprintf(hint_text, sizeof hint_text, "Message %s%s",
+                 (htype == 1 || htype == 3) ? "@" : "#", cname);
 
         nk_flags res = nk_edit_string_zero_terminated(g_ctx,
             NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g_composer, (int)sizeof g_composer,
@@ -832,22 +957,29 @@ static void handle_keys(void) {
     size_t channels = state_selected_channel_count();
     bool changed = false;
 
-    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_LEFT)) {
+    /* The composer owns the arrow keys while it has focus (they move the
+     * caret), so navigation moves to Alt+arrows there - the same split every
+     * chat client makes. */
+    bool typing = (g_focus == F_COMPOSER);
+    bool alt = nk_input_is_key_down(&g_ctx->input, NK_KEY_ALT) != 0;
+    bool nav = !typing || alt;
+
+    if (nav && guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_LEFT)) {
         size_t g = (size_t)state_selected_guild();
         state_select_guild((int)((g == 0) ? guilds - 1 : g - 1));
         changed = true;
     }
-    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_RIGHT)) {
+    if (nav && guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_RIGHT)) {
         size_t g = (size_t)state_selected_guild();
         state_select_guild((int)((g + 1) % guilds));
         changed = true;
     }
-    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_DOWN)) {
+    if (nav && channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_DOWN)) {
         size_t c = (size_t)state_selected_channel();
         state_select_channel((int)((c + 1) % channels));
         changed = true;
     }
-    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_UP)) {
+    if (nav && channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_UP)) {
         size_t c = (size_t)state_selected_channel();
         state_select_channel((int)((c == 0) ? channels - 1 : c - 1));
         changed = true;
@@ -877,6 +1009,16 @@ void ui_init(NkApp *app) {
     /* No OS cursor to mirror in a headless buffer, and the software cursor
      * would only paint an arrow at the origin in screenshots. */
     if (app->headless) s->cursor_visible = nk_false;
+
+    /* Test hook: prefill the token box, so a screenshot can show a long value
+     * running into the field's right edge (CLAYCORD_PREFILL_TOKEN). */
+    const char *prefill = getenv("CLAYCORD_PREFILL_TOKEN");
+    if (prefill && prefill[0]) {
+        str_cpy(g_token_input, sizeof g_token_input, prefill);
+        tf_sync(&g_tf_token, g_token_input, (int)sizeof g_token_input);
+        g_tf_token.caret = g_tf_token.len;
+        g_tf_token.anchor = g_tf_token.len;
+    }
 
 }
 
