@@ -161,6 +161,10 @@ window), renders the login screen with the Nuklear rasteriser and writes
 binary under `Xvfb`, which proves the rasteriser *and* the X11 path work without
 any GPU.
 
+`CLAYCORD_TRACE=1` prints one line per startup step (display, window, input
+method, framebuffer, first present), which is how a windowed crash is localised
+on a machine without a debugger.
+
 `CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
 screen, which is how the main window is screenshotted without an account:
 
