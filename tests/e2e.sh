@@ -12,7 +12,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 BIN=${BIN:-./build/claycord-headless}
-PORT=${PORT:-8843}
+
+# A free port, so a leftover mock from an interrupted run cannot fail the test.
+if [ -z "${PORT:-}" ]; then
+    PORT=$(python3 -c 'import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+fi
 TMP=$(mktemp -d)
 MOCK_LOG="$TMP/mock.log"
 SESSION_LOG="$TMP/session.log"

@@ -399,6 +399,7 @@ bool http_selftest(void) {
                 (int)decoded_len, decoded, decoded_len);
         ok = false;
     }
+    free(decoded);
 
     /* --- Content-Length wins over "read until close" ---------------------- */
     const char *cl_response =

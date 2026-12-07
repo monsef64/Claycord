@@ -127,13 +127,20 @@ WsConnection *ws_connect(const char *wss_url) {
     }
     hdr[hlen] = '\0';
 
+    /* Copy the bytes that follow the head out of `hdr` before it is freed. */
+    unsigned char *leftover = NULL;
+    size_t leftover_len = 0;
     const char *hdr_end = (const char *)memmem_portable(hdr, hlen, "\r\n\r\n", 4);
-    size_t handshake_leftover = 0;
-    const char *leftover = NULL;
     if (hdr_end) {
-        leftover = hdr_end + 4;
-        handshake_leftover = hlen - (size_t)(leftover - hdr);
-        if (handshake_leftover > 65536) handshake_leftover = 65536;
+        size_t avail = hlen - (size_t)((hdr_end + 4) - hdr);
+        if (avail > 65536) avail = 65536;
+        if (avail) {
+            leftover = malloc(avail);
+            if (leftover) {
+                memcpy(leftover, hdr_end + 4, avail);
+                leftover_len = avail;
+            }
+        }
     }
 
     bool ok = false;
@@ -163,21 +170,32 @@ WsConnection *ws_connect(const char *wss_url) {
     }
     free(hdr);
 
-    if (!ok) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+    if (!ok) {
+        free(leftover);
+        BIO_free_all(bio);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
 
     WsConnection *ws = ws_alloc();
-    if (!ws) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+    if (!ws) {
+        free(leftover);
+        BIO_free_all(bio);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
     ws->ssl = ssl;
     ws->bio = bio;
     ws->fd = fd;
     ws->connected = true;
 
     /* Seed the stream with anything that arrived together with the 101. */
-    if (handshake_leftover && leftover) {
-        if (ws_ensure_rbuf(ws, handshake_leftover)) {
-            memcpy(ws->rbuf, leftover, handshake_leftover);
-            ws->rbuf_len = handshake_leftover;
+    if (leftover_len) {
+        if (ws_ensure_rbuf(ws, leftover_len)) {
+            memcpy(ws->rbuf, leftover, leftover_len);
+            ws->rbuf_len = leftover_len;
         }
+        free(leftover);
     }
     return ws;
 }
