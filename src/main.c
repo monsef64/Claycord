@@ -20,6 +20,7 @@
 #include "config.h"
 #include "font.h"
 #include "gfx.h"
+#include "imagecache.h"
 #include "pixfmt.h"
 #include "discord.h"
 #include "http.h"
@@ -112,9 +113,11 @@ static void print_usage(void) {
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
     printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
-    printf("                       JSON, the text editor, the rasteriser, fonts)\n");
-    printf("  --theme NAME         palette: discord (default), graphite, mono,\n");
-    printf("                       discord; `--theme list` prints them\n");
+    printf("                       JSON, the text editor, the rasteriser, fonts,\n");
+    printf("                       PNG decoding, scroll easing)\n");
+    printf("  --theme NAME         appearance: dark (default), light, system;\n");
+    printf("                       also graphite, mono, midnight;\n");
+    printf("                       `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --check-token TOKEN  check a token against Discord and exit\n");
     printf("  --text-probe STRING  print how STRING is shaped and exit\n");
@@ -253,6 +256,7 @@ int main(int argc, char **argv) {
         ok = json_selftest() && ok;
         ok = tf_selftest() && ok;
         ok = gfx_selftest() && ok;
+        ok = image_selftest() && ok;
         /* Text needs a font; CI installs one, and CLAYCORD_FONT can point at
          * any TrueType file. Without one the drawing checks are skipped. */
         if (font_init()) {

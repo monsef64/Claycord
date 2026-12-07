@@ -11,6 +11,7 @@ Usage: mock_discord.py --port N --cert cert.pem --key key.pem
 import base64
 import hashlib
 import json
+import zlib
 import ssl
 import struct
 import sys
@@ -24,7 +25,7 @@ ME = {
     "discriminator": "0",
     "avatar": "abc123",
 }
-GUILDS = [{"id": "100", "name": "Mock Guild", "icon": None}]
+GUILDS = [{"id": "100", "name": "Mock Guild", "icon": "iconhash"}]
 CHANNELS = [
     {"id": "200", "type": 0, "name": "general", "position": 0, "topic": "Everything and anything", "guild_id": "100"},
     {"id": "201", "type": 0, "name": "rendering", "position": 1, "guild_id": "100"},
@@ -38,11 +39,34 @@ DMS = [
 ]
 MESSAGES = [
     {"id": "300", "channel_id": "200", "content": "hello from the mock", "timestamp": "2026-12-07T15:00:00.000000+00:00",
-     "author": {"id": "1", "username": "ada", "global_name": "ada", "discriminator": "0"}},
+     "author": {"id": "1", "username": "ada", "global_name": "ada", "discriminator": "0",
+                "avatar": "avhash1"}},
     {"id": "301", "channel_id": "200", "content": "the body is no longer empty", "timestamp": "2026-12-07T15:01:00.000000+00:00",
-     "author": {"id": "2", "username": "linus", "global_name": "linus", "discriminator": "0"}},
+     "author": {"id": "2", "username": "linus", "global_name": "linus", "discriminator": "0",
+                "avatar": "avhash2"}},
 ]
 
+
+def _png(w, h, pixel):
+    """A tiny RGBA PNG, hand-built: no Pillow on CI runners."""
+    raw = b""
+    for y in range(h):
+        raw += b"\x00" + pixel(y) * w
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
+
+
+# 8x8 avatars/icons: a gradient in one channel, so "it decoded" and "it is the
+# right picture" are both checkable by eye in the screenshot.
+AVATAR_PNG = _png(8, 8, lambda y: bytes([255, (y * 32) & 0xFF, 60, 255]))
+ICON_PNG = _png(8, 8, lambda y: bytes([60, (y * 30) & 0xFF, 255, 255]))
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PORT = [8443]  # set by main(); the gateway URL has to point back at us
@@ -58,7 +82,7 @@ READY = {
 }
 GUILD_CREATE = {
     "op": 0, "t": "GUILD_CREATE", "s": 2,
-    "d": {"id": "100", "name": "Mock Guild", "channels": CHANNELS},
+    "d": {"id": "100", "name": "Mock Guild", "icon": "iconhash", "channels": CHANNELS},
 }
 MESSAGE_CREATE = {
     "op": 0, "t": "MESSAGE_CREATE", "s": 3,
@@ -129,6 +153,19 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v10/channels/200/messages": MESSAGES,
             "/api/v10/users/@me/channels": DMS,
         }
+        # The client is pointed at us with CLAYCORD_CDN_BASE, so avatar and
+        # icon URLs land here: /avatars/<id>/<hash>.png?size=64 and
+        # /icons/<id>/<hash>.png?size=64.
+        if path.startswith("/avatars/") or path.startswith("/icons/"):
+            body = ICON_PNG if path.startswith("/icons/") else AVATAR_PNG
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path in routes:
             self.send_chunked(200, routes[path])
         elif path == "/api/v10/gateway":

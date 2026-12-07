@@ -14,7 +14,10 @@
  * defaults to Discord's own API. Defined in util.c. */
 const char *claycord_api_base(void);
 #define DISCORD_API_BASE claycord_api_base()
-#define DISCORD_CDN_BASE "https://cdn.discordapp.com"
+/* cdn.discordapp.com, or CLAYCORD_CDN_BASE (defined in util.c) so the
+ * end-to-end test can serve avatars itself. */
+#define DISCORD_CDN_BASE claycord_cdn_base()
+const char *claycord_cdn_base(void);
 #define DISCORD_GATEWAY_PATH "/gateway" /* user-account gateway */
 /* Discord's API answers 403/400 to clients that do not look like a browser, so
  * send the same user agent the X-Super-Properties below claims to be. */

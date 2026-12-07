@@ -18,6 +18,7 @@
 #include "discord.h"
 #include "font.h"
 #include "gfx.h"
+#include "imagecache.h"
 #include "render.h"
 #include "state.h"
 #include "textfield.h"
@@ -69,6 +70,11 @@ static bool g_send_requested;
 static int  g_pick_guild = -1;
 static int  g_pick_channel = -1;
 
+/* The channel whose history was last requested, so switching to a channel that
+ * has no messages yet fetches it exactly once (and a guild whose channels only
+ * arrived after the click still gets its messages). */
+static char g_fetched_channel[32];
+
 /* Bounding boxes captured after layout, used by the next frame to place the
  * caret and to decide which field a click landed in. */
 typedef struct FieldBox {
@@ -78,7 +84,91 @@ typedef struct FieldBox {
 
 static FieldBox g_box_token, g_box_email, g_box_pass, g_box_mfa, g_box_composer;
 
+/* ---- images -------------------------------------------------------------
+ * Avatars and server icons are PNGs from the CDN, decoded on a background
+ * thread (src/imagecache.c). Clay has no concept of a bitmap, so each one is
+ * declared as an ordinary Clay element - which is what gives it a position,
+ * a size and a place inside the scroll containers - and the pixels are blitted
+ * into that box after layout, exactly like the text fields. */
+
+#define IMG_MAX 64
+
+enum { IMG_CLIP_NONE = 0, IMG_CLIP_SIDEBAR, IMG_CLIP_MESSAGES };
+
+typedef struct {
+    Clay_ElementId id;
+    char url[320];
+    int clip;
+    float radius;   /* < 0 means "circle": radius = half the drawn width */
+} UIImageSlot;
+
+static UIImageSlot g_img[IMG_MAX];
+static int g_img_count;
+
 static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
+
+/* Headless testing hook: CLAYCORD_UI_WHEEL=n injects n wheel notches for the
+ * first few frames, so the scroll smoothing can be screenshotted and checked
+ * without a real mouse. */
+static float g_test_wheel;
+static int g_test_wheel_frames;
+static bool g_test_wheel_done;
+
+/* Headless testing hook: CLAYCORD_UI_THEME_SWITCH=name applies that palette on
+ * frame 3, so the cross-fade can be screenshotted and compared. */
+static char g_test_theme[16];
+static int g_test_theme_frame;
+
+/* Settings sheet (light / dark / system). */
+static bool g_settings_open;
+static char g_settings_note[96];
+
+/* Reserve a slot for this frame and start the download. `url` may be empty:
+ * the element is still declared, it just keeps its placeholder. */
+static Clay_ElementId img_slot(const char *url, int clip, float radius) {
+    if (g_img_count >= IMG_MAX)
+        return Clay_GetElementIdWithIndex(CLAY_STRING("ImgOverflow"), 0);
+    int i = g_img_count++;
+    g_img[i].id = Clay_GetElementIdWithIndex(CLAY_STRING("Img"), (uint32_t)i);
+    g_img[i].clip = clip;
+    g_img[i].radius = radius;
+    str_cpy(g_img[i].url, sizeof g_img[i].url, url ? url : "");
+    if (url && url[0]) image_request(url);
+    return g_img[i].id;
+}
+
+/* Is this image decoded already? (Used at build time to decide whether to
+ * draw the initial letter as well.) */
+static bool img_ready(const char *url) {
+    return url && url[0] && image_request(url) > 0;
+}
+
+/* ---- smooth scrolling ----------------------------------------------------
+ * Clay jumps straight to the wheel position. Smoothness comes from easing
+ * between two numbers: `target` is where Clay wants the list, `value` is what
+ * is on screen. Clay's own delta is read back every frame (so momentum, drag
+ * scrolling and clamping keep working) and then the drawn offset is eased
+ * towards it. */
+#define SCROLL_SLOTS 4
+
+typedef struct {
+    Clay_ElementId id;
+    float target;
+    float value;
+    bool init;
+} ScrollState;
+
+static ScrollState g_scroll[SCROLL_SLOTS];
+static int g_scroll_count;
+
+static ScrollState *scroll_track(Clay_ElementId id) {
+    if (g_scroll_count >= SCROLL_SLOTS) return NULL;
+    ScrollState *s = &g_scroll[g_scroll_count++];
+    memset(s, 0, sizeof *s);
+    s->id = id;
+    return s;
+}
+
 static bool g_saw_text;
 static bool g_mouse_down_prev;
 
@@ -178,6 +268,67 @@ static int caret_from_x(const TextField *tf, const char *buf, int px, float x_re
         if (d < bestd) { bestd = d; best = i; }
     }
     return best;
+}
+
+/* ---- smooth scrolling ---------------------------------------------------- */
+
+/* One wheel notch, in pixels, before Clay's own 10x factor. */
+#define WHEEL_PIXELS 9.0f
+
+static void scroll_step(Platform *p, float dt) {
+    /* Clay decides which container the wheel is over, clamps, and runs the
+     * drag momentum; its result is read back as the *target*, and the offset
+     * that actually gets drawn eases towards it. */
+    float before[SCROLL_SLOTS];
+    for (int i = 0; i < g_scroll_count; i++) {
+        ScrollState *s = &g_scroll[i];
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(s->id);
+        if (!d.found || !d.scrollPosition) { s->init = false; before[i] = 0.0f; continue; }
+        before[i] = d.scrollPosition->y;
+        if (!s->init) {
+            /* First frame for this container: no animation, start where it is. */
+            s->value = s->target = before[i];
+            s->init = true;
+        }
+    }
+
+    Clay_Vector2 delta = {0.0f, p->wheel * ui_f(WHEEL_PIXELS)};
+    Clay_UpdateScrollContainers(true, delta, dt);
+
+    for (int i = 0; i < g_scroll_count; i++) {
+        ScrollState *s = &g_scroll[i];
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(s->id);
+        if (!d.found || !d.scrollPosition) { s->init = false; continue; }
+
+        /* Repeated notches accumulate: add Clay's step to the target, not to
+         * the (lagging) drawn offset. */
+        float moved = d.scrollPosition->y - before[i];
+        s->target += moved;
+
+        float min = -(d.contentDimensions.height - d.scrollContainerDimensions.height);
+        if (min > 0.0f) min = 0.0f;
+        if (s->target > 0.0f) s->target = 0.0f;
+        if (s->target < min) s->target = min;
+
+        s->value = util_scroll_ease(s->value, s->target, dt);
+        d.scrollPosition->y = s->value;
+    }
+}
+
+/* Put a container straight at its bottom (used when a channel opens). */
+static void scroll_to_bottom(Clay_ElementId id) {
+    for (int i = 0; i < g_scroll_count; i++) {
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(g_scroll[i].id);
+        if (!d.found || !d.scrollPosition) continue;
+        if (id.id != g_scroll[i].id.id) continue;
+        float max = d.contentDimensions.height - d.scrollContainerDimensions.height;
+        float y = max > 0.0f ? -max : 0.0f;
+        d.scrollPosition->y = y;
+        g_scroll[i].value = y;
+        g_scroll[i].target = y;
+        g_scroll[i].init = true;
+        return;
+    }
 }
 
 /* ---- theme-aware clay colours ------------------------------------------- */
@@ -282,9 +433,14 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 
 /* ---- click routing ------------------------------------------------------- */
 
-#define ACT_LOGIN      1
-#define ACT_TOGGLE     2
-#define ACT_NONE       0
+#define ACT_NONE          0
+#define ACT_LOGIN         1
+#define ACT_TOGGLE        2
+#define ACT_SETTINGS      3
+#define ACT_CLOSE_SETTINGS 4
+#define ACT_THEME_LIGHT   5
+#define ACT_THEME_DARK    6
+#define ACT_THEME_SYSTEM  7
 
 static int g_pending_action;
 
@@ -411,6 +567,8 @@ static void build_login(void) {
 #define RAIL_MAX 32
 typedef struct RailEntry {
     char name[USERNAME_MAX];
+    char id[32];
+    char icon[128];
     bool is_dm;
 } RailEntry;
 
@@ -421,6 +579,8 @@ static void rail_collect(const Guild *g, size_t index, void *ud) {
     (void)ud;
     if (index >= RAIL_MAX) return;
     str_cpy(g_rail[index].name, USERNAME_MAX, g->name);
+    str_cpy(g_rail[index].id, sizeof g_rail[index].id, g->id);
+    str_cpy(g_rail[index].icon, sizeof g_rail[index].icon, g->icon);
     g_rail[index].is_dm = g->is_dm;
     if (index + 1 > g_rail_count) g_rail_count = index + 1;
 }
@@ -442,15 +602,27 @@ static void build_guild_rail(void) {
             const char *label = fs("%c", g_rail[i].is_dm
                                             ? '@'
                                             : (g_rail[i].name[0] ? g_rail[i].name[0] : '#'));
-            int code = (int)i;
-            CLAY_AUTO_ID({
+
+            /* A guild has an icon *hash*; the pixels are a CDN URL. DMs have
+             * neither, so they keep the @ tile. */
+            char url[320] = "";
+            if (!g_rail[i].is_dm && g_rail[i].icon[0] && g_rail[i].id[0]) {
+                snprintf(url, sizeof url, "%s/icons/%s/%s.png?size=64",
+                         DISCORD_CDN_BASE, g_rail[i].id, g_rail[i].icon);
+            }
+            bool have_px = img_ready(url);
+            Clay_ElementId tile = img_slot(url, IMG_CLIP_NONE, sel ? ui_f(16) : ui_f(24));
+
+            CLAY(tile, {
                 .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
                            .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
-                .backgroundColor = sel ? slot(T_ACCENT) : slot(T_BG_SIDEBAR),
+                .backgroundColor = sel ? slot(T_ACCENT) : slot(T_BG_HOVER),
                 .cornerRadius = CLAY_CORNER_RADIUS(sel ? ui_f(16) : ui_f(24))}) {
-                (void)code;
-                CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
-                    {.fontSize = (uint16_t)ui_f(18), .textColor = slot(T_TEXT_BRIGHT)}));
+                if (!have_px) {
+                    CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(18),
+                         .textColor = slot(sel ? T_ON_ACCENT : T_TEXT_NORMAL)}));
+                }
             }
         }
     }
@@ -458,20 +630,103 @@ static void build_guild_rail(void) {
 
 static void build_channel_rows(void);
 
+/* The user panel: pinned to the bottom of the sidebar, outside the scroll
+ * container, so it stays put while the channel list scrolls under it. */
+static void build_profile_panel(void) {
+    char uname[USERNAME_MAX] = "";
+    str_cpy(uname, sizeof uname, g_app.user_name[0] ? g_app.user_name : "you");
+    const char *status = g_app.gateway_ready ? "Online"
+                         : (g_app.connecting ? "Connecting..." : "Offline");
+
+    char url[320] = "";
+    if (g_app.avatar_url[0]) str_cpy(url, sizeof url, g_app.avatar_url);
+    bool have_px = img_ready(url);
+    Clay_ElementId bubble = img_slot(url, IMG_CLIP_NONE, -1.0f);
+
+    CLAY(CLAY_ID("Profile"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(58))},
+                   .padding = {ui_f(10), ui_f(10), ui_f(8), ui_f(8)},
+                   .childGap = (uint16_t)ui_f(8),
+                   .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = slot(T_BG_RAIL),
+        .border = {.width = {0, 0, 1, 0}, .color = slot(T_DIVIDER)}}) {
+        CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(34)),
+                                            CLAY_SIZING_FIXED(ui_f(34))},
+                                 .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                    CLAY_ALIGN_Y_CENTER}},
+                      .backgroundColor = avatar_color(uname),
+                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(17))}) {
+            if (!have_px) {
+                CLAY_TEXT(DSTR(fs("%c", uname[0])), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_ON_ACCENT)}));
+            }
+        }
+
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                 .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 1}}) {
+            CLAY_TEXT(DSTR(fs("%s", uname)), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_TEXT_BRIGHT)}));
+            CLAY_TEXT(DSTR(status), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+        }
+
+        /* Settings lives here (bottom-left, like Discord) rather than in a menu
+         * bar nobody would find in a borderless window. */
+        CLAY(CLAY_ID("SettingsButton"), {
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(58)), CLAY_SIZING_FIXED(ui_f(24))},
+                       .padding = {ui_f(6), ui_f(6), 0, 0},
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_HOVER),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(5))}) {
+            Clay_OnHover(on_hover, (void *)(intptr_t)ACT_SETTINGS);
+            CLAY_TEXT(CLAY_STRING("Settings"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_NORMAL)}));
+        }
+    }
+}
+
 static void build_sidebar(void) {
     char gname[USERNAME_MAX] = "";
     state_selected_guild_name(gname, sizeof gname);
     if (!gname[0]) str_cpy(gname, sizeof gname, "Claycord");
     const char *gtitle = fs("%s", gname);
 
+    /* The selected server's icon, if it has one, sits left of its name. */
+    char gicon_url[320] = "";
+    char gid[32] = "", gicon[128] = "";
+    for (size_t i = 0; i < g_rail_count; i++) {
+        if ((int)i != state_selected_guild()) continue;
+        str_cpy(gid, sizeof gid, g_rail[i].id);
+        str_cpy(gicon, sizeof gicon, g_rail[i].icon);
+    }
+    if (gid[0] && gicon[0])
+        snprintf(gicon_url, sizeof gicon_url, "%s/icons/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, gid, gicon);
+    bool have_icon = img_ready(gicon_url);
+    Clay_ElementId header_icon = img_slot(gicon_url, IMG_CLIP_NONE, ui_f(6));
+
     CLAY(CLAY_ID("Sidebar"), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(240)), CLAY_SIZING_GROW(0)},
                    .layoutDirection = CLAY_TOP_TO_BOTTOM},
         .backgroundColor = slot(T_BG_SIDEBAR)}) {
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(48)},
-                                 .padding = {ui_f(16), ui_f(16), 0, 0},
+                                 .padding = {ui_f(12), ui_f(16), 0, 0},
+                                 .childGap = (uint16_t)ui_f(8),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
                       .border = {.width = {0, 0, 1, 0}, .color = slot(T_DIVIDER)}}) {
+            if (gicon_url[0]) {
+                CLAY(header_icon, {
+                    .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(22)),
+                                          CLAY_SIZING_FIXED(ui_f(22))}},
+                    .backgroundColor = slot(T_BG_HOVER),
+                    .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                    if (!have_icon) {
+                        CLAY_TEXT(DSTR(fs("%c", gname[0])), CLAY_TEXT_CONFIG(
+                            {.fontSize = (uint16_t)ui_f(12),
+                             .textColor = slot(T_TEXT_NORMAL)}));
+                    }
+                }
+            }
             CLAY_TEXT(DSTR(gtitle), CLAY_TEXT_CONFIG(
                 {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_TEXT_BRIGHT)}));
         }
@@ -484,6 +739,8 @@ static void build_sidebar(void) {
             .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
             build_channel_rows();
         }
+
+        build_profile_panel();
     }
 }
 
@@ -525,18 +782,27 @@ static void message_row(const Message *m, void *ud) {
     const char *when = fs("%s", timebuf);
     const char *init = fs("%c", m->author_name[0] ? m->author_name[0] : '?');
 
+    char avatar_url[320] = "";
+    if (m->author_avatar[0] && m->author_id[0])
+        snprintf(avatar_url, sizeof avatar_url, "%s/avatars/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, m->author_id, m->author_avatar);
+    bool have_px = img_ready(avatar_url);
+    Clay_ElementId bubble = img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
+
     CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                              .childGap = (uint16_t)ui_f(12),
                              .padding = {ui_f(16), ui_f(16), ui_f(4), ui_f(4)},
                              .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP}}}) {
-        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
+        CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
                                             CLAY_SIZING_FIXED(ui_f(40))},
                                  .childAlignment = {CLAY_ALIGN_X_CENTER,
                                                     CLAY_ALIGN_Y_CENTER}},
                       .backgroundColor = avatar_color(m->author_name),
                       .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20))}) {
-            CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
-                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
+            if (!have_px) {
+                CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_ON_ACCENT)}));
+            }
         }
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                  .layoutDirection = CLAY_TOP_TO_BOTTOM,
@@ -628,6 +894,82 @@ static void build_chat(void) {
     }
 }
 
+/* ---- settings sheet ------------------------------------------------------ */
+
+/* One row of the appearance picker. Active row: accent border + a checkmark. */
+static void theme_option(const char *label, const char *mode, int action) {
+    bool active = strcasecmp(theme_mode(), mode) == 0;
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(38))},
+                             .padding = {ui_f(12), ui_f(12), 0, 0},
+                             .childGap = (uint16_t)ui_f(8),
+                             .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                  .backgroundColor = active ? slot(T_BG_ACTIVE) : slot(T_BG_HOVER),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6)),
+                  .border = active ? (Clay_BorderElementConfig){
+                                .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
+                            : (Clay_BorderElementConfig){0}}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)action);
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(14),
+             .textColor = active ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_NORMAL)}));
+        if (active) {
+            CLAY_TEXT(CLAY_STRING("\xE2\x9C\x93"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ACCENT)}));
+        }
+    }
+}
+
+static void build_settings_sheet(void) {
+    if (!g_settings_open) return;
+    bool system_mode = strcasecmp(theme_mode(), "system") == 0;
+
+    CLAY(CLAY_ID("SettingsOverlay"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
+                     .offset = {0, 0}, .zIndex = 20},
+        .backgroundColor = {0, 0, 0, 130}}) {
+        CLAY_AUTO_ID({
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(340)), CLAY_SIZING_FIT()},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .padding = CLAY_PADDING_ALL((uint16_t)ui_f(18)),
+                       .childGap = (uint16_t)ui_f(10)},
+            .backgroundColor = slot(T_BG_SIDEBAR),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            CLAY_TEXT(CLAY_STRING("Appearance"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
+            CLAY_TEXT(CLAY_STRING("Light, dark, or whatever the desktop is using."),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                        .textColor = slot(T_TEXT_MUTED),
+                                        .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+
+            theme_option("Light", "light", ACT_THEME_LIGHT);
+            theme_option("Dark", "dark", ACT_THEME_DARK);
+            theme_option("Match the system", "system", ACT_THEME_SYSTEM);
+
+            if (system_mode) {
+                CLAY_TEXT(DSTR(fs("The desktop asked for %s.", theme_name())),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
+                                            .textColor = slot(T_TEXT_MUTED)}));
+            } else if (g_settings_note[0]) {
+                CLAY_TEXT(DSTR(g_settings_note), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+            }
+
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(36))},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}},
+                          .backgroundColor = slot(T_ACCENT),
+                          .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                Clay_OnHover(on_hover, (void *)(intptr_t)ACT_CLOSE_SETTINGS);
+                CLAY_TEXT(CLAY_STRING("Done"), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ON_ACCENT)}));
+            }
+        }
+    }
+}
+
 static void build_main(void) {
     CLAY(CLAY_ID("Root"), {
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)}},
@@ -636,6 +978,8 @@ static void build_main(void) {
         build_sidebar();
         build_chat();
     }
+    /* Floating, so it is painted over the panes regardless of layout order. */
+    build_settings_sheet();
 }
 
 /* ---- input --------------------------------------------------------------- */
@@ -706,6 +1050,11 @@ static void handle_click(void) {
     if (!p->mouse_pressed) return;
     g_stat_clicks++;
 
+    /* With the settings sheet up, the only clickable things are its own rows
+     * (handled by Clay's hover callbacks); a click must not also land on the
+     * channel list behind it. */
+    if (g_settings_open) return;
+
     int field = field_at(p->mouse_x, p->mouse_y);
     if (field != F_NONE) {
         char *buf = NULL;
@@ -753,6 +1102,11 @@ static void handle_click(void) {
 
 static void handle_keys(void) {
     Platform *p = g_pl;
+
+    if (g_settings_open && platform_key_pressed(p, PK_ESCAPE)) {
+        g_settings_open = false;
+        return;
+    }
 
     if (platform_key_pressed(p, PK_ENTER)) {
         if (g_app.logged_in) {
@@ -802,10 +1156,38 @@ static void handle_keys(void) {
 }
 
 static void apply_actions(void) {
-    if (g_pending_action == ACT_LOGIN) {
-        g_submit_requested = true;
-    } else if (g_pending_action == ACT_TOGGLE) {
-        if (!g_app.needs_mfa) g_login_mode = g_login_mode ? 0 : 1;
+    switch (g_pending_action) {
+        case ACT_LOGIN:
+            g_submit_requested = true;
+            break;
+        case ACT_TOGGLE:
+            if (!g_app.needs_mfa) g_login_mode = g_login_mode ? 0 : 1;
+            break;
+        case ACT_SETTINGS:
+            g_settings_open = !g_settings_open;
+            break;
+        case ACT_CLOSE_SETTINGS:
+            g_settings_open = false;
+            break;
+        case ACT_THEME_LIGHT:
+        case ACT_THEME_DARK:
+        case ACT_THEME_SYSTEM: {
+            const char *mode = g_pending_action == ACT_THEME_LIGHT ? "light"
+                               : g_pending_action == ACT_THEME_DARK ? "dark"
+                                                                    : "system";
+            const char *resolved = theme_set(mode);
+            if (resolved) {
+                theme_save_preference();
+                snprintf(g_settings_note, sizeof g_settings_note, "%s",
+                         strcasecmp(mode, "system") == 0 ? "" : "Saved for next time.");
+                /* The palette fades over ~220 ms; say so in the log so a
+                 * screenshot test knows why the frame is mid-transition. */
+                fprintf(stderr, "claycord: theme -> %s (%s)\n", mode, resolved);
+            }
+            break;
+        }
+        default:
+            break;
     }
     g_pending_action = ACT_NONE;
 
@@ -814,6 +1196,12 @@ static void apply_actions(void) {
         g_pick_guild = -1;
         state_select_guild(want);
         if ((int)state_selected_guild() == want) {
+            /* Channel *names* come with GUILD_CREATE, which can be late or
+             * missing; ask REST directly so the sidebar fills in on click. */
+            char gid[32];
+            state_selected_guild_id(gid, sizeof gid);
+            if (gid[0] && strncmp(gid, "__", 2) != 0) discord_fetch_channels(gid);
+
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
             if (cid[0]) discord_fetch_messages(cid);
@@ -849,7 +1237,18 @@ static void apply_actions(void) {
 
 bool ui_init(Platform *p) {
     g_pl = p;
+    image_init();
+    /* Order matters: the palette from --theme / CLAYCORD_THEME wins, otherwise
+     * the one last picked in the settings sheet is restored. Either way the
+     * first frame is already the right colour - no fade on startup. */
     theme_set(NULL);
+    if (!theme_is_explicit())
+        theme_load_preference();
+    theme_advance(1.0f);
+
+    g_scroll_count = 0;
+    scroll_track(CLAY_ID("Messages"));
+    scroll_track(CLAY_ID("ChannelScroll"));
     g_scale = g_scale_override > 0.0f ? g_scale_override
                                       : scale_for_height(p->height);
 
@@ -869,11 +1268,25 @@ bool ui_init(Platform *p) {
         str_cpy(g_token_input, sizeof g_token_input, prefill);
         tf_sync(&g_tf_token, g_token_input, TOKEN_MAX);
     }
+    /* Screenshot/testing hook: open the appearance sheet without a click. */
+    const char *switch_theme = getenv("CLAYCORD_UI_THEME_SWITCH");
+    if (switch_theme && switch_theme[0]) {
+        str_cpy(g_test_theme, sizeof g_test_theme, switch_theme);
+        fprintf(stderr, "claycord: theme switch scheduled -> %s\n", g_test_theme);
+    }
+
+    const char *wheel = getenv("CLAYCORD_UI_WHEEL");
+    if (wheel && wheel[0]) g_test_wheel = (float)atof(wheel);
+
+    const char *sheet = getenv("CLAYCORD_UI_SETTINGS");
+    if (sheet && sheet[0] && sheet[0] != '0') g_settings_open = true;
+
     g_focus = F_TOKEN;
     return true;
 }
 
 void ui_shutdown(void) {
+    image_shutdown();
     free(g_clay_mem);
     g_clay_mem = NULL;
 }
@@ -940,6 +1353,51 @@ static void draw_fields(void) {
     }
 }
 
+/* Blit the avatars and icons into the boxes Clay laid out for them. Runs after
+ * render_clay(), so an image covers its placeholder; the scroll containers'
+ * boxes are re-used as scissor rectangles so a message avatar cannot paint over
+ * the channel header. */
+static void draw_images(void) {
+    if (g_img_count == 0) return;
+    Surface surf = platform_surface(g_pl);
+
+    Clay_ElementData sidebar = Clay_GetElementData(CLAY_ID("ChannelScroll"));
+    Clay_ElementData messages = Clay_GetElementData(CLAY_ID("Messages"));
+
+    for (int i = 0; i < g_img_count; i++) {
+        if (!g_img[i].url[0]) continue;
+        Clay_ElementData d = Clay_GetElementData(g_img[i].id);
+        if (!d.found) continue;
+
+        ImageId id = image_request(g_img[i].url);
+        int w = 0, h = 0;
+        const unsigned char *px = id > 0 ? image_pixels(id, &w, &h) : NULL;
+        if (!px) continue;
+
+        bool clipped = false;
+        if (g_img[i].clip == IMG_CLIP_SIDEBAR && sidebar.found) {
+            gfx_scissor_push((int)floorf(sidebar.boundingBox.x),
+                             (int)floorf(sidebar.boundingBox.y),
+                             (int)ceilf(sidebar.boundingBox.width),
+                             (int)ceilf(sidebar.boundingBox.height));
+            clipped = true;
+        } else if (g_img[i].clip == IMG_CLIP_MESSAGES && messages.found) {
+            gfx_scissor_push((int)floorf(messages.boundingBox.x),
+                             (int)floorf(messages.boundingBox.y),
+                             (int)ceilf(messages.boundingBox.width),
+                             (int)ceilf(messages.boundingBox.height));
+            clipped = true;
+        }
+
+        float radius = g_img[i].radius < 0.0f
+                           ? d.boundingBox.width * 0.5f
+                           : g_img[i].radius;
+        gfx_image(&surf, d.boundingBox.x, d.boundingBox.y, d.boundingBox.width,
+                  d.boundingBox.height, px, w, h, radius);
+        if (clipped) gfx_scissor_pop();
+    }
+}
+
 void ui_frame(Platform *p, float dt) {
     g_pl = p;
     g_time += dt;
@@ -952,15 +1410,46 @@ void ui_frame(Platform *p, float dt) {
     for (int k = 0; k < PK_MAX; k++)
         if (p->key_pressed[k]) g_stat_keys++;
 
-    Clay_SetLayoutDimensions((Clay_Dimensions){(float)p->width, (float)p->height});
-    Clay_SetPointerState((Clay_Vector2){p->mouse_x, p->mouse_y}, p->mouse_down);
-    Clay_UpdateScrollContainers(true, (Clay_Vector2){0.0f, p->wheel * ui_f(40)}, dt);
+    if (g_test_theme[0] && ++g_test_theme_frame == 3) {
+        const char *resolved = theme_set(g_test_theme);
+        fprintf(stderr, "claycord: theme -> %s (%s)\n", g_test_theme,
+                resolved ? resolved : "?");
+    }
+    theme_advance(dt);
 
-    handle_click();
-    handle_shortcuts();
-    handle_keys();
+    Clay_SetLayoutDimensions((Clay_Dimensions){(float)p->width, (float)p->height});
+
+    /* The wheel only reaches the container under the pointer, so the test hook
+     * parks the pointer over the middle of the window first. */
+    if (g_test_wheel != 0.0f && g_test_wheel_frames < 6) {
+        p->mouse_x = (float)p->width * 0.6f;
+        p->mouse_y = (float)p->height * 0.5f;
+        p->wheel = g_test_wheel;
+        g_test_wheel_frames++;
+        fprintf(stderr, "ui: test wheel %.1f on frame %d\n", g_test_wheel,
+                g_test_wheel_frames);
+    }
+
+    Clay_SetPointerState((Clay_Vector2){p->mouse_x, p->mouse_y}, p->mouse_down);
+    scroll_step(p, dt);
+
+    if (g_test_wheel != 0.0f && !g_test_wheel_done) {
+        bool settled = true;
+        for (int i = 0; i < g_scroll_count; i++) {
+            Clay_ScrollContainerData d = Clay_GetScrollContainerData(g_scroll[i].id);
+            if (!d.found || !d.scrollPosition) continue;
+            fprintf(stderr, "ui: scroll %s value=%.1f target=%.1f\n",
+                    i ? "sidebar" : "messages", g_scroll[i].value, g_scroll[i].target);
+            if (g_scroll[i].value != g_scroll[i].target) settled = false;
+        }
+        if (settled && g_test_wheel_frames >= 6) {
+            g_test_wheel_done = true;
+            fprintf(stderr, "ui: scroll settled at %.1f\n", g_scroll[0].value);
+        }
+    }
 
     strpool_reset();
+    g_img_count = 0;
     Clay_BeginLayout();
     if (g_app.logged_in) build_main();
     else build_login();
@@ -972,18 +1461,26 @@ void ui_frame(Platform *p, float dt) {
     render_clay(cmds, &surf);
 
     cache_boxes();
+    draw_images();
     draw_fields();
 
     /* Auto-scroll the message list to the bottom when a channel opens. */
-    if (state_take_auto_scroll()) {
-        Clay_ScrollContainerData d = Clay_GetScrollContainerData(CLAY_ID("Messages"));
-        if (d.found && d.scrollPosition) {
-            float max = d.contentDimensions.height - d.scrollContainerDimensions.height;
-            d.scrollPosition->y = max > 0.0f ? max : 0.0f;
+    if (state_take_auto_scroll()) scroll_to_bottom(CLAY_ID("Messages"));
+
+    apply_actions();
+
+    /* Lazy history: the moment a channel is on screen with nothing in it, ask
+     * the network thread for its messages. */
+    if (g_app.logged_in) {
+        char cid[32];
+        state_selected_channel_id(cid, sizeof cid);
+        if (cid[0] && strcmp(cid, g_fetched_channel) != 0 &&
+            state_selected_message_count() == 0) {
+            str_cpy(g_fetched_channel, sizeof g_fetched_channel, cid);
+            discord_fetch_messages(cid);
         }
     }
 
-    apply_actions();
     (void)g_channel_index;
 }
 

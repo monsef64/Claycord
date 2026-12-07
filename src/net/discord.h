@@ -26,6 +26,11 @@ bool discord_login_credentials(const char *email, const char *password,
 /* Ask the network thread to lazily load a channel's history (idempotent-ish). */
 void discord_fetch_messages(const char *channel_id);
 
+/* Ask the network thread for a guild's channel list (GET /guilds/{id}/channels).
+ * Called when a server is selected, so the sidebar fills in even when
+ * GUILD_CREATE is late or never arrives. */
+void discord_fetch_channels(const char *guild_id);
+
 /* Send a chat message to a channel (via REST; the gateway echoes it back). */
 void discord_send_message(const char *channel_id, const char *content);
 

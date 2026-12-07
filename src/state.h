@@ -23,6 +23,9 @@ typedef struct {
     char content[CONTENT_MAX];
     char author_id[32];
     char author_name[USERNAME_MAX];
+    /* Avatar *hash* as Discord sent it (empty when the user has none). The URL
+     * is built from it when the row is drawn, so the model stays URL-free. */
+    char author_avatar[128];
     char timestamp[64];
     bool is_self;
     bool bot;
@@ -51,6 +54,7 @@ typedef struct {
 typedef struct {
     char id[32];
     char name[USERNAME_MAX];
+    char icon[128];   /* icon hash, empty when the guild has none */
     bool is_dm;
     ChannelList channels;
 } Guild;
@@ -95,6 +99,9 @@ void state_clear(void); /* wipe guilds/channels/messages (logout) */
  * state_* call. Prefer state_add_channel()/state_add_message(), which take ids
  * and do the lookup themselves under the same lock acquisition. */
 Guild *state_add_guild(const char *id, const char *name, bool is_dm);
+
+/* Record a guild's icon hash (from GUILD_CREATE or the guild list). */
+void state_set_guild_icon(const char *guild_id, const char *icon);
 Channel *state_add_channel(const char *guild_id, const char *id,
                            const char *name, int type, const char *topic);
 void state_add_message(const char *channel_id, const Message *m);
@@ -124,6 +131,8 @@ int    state_selected_channel(void);
 
 /* Copy the selected guild / channel text out. Always NUL-terminated. */
 void state_selected_guild_name(char *out, size_t out_sz);
+/* Id of the selected guild ("" when nothing is selected). */
+void state_selected_guild_id(char *out, size_t out_sz);
 void state_selected_channel_info(char *name, size_t name_sz,
                                  char *topic, size_t topic_sz);
 void state_selected_channel_name(char *out, size_t out_sz);

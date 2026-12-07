@@ -29,6 +29,8 @@
 #include <sys/time.h>
 #include <cJSON.h>
 
+static void add_channels_from_array(const char *guild_id, cJSON *channels);
+
 /* ---- static state -------------------------------------------------------- */
 static bool        g_running = false;
 static bool        g_stop    = false;
@@ -48,6 +50,7 @@ static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #define NETCMD_FETCH 1
 #define NETCMD_SEND  2
+#define NETCMD_CHANNELS 3
 
 static const char *SUPER_PROPERTIES =
     "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
@@ -325,6 +328,8 @@ static void get_messages(const char *channel_id) {
         cJSON *author = cJSON_GetObjectItemCaseSensitive(m, "author");
         if (author) {
             j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
+            j_copy_str(author, "avatar", msg.author_avatar,
+                       sizeof msg.author_avatar);
             const char *an = j_get_str(author, "global_name");
             j_copy_str(author, an ? "global_name" : "username", msg.author_name,
                        sizeof msg.author_name);
@@ -334,6 +339,23 @@ static void get_messages(const char *channel_id) {
             msg.is_self = true;
         state_add_message(channel_id, &msg);
     }
+    cJSON_Delete(j);
+}
+
+/* Only READY's guild list is guaranteed to arrive; GUILD_CREATE carries the
+ * channels but can lag by seconds (or never, for big guilds). Selecting a
+ * server therefore asks REST for its channels, so the sidebar shows names
+ * immediately instead of an empty column. */
+static void fetch_channels(const char *guild_id) {
+    if (!guild_id || !guild_id[0]) return;
+    char url[640];
+    snprintf(url, sizeof url, "%s/guilds/%s/channels", DISCORD_API_BASE, guild_id);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    add_channels_from_array(guild_id, j);
     cJSON_Delete(j);
 }
 
@@ -379,6 +401,7 @@ static void process_queue(void) {
         pthread_mutex_unlock(&g_q_mutex);
         if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id);
         else if (cmd.type == NETCMD_SEND) send_message(cmd.channel_id, cmd.content);
+        else if (cmd.type == NETCMD_CHANNELS) fetch_channels(cmd.channel_id);
         pthread_mutex_lock(&g_q_mutex);
     }
     pthread_mutex_unlock(&g_q_mutex);
@@ -386,6 +409,9 @@ static void process_queue(void) {
 
 void discord_fetch_messages(const char *channel_id) {
     if (g_running) enqueue(NETCMD_FETCH, channel_id, NULL);
+}
+void discord_fetch_channels(const char *guild_id) {
+    if (g_running) enqueue(NETCMD_CHANNELS, guild_id, NULL);
 }
 void discord_send_message(const char *channel_id, const char *content) {
     if (g_running) enqueue(NETCMD_SEND, channel_id, content);
@@ -487,11 +513,13 @@ static void fetch_guild_list(void) {
     int n = cJSON_GetArraySize(j), named = 0;
     for (int i = 0; i < n; i++) {
         cJSON *g = cJSON_GetArrayItem(j, i);
-        char id[32], name[USERNAME_MAX];
+        char id[32], name[USERNAME_MAX], icon[128];
         j_copy_str(g, "id", id, sizeof id);
         j_copy_str(g, "name", name, sizeof name);
+        j_copy_str(g, "icon", icon, sizeof icon);
         if (!id[0]) continue;
         state_add_guild(id, name, false);
+        if (icon[0]) state_set_guild_icon(id, icon);
         if (name[0]) named++;
     }
     cJSON_Delete(j);
@@ -585,6 +613,9 @@ static void on_guild_create(cJSON *d) {
     j_copy_str(d, "name", name, sizeof name);
     if (!id[0]) return;
     state_add_guild(id, name, false);
+    char icon[128];
+    j_copy_str(d, "icon", icon, sizeof icon);
+    if (icon[0]) state_set_guild_icon(id, icon);
     cJSON *channels = cJSON_GetObjectItemCaseSensitive(d, "channels");
     add_channels_from_array(id, channels);
     g_app.gateway_ready = true;
@@ -603,6 +634,8 @@ static void on_message_create(cJSON *d) {
     cJSON *author = cJSON_GetObjectItemCaseSensitive(d, "author");
     if (author) {
         j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
+        j_copy_str(author, "avatar", msg.author_avatar,
+                   sizeof msg.author_avatar);
         const char *an = j_get_str(author, "global_name");
         j_copy_str(author, an ? "global_name" : "username", msg.author_name,
                    sizeof msg.author_name);

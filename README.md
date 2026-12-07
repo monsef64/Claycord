@@ -84,25 +84,45 @@ make M32=1      # 32-bit build
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
 ./claycord --fps 30                          # cap the frame rate (default 60)
-./claycord --theme graphite                  # pick a palette (discord is default)
+./claycord --theme light                     # or dark (default) / system
 ./claycord --theme list                      # show the palettes
 ./claycord --help
 ```
 
-### Theme
+### Appearance: light, dark, or the desktop
 
-The palette is resolved at runtime, so it can be changed without a rebuild
-(`--theme NAME`, or `CLAYCORD_THEME=NAME`). The default, `discord`, is
-Discord's own dark palette with blurple accents. The alternatives are there for
-when a saturated accent on every button, focus ring and selected row makes the
-whole window read as blue — `graphite` is the neutral one.
+Pick it in the app: the button at the bottom-left of the sidebar opens the
+Appearance sheet, and the choice is remembered in `~/.config/claycord/theme`.
+The same thing from the command line:
 
-| Theme | Look |
+```sh
+./claycord --theme light      # white chat, dark text, same blurple
+./claycord --theme dark       # Discord's dark palette (the default)
+./claycord --theme system     # follow the desktop
+./claycord --theme list
+```
+
+Switching fades over ~220 ms instead of flashing: every colour goes through
+`theme_color()`, which returns the current interpolation rather than a palette
+entry, and `theme_advance()` moves it on once per frame. `make e2e` pins that
+down — the frame right after a switch must differ from the settled one, and the
+settled frame must be byte-identical to what `--theme light` draws from the
+start.
+
+`system` is resolved by asking the desktop, in order: `gsettings get
+org.gnome.desktop.interface color-scheme`, `GTK_THEME`, `COLORFGBG`, then dark
+as the fallback. `CLAYCORD_SYSTEM_THEME=light|dark` forces the answer for tests.
+It is re-resolved on every switch, so it follows a desktop that changes its
+mind. `--theme` / `CLAYCORD_THEME` always wins over the saved preference.
+
+| Palette | Look |
 | --- | --- |
-| `discord` (default) | Discord's dark palette with blurple accents |
+| `dark` (`discord`) | Discord's dark palette with blurple accents |
+| `light` | Discord's light palette, dark text on white |
 | `graphite` | neutral dark grey surfaces, muted slate accent |
 | `mono` | greys only, light accent, no chroma at all |
 | `midnight` | cool blue-grey surfaces, soft steel accent |
+| `system` | the two above, chosen by the desktop |
 
 ### Keyboard
 
@@ -226,6 +246,11 @@ the real binary against it. The mock behaves like Discord's edge: TLS,
 check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
 session screen actually renders content.
 
+It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
+so avatars and guild icons are really downloaded and PNG-decoded offline. Run
+`make e2e` and read its last line; each clause is a check that failed at least
+once during development.
+
 Pointing the client at another server is just an environment variable:
 
 ```sh
@@ -241,6 +266,31 @@ screen, which is how the main window is screenshotted without an account:
 ```sh
 CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
 ```
+
+## Avatars, icons and scrolling
+
+Discord sends avatars and server icons as *hashes*, not pixels; the images live
+on the CDN. `src/imagecache.c` owns one worker thread: the UI asks for a URL with
+`image_request()`, gets an id back immediately (0 = "not yet"), and the worker
+downloads and decodes the PNG in the background. Decoding is `stb_image` with
+only the PNG codec compiled in. Clay has no concept of a bitmap, so each avatar
+is declared as an ordinary Clay element - that is what gives it a position and a
+place inside the scroll containers - and `gfx_image()` blits the pixels into the
+box after layout, clipped to the same rectangle as the pane it lives in.
+
+Server icons appear in the guild rail and next to the selected server's name;
+user avatars on messages and in the user panel. Anything without an icon keeps
+the coloured initial it always had, so nothing is ever an empty hole. The
+64-bit cache holds 96 images and evicts the least recently used one.
+
+The user panel is pinned to the bottom of the sidebar, outside the scroll
+container, so it stays put while the channel list scrolls under it.
+
+Scrolling is smoothed in `ui.c`: Clay decides which container the wheel is over
+and clamps the offset, its result is read back as the target, and the offset
+that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
+constant). Repeated notches accumulate onto the target rather than the lagging
+drawn value, so a fast scroll does not stutter, and drag momentum still works.
 
 ## How it works
 

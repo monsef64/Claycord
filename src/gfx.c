@@ -175,6 +175,90 @@ void gfx_round_rect(Surface *s, float x, float y, float w, float h,
     }
 }
 
+/* Bilinear sample of an RGBA8 bitmap at normalised (u,v) in [0,1). */
+static void sample_bilinear(const unsigned char *rgba, int iw, int ih,
+                            float u, float v, float out[4]) {
+    float fx = u * (float)iw - 0.5f, fy = v * (float)ih - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    int x1 = x0 + 1, y1 = y0 + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > iw - 1) x1 = iw - 1;
+    if (y1 > ih - 1) y1 = ih - 1;
+    if (x0 > iw - 1) x0 = iw - 1;
+    if (y0 > ih - 1) y0 = ih - 1;
+    const unsigned char *p00 = rgba + ((size_t)y0 * iw + x0) * 4;
+    const unsigned char *p10 = rgba + ((size_t)y0 * iw + x1) * 4;
+    const unsigned char *p01 = rgba + ((size_t)y1 * iw + x0) * 4;
+    const unsigned char *p11 = rgba + ((size_t)y1 * iw + x1) * 4;
+    for (int k = 0; k < 4; k++) {
+        float a = p00[k] + (p10[k] - p00[k]) * tx;
+        float b = p01[k] + (p11[k] - p01[k]) * tx;
+        out[k] = a + (b - a) * ty;
+    }
+}
+
+void gfx_image(Surface *s, float x, float y, float w, float h,
+               const unsigned char *rgba, int iw, int ih, float radius) {
+    if (!s || !s->px || !rgba || iw <= 0 || ih <= 0) return;
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    int x1 = (int)ceilf(x + w), y1 = (int)ceilf(y + h);
+    float maxr = (w < h ? w : h) * 0.5f;
+    if (radius > maxr) radius = maxr;
+    if (radius < 0.0f) radius = 0.0f;
+
+    /* Clip once, up front: an avatar inside a scrolled pane must not paint over
+     * the header above it. */
+    int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
+    int sx = 0, sy = 0, sw = 0, sh = 0;
+    if (gfx_scissor_rect(&sx, &sy, &sw, &sh)) {
+        if (cx0 < sx) cx0 = sx;
+        if (cy0 < sy) cy0 = sy;
+        if (cx1 > sx + sw) cx1 = sx + sw;
+        if (cy1 > sy + sh) cy1 = sy + sh;
+    }
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+
+    for (int py = cy0; py < cy1; py++) {
+        float pcy = (float)py + 0.5f;
+        float v = (pcy - y) / h;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        for (int px = cx0; px < cx1; px++) {
+            float pcx = (float)px + 0.5f;
+            float cov = 1.0f;
+            if (radius > 0.0f) {
+                /* Distance to the rounded rectangle's spine: one pixel of
+                 * antialiasing at the boundary, exact circles for r = w/2. */
+                float ix = pcx < x + radius ? x + radius
+                           : (pcx > x + w - radius ? x + w - radius : pcx);
+                float iy = pcy < y + radius ? y + radius
+                           : (pcy > y + h - radius ? y + h - radius : pcy);
+                float dx = pcx - ix, dy = pcy - iy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                cov = radius - dist + 0.5f;
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+            }
+            float u = (pcx - x) / w;
+            if (u < 0.0f) u = 0.0f;
+            if (u > 1.0f) u = 1.0f;
+            float rgba_px[4];
+            sample_bilinear(rgba, iw, ih, u, v, rgba_px);
+            float a = rgba_px[3] * cov;
+            if (a <= 0.5f) continue;
+            gfx_blend_px(s, px, py,
+                         (Color){(unsigned char)(rgba_px[0] + 0.5f),
+                                 (unsigned char)(rgba_px[1] + 0.5f),
+                                 (unsigned char)(rgba_px[2] + 0.5f),
+                                 (unsigned char)(a + 0.5f)});
+        }
+    }
+}
+
 void gfx_round_border(Surface *s, float x, float y, float w, float h,
                       float radius, float t, Color c) {
     if (!s || !s->px || c.a == 0 || t <= 0.0f) return;

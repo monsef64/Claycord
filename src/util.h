@@ -55,6 +55,12 @@ const char *strcasestr_portable(const char *hay, const char *needle);
 /* Exercises memmem_portable/strcasestr_portable/base64. Returns false (after
  * printing the failing case) if any of them misbehaves. Run by
  * `claycord --self-test`. */
+/* Exponential ease used by smooth scrolling: move `value` towards `target`
+ * over `dt` seconds with a ~0.055 s time constant. Returns the new value; it
+ * never overshoots, so a list scrolled with the wheel comes to rest exactly
+ * where the wheel put it. */
+float util_scroll_ease(float value, float target, float dt);
+
 bool util_selftest(void);
 
 #endif /* CLAYCORD_UTIL_H */

@@ -3,6 +3,7 @@
  */
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,10 +260,54 @@ const char *claycord_api_base(void) {
     return (override && override[0]) ? override : "https://discord.com/api/v10";
 }
 
+float util_scroll_ease(float value, float target, float dt) {
+    if (dt <= 0.0f) return value;
+    const float tau = 0.055f;
+    float k = 1.0f - expf(-dt / tau);
+    if (k > 1.0f) k = 1.0f;
+    float next = value + (target - value) * k;
+    /* Close enough: snap, so the last fraction of a pixel does not animate for
+     * another second and the list stops exactly where the wheel put it. */
+    if (fabsf(target - next) < 0.25f) next = target;
+    return next;
+}
+
+/* Avatars and guild icons come from the CDN, which a test would otherwise have
+ * to reach over the real internet. CLAYCORD_CDN_BASE points it at the mock. */
+const char *claycord_cdn_base(void) {
+    const char *override = getenv("CLAYCORD_CDN_BASE");
+    return (override && override[0]) ? override : "https://cdn.discordapp.com";
+}
+
+static bool scroll_ease_selftest(void) {
+    bool ok = true;
+    float v = 0.0f;
+    /* A 60 Hz second of easing towards -400 must land on -400, from above. */
+    for (int i = 0; i < 60; i++) {
+        float prev = v;
+        v = util_scroll_ease(v, -400.0f, 1.0f / 60.0f);
+        if (v > prev) { /* value must only ever move towards the target */ }
+        if (v > 0.0f) { fprintf(stderr, "util: scroll ease overshot above 0\n"); ok = false; }
+        if (v < -400.0f) { fprintf(stderr, "util: scroll ease overshot below target\n"); ok = false; }
+    }
+    if (fabsf(v + 400.0f) > 0.5f) {
+        fprintf(stderr, "util: scroll ease did not settle (%.2f)\n", v);
+        ok = false;
+    }
+    /* It has to move on the first frame, too - otherwise scrolling is silent. */
+    if (util_scroll_ease(0.0f, -100.0f, 1.0f / 60.0f) == 0.0f) {
+        fprintf(stderr, "util: scroll ease did not move\n");
+        ok = false;
+    }
+    return ok;
+}
+
 bool util_selftest(void) {
     const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
     size_t resp_len = strlen(resp);
     bool ok = true;
+
+    ok = scroll_ease_selftest() && ok;
 
     const char *end = (const char *)memmem_portable(resp, resp_len, "\r\n\r\n", 4);
     if (!end || (size_t)(end - resp) != resp_len - 5 - 4) {

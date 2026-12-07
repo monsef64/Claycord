@@ -97,6 +97,7 @@ COMMON_SRC := \
     src/theme.c \
     src/pixfmt.c \
     src/textfield.c \
+    src/imagecache.c \
     src/clay_impl.c \
     src/stb_impl.c \
     src/util.c \

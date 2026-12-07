@@ -235,6 +235,7 @@ jobs:
           ./build/claycord-headless --self-test | tee selftest.log
           grep -q "pixfmt self-test: ok" selftest.log
           grep -q "gfx self-test: ok" selftest.log
+          grep -q "image self-test: ok" selftest.log
           grep -q "font self-test: ok" selftest.log
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
@@ -246,6 +247,22 @@ jobs:
             exit 1
           fi
           test -s build/smoke.png || { echo "::error::no screenshot produced"; exit 1; }
+
+          # The demo screen, in both palettes, plus the appearance sheet: these
+          # are the screenshots a human looks at when a colour or a pane breaks.
+          CLAYCORD_DEMO=1 ./build/claycord-headless --frames 6 \
+            --screenshot build/demo-dark.png | tee demo-dark.log
+          CLAYCORD_DEMO=1 ./build/claycord-headless --theme light --frames 6 \
+            --screenshot build/demo-light.png | tee demo-light.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_SETTINGS=1 ./build/claycord-headless \
+            --frames 6 --screenshot build/settings.png | tee settings.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light ./build/claycord-headless \
+            --frames 4 --screenshot build/fade-mid.png | tee fade.log
+          grep -q "theme -> light (light)" fade.log ||
+            { echo "::error::the palette switch never ran"; exit 1; }
+          ./build/claycord-headless --theme list | tee themes.log
+          grep -q "system" themes.log || { echo "::error::no system theme"; exit 1; }
+          grep -q "light" themes.log || { echo "::error::no light theme"; exit 1; }
 
       - name: Arabic shaping (HarfBuzz + FriBidi)
         if: matrix.bits == '64'
@@ -356,6 +373,10 @@ jobs:
             build/smoke.png
             build/window.png
             build/arabic.png
+            build/demo-dark.png
+            build/demo-light.png
+            build/settings.png
+            build/fade-mid.png
             selftest.log
             e2e.log
             arabic.log

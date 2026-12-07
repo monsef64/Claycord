@@ -56,6 +56,9 @@ fail() {
 
 export CLAYCORD_INSECURE=1
 export CLAYCORD_API_BASE="https://localhost:$PORT/api/v10"
+# Avatars and guild icons come from the CDN; point that at the mock too, so the
+# download + PNG decode path is exercised without the internet.
+export CLAYCORD_CDN_BASE="https://localhost:$PORT"
 
 # 1. Token check: 200 + chunked JSON + "token accepted".
 "$BIN" --check-token mocktoken123 >"$SESSION_LOG" 2>&1 || fail "token check exited non-zero"
@@ -72,8 +75,47 @@ grep -q "guilds (" "$SESSION_LOG" || fail "client never fetched the guild list"
 grep -q "DM channels" "$SESSION_LOG" || fail "client never fetched the DM channels"
 grep -q "channel maxima r=.* g=.* b=" "$SESSION_LOG" || fail "no render statistics"
 
+# Avatars and the guild icon must have been fetched *and decoded*.
+grep -q "image: loaded 8x8 .*/avatars/" "$SESSION_LOG" ||
+    fail "no avatar was downloaded and decoded"
+grep -q "image: loaded 8x8 .*/icons/" "$SESSION_LOG" ||
+    fail "the guild icon was not downloaded and decoded"
+
 colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$SESSION_LOG" | head -1)
 [ -n "$colours" ] || fail "no colour count"
 [ "$colours" -gt 20 ] || fail "the session screen looks empty ($colours colours)"
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, $colours colours)"
+# 3. The light palette and the appearance sheet: both are pure UI, but a
+# broken one renders as an empty window, so check the colour count.
+CLAYCORD_THEME=light CLAYCORD_UI_SETTINGS=1 "$BIN" --token mocktoken123 \
+    --frames 60 --fps 30 --screenshot "$TMP/light.png" >"$TMP/light.log" 2>&1 ||
+    fail "light theme run exited non-zero"
+light_colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$TMP/light.log" | head -1)
+[ -n "$light_colours" ] || fail "no colour count for the light theme"
+[ "$light_colours" -gt 20 ] || fail "the light theme looks empty ($light_colours colours)"
+
+# 4. Smooth scrolling: with a wheel notch injected, the message list must ease
+# towards the new offset over many frames instead of jumping there.
+CLAYCORD_DEMO=1 CLAYCORD_UI_WHEEL=1 "$BIN" --width 900 --height 240 --frames 40 \
+    --screenshot "$TMP/scroll.png" >"$TMP/scroll.log" 2>&1 || fail "scroll run exited non-zero"
+steps=$(grep -c "ui: scroll messages value=" "$TMP/scroll.log" || true)
+[ "${steps:-0}" -ge 6 ] || fail "scrolling did not animate (${steps:-0} frames of movement)"
+grep -q "ui: scroll settled at" "$TMP/scroll.log" || fail "scrolling never settled"
+
+# 5. Light/dark switching fades instead of flashing. The frame just after the
+# switch must differ from the settled one, and the settled frame must be exactly
+# what `--theme light` draws from the start (same pixels, same PNG bytes).
+CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 4 \
+    --screenshot "$TMP/fade_mid.png" >"$TMP/fade.log" 2>&1 || fail "fade run failed"
+CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 60 \
+    --screenshot "$TMP/fade_end.png" >>"$TMP/fade.log" 2>&1 || fail "fade run failed"
+CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 \
+    --screenshot "$TMP/fade_ref.png" >>"$TMP/fade.log" 2>&1 || fail "light run failed"
+grep -q "theme -> light (light)" "$TMP/fade.log" || fail "the theme switch never happened"
+cmp -s "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
+    fail "the finished fade is not the light palette"
+if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
+    fail "the palette jumped straight to light - no transition"
+fi
+
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, light theme, smooth scroll, theme fade, $colours colours)"

@@ -252,6 +252,23 @@ int state_selected_channel(void) {
     return i;
 }
 
+void state_set_guild_icon(const char *guild_id, const char *icon) {
+    if (!guild_id || !guild_id[0]) return;
+    state_lock();
+    Guild *g = find_guild_locked(guild_id);
+    if (g) str_cpy(g->icon, sizeof g->icon, icon ? icon : "");
+    state_unlock();
+}
+
+void state_selected_guild_id(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    state_lock();
+    Guild *g = selected_guild_locked();
+    if (g) str_cpy(out, out_sz, g->id);
+    state_unlock();
+}
+
 void state_selected_guild_name(char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';

@@ -62,6 +62,13 @@ void gfx_round_border(Surface *s, float x, float y, float w, float h,
 void gfx_mask(Surface *s, int x, int y, int w, int h, int stride,
               const unsigned char *mask, Color c);
 
+/* Draw an RGBA8 bitmap scaled into the rectangle (x,y,w,h). `radius` rounds
+ * the corners (use w/2 for a circle); pixels outside it are not drawn, and the
+ * edge is antialiased over one pixel. This is how avatars and server icons get
+ * on screen - they arrive as PNGs from the CDN. */
+void gfx_image(Surface *s, float x, float y, float w, float h,
+               const unsigned char *rgba, int iw, int ih, float radius);
+
 /* Blend a single colour over the destination. */
 void gfx_blend_px(Surface *s, int x, int y, Color c);
 
