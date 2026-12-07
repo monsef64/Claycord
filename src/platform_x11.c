@@ -23,6 +23,14 @@
 #include <string.h>
 #include <unistd.h>
 
+/* CLAYCORD_TRACE=1 prints one line per startup step and per first frame; used
+ * by CI to localise a crash on a machine we cannot debug interactively. */
+static void trace(const char *what) {
+    if (!getenv("CLAYCORD_TRACE")) return;
+    fprintf(stderr, "trace: %s\n", what);
+    fflush(stderr);
+}
+
 typedef struct {
     Display *dpy;
     Window win;
@@ -285,6 +293,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     if (!x) return false;
 
     x->dpy = XOpenDisplay(NULL);
+    trace("display opened");
     if (!x->dpy) {
         fprintf(stderr, "claycord: cannot open display '%s' - is DISPLAY set?\n",
                 getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)");
@@ -315,6 +324,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
         return false;
     }
 
+    trace("window created");
     XStoreName(x->dpy, x->win, title ? title : "Claycord");
     x->wm_delete = intern(x->dpy, "WM_DELETE_WINDOW");
     XSetWMProtocols(x->dpy, x->win, &x->wm_delete, 1);
@@ -333,6 +343,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
         }
     }
 
+    trace("input method created");
     p->impl = x;
     p->headless = false;
     p->focused = true;
@@ -343,8 +354,10 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
         return false;
     }
 
+    trace("framebuffer image created");
     XMapWindow(x->dpy, x->win);
     XFlush(x->dpy);
+    trace("window mapped");
     return true;
 }
 
@@ -442,6 +455,11 @@ void platform_present(Platform *p) {
     XPutImage(x->dpy, x->win, x->gc, x->img, 0, 0, 0, 0,
               (unsigned)p->width, (unsigned)p->height);
     XFlush(x->dpy);
+    static int presented;
+    if (!presented) {
+        presented = 1;
+        trace("first frame presented");
+    }
 }
 
 void platform_shutdown(Platform *p) {

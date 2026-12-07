@@ -126,12 +126,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb x11-utils
           status=0
           timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" \
-            ./claycord --width 1280 --height 800 --frames 10 \
+            env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
             --screenshot build/window.png > window.log 2>&1 || status=$?
           cat window.log
           if [ "$status" -ne 0 ]; then
             echo "::error::windowed render test exited with status $status"
-            tail -30 window.log | while IFS= read -r line; do echo "::error::$line"; done
+            tail -40 window.log | while IFS= read -r line; do echo "::error::$line"; done
             exit "$status"
           fi
           if ! grep -q "renderer: Nuklear raw framebuffer" window.log; then
