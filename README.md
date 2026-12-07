@@ -379,6 +379,15 @@ the coloured initial it always had, so nothing is ever an empty hole. The
 The user panel is pinned to the bottom of the sidebar, outside the scroll
 container, so it stays put while the channel list scrolls under it.
 
+The guild rail scrolls too. Direct messages stay pinned at the top (they are the
+one entry that must always be reachable, exactly as in the real client), a hair
+line separates them, and the servers below scroll under their own container
+(`GuildScroll`) - so a hundred servers is a wheel turn, not a lost list. Clicks
+are matched against the tile boxes Clay laid out, which already carry the scroll
+offset, instead of arithmetic on the pointer's y; and when the selection changes
+(Alt+Left/Right, a saved session) the rail scrolls just enough to show the tile
+that is now open.
+
 Scrolling is smoothed in `ui.c`: Clay decides which container the wheel is over
 and clamps the offset, its result is read back as the target, and the offset
 that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
