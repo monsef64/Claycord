@@ -7,6 +7,7 @@
  * on a machine with no X server at all.
  */
 #include "platform.h"
+#include "pixfmt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,16 +24,10 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     p->pixels = calloc((size_t)p->pitch * (size_t)height, 1);
     if (!p->pixels) return false;
 
-    /* 0x00RRGGBB with an unused (opaque) top byte. */
-    p->pl.bytesPerPixel = 4;
-    p->pl.rshift = 16;
-    p->pl.gshift = 8;
-    p->pl.bshift = 0;
-    p->pl.ashift = 24;
-    p->pl.rloss = 0;
-    p->pl.gloss = 0;
-    p->pl.bloss = 0;
-    p->pl.aloss = 0;
+    /* 0x00RRGGBB with an unused (opaque) top byte - the same packing a
+     * 24-bit X server wants, so PNGs and window pixels are directly
+     * comparable. */
+    pixfmt_pl_rgb32(&p->pl);
 
     p->focused = true;
     p->resized = false;

@@ -11,6 +11,7 @@
  * XLookupString, which is enough for ASCII tokens and passwords.
  */
 #include "platform.h"
+#include "pixfmt.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -46,34 +47,14 @@ typedef struct {
     char selection[8192];
 } X11;
 
-/* Bit-tricks so any TrueColor visual (16, 24 or 32 bits) works with rawfb. */
-static unsigned mask_shift(unsigned long mask) {
-    unsigned s = 0;
-    if (!mask) return 0;
-    while (!(mask & 1u)) { mask >>= 1; s++; }
-    return s;
-}
-
-static unsigned mask_loss(unsigned long mask) {
-    unsigned c = 0;
-    if (!mask) return 8;
-    while (mask & 1u) { c++; mask >>= 1; }
-    return 8 - c;
-}
-
-static struct rawfb_pl pl_from_visual(Visual *vis) {
-    struct rawfb_pl pl;
-    memset(&pl, 0, sizeof pl);
-    pl.bytesPerPixel = 4;
-    pl.rshift = (unsigned char)mask_shift(vis->red_mask);
-    pl.gshift = (unsigned char)mask_shift(vis->green_mask);
-    pl.bshift = (unsigned char)mask_shift(vis->blue_mask);
-    pl.ashift = 24;
-    pl.rloss = (unsigned char)mask_loss(vis->red_mask);
-    pl.gloss = (unsigned char)mask_loss(vis->green_mask);
-    pl.bloss = (unsigned char)mask_loss(vis->blue_mask);
-    pl.aloss = 8;
-    return pl;
+/* The channel layout of the default visual. A TrueColor visual always has
+ * three non-empty masks; anything else (PseudoColor, GrayScale) cannot show the
+ * UI's colours and is rejected in make_image() instead of being drawn as a
+ * single-channel mess. */
+static bool visual_is_truecolor(Visual *vis, int depth) {
+    if (vis->class != TrueColor) return false;
+    if (!vis->red_mask || !vis->green_mask || !vis->blue_mask) return false;
+    return depth >= 15;
 }
 
 /* (Re)create the framebuffer and the XImage that wraps it.
@@ -99,6 +80,18 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
     Visual *vis = DefaultVisual(x->dpy, x->screen);
     int depth = DefaultDepth(x->dpy, x->screen);
 
+    if (!visual_is_truecolor(vis, depth)) {
+        fprintf(stderr,
+                "claycord: this X server's default visual is not TrueColor "
+                "(class %d, depth %d, masks %lx/%lx/%lx).\n"
+                "          Claycord needs a 15/16/24/30-bit TrueColor visual; "
+                "run it on a normal desktop session\n"
+                "          or point DISPLAY at one (Xvfb -screen 0 WxHx24 also "
+                "works).\n",
+                vis->class, depth, vis->red_mask, vis->green_mask, vis->blue_mask);
+        return false;
+    }
+
     /* XPutImage wants a row stride that is a multiple of the bitmap pad (32). */
     int bits_pp = (depth <= 16) ? 16 : 32;
     int bytes_pp = bits_pp / 8;
@@ -123,8 +116,8 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
     p->width = w;
     p->height = h;
     p->pitch = pitch;
-    p->pl = pl_from_visual(vis);
-    p->pl.bytesPerPixel = (unsigned char)bytes_pp;
+    pixfmt_pl_from_masks(&p->pl, vis->red_mask, vis->green_mask, vis->blue_mask,
+                         (unsigned)bytes_pp);
     return true;
 }
 

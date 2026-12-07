@@ -18,6 +18,7 @@
 #include <pthread.h>
 
 #include "config.h"
+#include "pixfmt.h"
 #include "discord.h"
 #include "nk_app.h"
 #include "state.h"
@@ -102,6 +103,7 @@ static void print_usage(void) {
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
+    printf("  --self-test          check the pixel-format maths and exit\n");
     printf("  --theme NAME         palette: discord (default), graphite, mono,\n");
     printf("                       discord; `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
@@ -115,11 +117,9 @@ static void print_usage(void) {
  * the PNG looks the same on a 16-, 24- or 32-bit X server. */
 static void pixel_rgb(const unsigned char *px, const struct rawfb_pl *pl, unsigned char out[3]) {
     int bpp = pl->bytesPerPixel > 0 ? pl->bytesPerPixel : 4;
-    unsigned v = 0;
+    unsigned long v = 0;
     memcpy(&v, px, (size_t)bpp);
-    out[0] = (unsigned char)(((v >> pl->rshift) << pl->rloss) & 0xff);
-    out[1] = (unsigned char)(((v >> pl->gshift) << pl->gloss) & 0xff);
-    out[2] = (unsigned char)(((v >> pl->bshift) << pl->bloss) & 0xff);
+    pixfmt_unpack(pl, v, out);
 }
 
 /* Packed RGB copy of the framebuffer, used for both the PNG and the colour
@@ -139,16 +139,26 @@ static unsigned char *framebuffer_rgb(const Platform *p) {
 }
 
 /* Number of distinct colours in a sparse sample: 1 means nothing but the
- * clear colour was drawn, which is how the render self-test fails loudly. */
-static int sample_colors(const unsigned char *rgb, int w, int h) {
+ * clear colour was drawn, which is how the render self-test fails loudly.
+ *
+ * `maxima` (optional) gets the highest value seen in each channel. A frame
+ * where one channel never rises above zero is not blank, but it is broken -
+ * that is what a botched pixel layout looks like from the outside (an
+ * all-blue window). */
+static int sample_colors(const unsigned char *rgb, int w, int h, unsigned char maxima[3]) {
     size_t total = (size_t)w * (size_t)h;
     size_t step = total / 4096;
     if (step == 0) step = 1;
 
     unsigned char seen[64][3];
     int count = 0;
+    if (maxima) maxima[0] = maxima[1] = maxima[2] = 0;
     for (size_t i = 0; i < total; i += step) {
         const unsigned char *c = rgb + i * 3;
+        if (maxima) {
+            for (int ch = 0; ch < 3; ch++)
+                if (c[ch] > maxima[ch]) maxima[ch] = c[ch];
+        }
         bool known = false;
         for (int k = 0; k < count; k++) {
             if (seen[k][0] == c[0] && seen[k][1] == c[1] && seen[k][2] == c[2]) {
@@ -180,6 +190,7 @@ int main(int argc, char **argv) {
     float scale = 0.0f;
     int fps = 60;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
+    bool self_test = false;
     const char *check_token = NULL;
     const char *theme = getenv("CLAYCORD_THEME");
 
@@ -216,6 +227,8 @@ int main(int argc, char **argv) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
             screenshot = argv[++i];
+        } else if (strcmp(argv[i], "--self-test") == 0) {
+            self_test = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage();
             return 0;
@@ -224,6 +237,8 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+    if (self_test) return pixfmt_selftest() ? 0 : 1;
 
     if (width < 320) width = 320;
     if (height < 240) height = 240;
@@ -348,9 +363,12 @@ int main(int argc, char **argv) {
                                    app.plat.width * 3)) {
             fprintf(stderr, "claycord: could not write '%s'\n", screenshot);
         } else {
-            printf("Wrote %s (%dx%d), %d distinct colours sampled\n", screenshot,
-                   app.plat.width, app.plat.height,
-                   sample_colors(rgb, app.plat.width, app.plat.height));
+            unsigned char maxima[3];
+            int colours = sample_colors(rgb, app.plat.width, app.plat.height, maxima);
+            printf("Wrote %s (%dx%d), %d distinct colours sampled, "
+                   "channel maxima r=%u g=%u b=%u\n",
+                   screenshot, app.plat.width, app.plat.height, colours,
+                   maxima[0], maxima[1], maxima[2]);
         }
         free(rgb);
     }

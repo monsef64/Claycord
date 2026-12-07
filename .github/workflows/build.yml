@@ -109,6 +109,8 @@ jobs:
       - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |
           set -euo pipefail
+          ./build/claycord-headless --self-test | tee selftest.log
+          grep -q "pixfmt self-test: ok" selftest.log
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
           grep -q "renderer: Nuklear raw framebuffer" smoke.log
@@ -155,6 +157,20 @@ jobs:
             echo "::error::the windowed software renderer produced a blank frame"
             exit 1
           fi
+          # A frame that is not blank can still be broken: if the pixel layout
+          # is wrong, whole channels collapse to zero and the window comes out
+          # blue-only. Require every channel to reach a visible value.
+          maxima=$(sed -n 's/.*channel maxima r=\([0-9]\+\) g=\([0-9]\+\) b=\([0-9]\+\)/\1 \2 \3/p' window.log)
+          echo "channel maxima (r g b): ${maxima:-<missing>}"
+          if [ -z "${maxima}" ]; then
+            echo "::error::the windowed render did not report channel maxima"
+            exit 1
+          fi
+          read -r mr mg mb <<< "${maxima}"
+          if [ "$mr" -lt 8 ] || [ "$mg" -lt 8 ] || [ "$mb" -lt 8 ]; then
+            echo "::error::a colour channel is missing (r=$mr g=$mg b=$mb) - the visual's pixel layout was decoded wrongly"
+            exit 1
+          fi
 
       - name: Upload build log (Linux)
         if: failure()
@@ -171,6 +187,7 @@ jobs:
           path: |
             build/smoke.png
             build/window.png
+            selftest.log
             gdb.log
             window.log
             smoke.log

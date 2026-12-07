@@ -27,6 +27,12 @@ There is **no graphics-toolkit dependency at all** — `ldd claycord` shows only
 clipboard and the rasteriser are the only platform-specific parts, and they all
 live in one 400-line file.
 
+The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
+X session has one. A palette-mode server cannot show the UI's colours, so
+Claycord says so at startup instead of drawing a window in which two channels
+have collapsed; `--self-test` checks the packing maths for the layouts that do
+work.
+
 ## Requirements
 
 - A C11 compiler (`gcc` or `clang`) and `make`
@@ -49,6 +55,7 @@ sudo apt install build-essential libssl-dev libx11-dev
 make            # -> ./claycord                 (X11 window, CPU rasteriser)
 make headless   # -> ./build/claycord-headless  (no window, renders to RAM)
 make smoke      # headless render self-test -> build/smoke.png
+./build/claycord-headless --self-test   # pixel-format checks
 make clean
 make M32=1      # 32-bit build
 ```
@@ -261,8 +268,10 @@ Each job:
 3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
    `libglfw`, `libraylib`), and checks that the software renderer string is
    compiled in.
-4. Runs the headless render self-test and a windowed `Xvfb` render test,
-   asserting the frame is not blank and uploading the PNGs.
+4. Runs `--self-test` (the pixel-format maths for 24-bit, 565 and 10:10:10
+   visuals), the headless render self-test, and a windowed `Xvfb` render test
+   that asserts the frame is neither blank nor missing a colour channel, then
+   uploads the PNGs.
 5. Uploads the binary as a release artifact.
 
 To cut a release, push a tag:

@@ -53,6 +53,7 @@ COMMON_SRC := \
     src/ui.c \
     src/theme.c \
     src/nk_app.c \
+    src/pixfmt.c \
     src/nk_impl.c \
     src/stb_impl.c \
     src/util.c \
