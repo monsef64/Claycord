@@ -1,54 +1,52 @@
 # Claycord
 
 A **native Discord client written in pure C**, with a modern UI built on the
-[Clay](https://github.com/nicbarker/clay) immediate-mode UI library and rendered
-entirely by **raylib's software rasteriser (`rlsw`)**.
+[Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) immediate-mode UI library
+and rasterised entirely on the CPU.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
-- **Modern UI** via Clay (guild rail, channel list, chat view, composer).
-- **Software rendering only** — raylib is compiled in-tree with
-  `GRAPHICS_API_OPENGL_SOFTWARE`; no OpenGL, GPU, Mesa, GLFW or SDL involved.
+- **Modern UI** via Nuklear (guild rail, channel list, chat view, composer).
+- **Software rendering only** — Nuklear's raw framebuffer backend paints every
+  rectangle, circle, line and glyph into a memory buffer that is blitted to a
+  plain Xlib window with `XPutImage`. No OpenGL, GPU, Mesa, SDL, GLFW or raylib.
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
 
 ## Why software rendering?
 
-raylib's `rlsw` backend rasterises every triangle, glyph and scissor rectangle
-on the CPU and blits the finished framebuffer into an X11/XWayland window
-(through raylib's bundled RGFW window backend). That means Claycord runs on
-machines with no GPU, no working GL driver and no compositor acceleration —
-including VMs, remote sessions and CI containers.
+Nuklear's raw framebuffer backend (`nuklear_rawfb.h`) turns the UI command
+buffer into pixels itself: filled and rounded rectangles, circles, lines,
+scissors and glyph blits, all plain integer/float loops writing into a malloc'd
+array. `src/platform_x11.c` hands that array to the X server with a single
+`XPutImage` per frame. Nothing in the stack needs a GPU, a GL driver, a
+compositor with acceleration, or even a working `/dev/dri` — Claycord runs the
+same way in a VM, over SSH-forwarded X, inside a container and in CI.
 
-This is a build-time property, not a command-line flag: `vendor/raylib` is a
-trimmed copy of raylib 6.2 that the Makefile compiles with
-`-DGRAPHICS_API_OPENGL_SOFTWARE` (see [vendor/raylib/README.md](vendor/raylib/README.md)).
-`src/renderer.c` asserts at startup that the linked renderer really is `rlsw`
-and refuses to run otherwise, so a stray hardware-GL raylib cannot sneak in.
-
-There is **no SDL dependency at all** (SDL replaced our earlier windowing
-plumbing and was then removed in favour of RGFW, which raylib ships as a single
-header) — `ldd claycord` shows only X11, OpenSSL and libc.
+There is **no SDL, GLFW or raylib dependency at all** — `ldd claycord` shows only
+`libX11`, `libssl`, `libcrypto` and libc. The window, the input method, the
+clipboard and the rasteriser are the only platform-specific parts, and they all
+live in one 400-line file.
 
 ## Requirements
 
 - A C11 compiler (`gcc` or `clang`) and `make`
 - **OpenSSL** development headers (`libssl-dev`)
-- **X11** development headers for the window backend:
-  `libx11-dev libxrandr-dev libxi-dev libxcursor-dev`
+- **X11** development headers (window + input): `libx11-dev`
 
-Clay, cJSON and raylib are vendored under `vendor/`, so nothing is downloaded at
-build time.
+Nuklear, cJSON, `stb_image_write` and the raw framebuffer backend are vendored
+under `vendor/`, so nothing is downloaded at build time. A TrueType font is
+looked up on the system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or
+`$CLAYCORD_FONT`); without one, Nuklear's built-in bitmap font is used.
 
 ```sh
-sudo apt install build-essential libssl-dev \
-                 libx11-dev libxrandr-dev libxi-dev libxcursor-dev
+sudo apt install build-essential libssl-dev libx11-dev
 ```
 
 ## Build
 
 ```sh
-make            # -> ./claycord          (window, software renderer)
-make headless   # -> ./build/claycord-headless (no window, renders to RAM)
+make            # -> ./claycord                 (X11 window, CPU rasteriser)
+make headless   # -> ./build/claycord-headless  (no window, renders to RAM)
 make smoke      # headless render self-test -> build/smoke.png
 make clean
 make M32=1      # 32-bit build
@@ -90,9 +88,9 @@ arrive but nothing reacts":
 claycord: input mouse=(640,400) mouseDown=0 windowFocused=1 field=6 hovers=12 clicks=1 chars=24 keys=24 textEvents=1
 ```
 
-If `textEvents` stays 0, the X input method is not delivering characters and
-claycord falls back to mapping key codes to US-layout characters, so typing
-still works.
+`chars` counts characters the X input method delivered; if it stays 0 the IM is
+not producing text and `keys` (raw key presses) is the only input arriving -
+which is the first thing to look at when typing appears dead.
 
 ### When the token is rejected
 
@@ -139,11 +137,11 @@ height (quarter steps, 1.0x-2.0x), so a 1280x800 window runs at 1.25x and a
 1080p window at 1.75x: text, padding and fixed sizes all grow together instead
 of the text shrinking into the corner. `--scale` overrides the automatic value.
 
-Every text element gets its own glyph atlas rasterised at exactly its pixel
-size (up to 16 sizes), and glyphs are drawn at whole-pixel positions. Text is
-therefore blitted 1:1 out of the atlas instead of being scaled down from a
-single 32px atlas by the CPU rasteriser, which is what made it look small and
-fuzzy.
+Seven pixel sizes (11, 13, 15, 17, 20, 26, 34) are baked from one TrueType font
+into a single glyph atlas at startup, with oversampling and pixel snapping off:
+each glyph is rasterised at exactly the size it is drawn at, so the software
+blitter copies it 1:1 instead of scaling (which is what makes CPU-rendered text
+look fuzzy). `nk_app_font()` snaps every request to the nearest baked size.
 
 Testing / scripting options (no user-facing effect on normal use):
 
@@ -156,31 +154,41 @@ now the only backend, so it does nothing.
 
 ### Headless / CI render check
 
-`make smoke` builds the headless target (raylib's `PLATFORM_MEMORY` backend),
-renders the login screen with `rlsw` and writes `build/smoke.png`. CI runs it
-for both architectures and also runs the windowed binary under `Xvfb`, which
-proves the rasteriser and the window path work without any GPU.
+`make smoke` builds the headless target (a memory framebuffer instead of an X11
+window), renders the login screen with the Nuklear rasteriser and writes
+`build/smoke.png`. CI runs it for both architectures and also runs the windowed
+binary under `Xvfb`, which proves the rasteriser *and* the X11 path work without
+any GPU.
+
+`CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
+screen, which is how the main window is screenshotted without an account:
+
+```sh
+CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
+```
 
 ## How it works
 
 | Area | File |
 | --- | --- |
-| Entry point, window + render loop | `src/main.c` |
-| Software-renderer guard | `src/renderer.c`, `src/renderer.h` |
-| UI (Clay layout + input) | `src/ui.c` |
-| Clay single-TU implementation | `src/clay_impl.c` |
-| Clay → raylib renderer | `src/clay_renderer.c` |
+| Entry point, frame loop, PNG screenshots | `src/main.c` |
+| Nuklear context, fonts, framebuffer | `src/nk_app.c`, `src/nk_app.h` |
+| Nuklear configuration | `src/nk_config.h`, `src/nk_impl.c` |
+| UI (Nuklear widgets, layout, input) | `src/ui.c` |
+| Window/event platform (X11) | `src/platform_x11.c` |
+| Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
 | HTTPS client (OpenSSL) | `src/net/http.c` |
 | WebSocket client | `src/net/websocket.c` |
 | cJSON helpers | `src/net/json.c` |
 | Login + gateway + REST | `src/net/discord.c` |
 | base64 / sha1 / url utils | `src/util.c` |
-| vendored raylib + rlsw + RGFW | `vendor/raylib/` |
+| vendored Nuklear + rawfb backend | `vendor/nuklear/` |
+| PNG writer | `vendor/stb/stb_image_write.h` |
 
-The UI thread draws with Clay every frame (`Clay_BeginLayout()` →
-`Clay_EndLayout()` → Clay render commands → raylib draw calls →
-`EndDrawing()`); a background thread owns all network I/O (REST + gateway
+The UI thread builds one Nuklear window per frame (`nk_begin` → widgets and
+canvas draws → `nk_end`), and `nk_rawfb_render()` turns the resulting command
+buffer into pixels; a background thread owns all network I/O (REST + gateway
 WebSocket) and pushes results into the shared `AppState` under a mutex. No
 network call ever runs on the UI thread - token *and* email/password login are
 handed to worker threads - so a slow or unreachable Discord can never freeze
@@ -198,10 +206,9 @@ the phase it is stuck in on stderr, e.g.
 claycord: UI thread stalled for 5s (inside ui_frame()), 214 frames drawn
 ```
 
-Closing the window tears down XIM, the clipboard hand-over and the X connection
-inside RGFW; any of those can wedge against a hung input method or a busy X
-server, which leaves a dead window on screen that looks exactly like a frozen
-app. Teardown therefore runs behind a two-second guard: if it does not finish,
+Closing the window tears down the input method and the X connection; either can
+wedge against a hung IM or a busy X server, which leaves a dead window on screen
+that looks exactly like a frozen app. Teardown therefore runs behind a two-second guard: if it does not finish,
 claycord prints `window teardown is taking too long, exiting anyway` and exits.
 
 ### Supported flows
@@ -222,15 +229,15 @@ and produces a GitHub Release on version tags (`v*`):
 
 | Target | Runner | Renderer |
 | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | raylib `rlsw` (vendored, CPU) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | raylib `rlsw` (vendored, CPU) |
+| Linux 64-bit | `ubuntu-latest` | Nuklear raw framebuffer (CPU only) |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Nuklear raw framebuffer (CPU only) |
 
 Each job:
 
-1. Installs only the X11 + OpenSSL development headers — no GL, GLFW or SDL.
-2. Builds the vendored raylib software backend and Claycord (`make`).
+1. Installs only `libx11-dev` and `libssl-dev` — no GL, GLFW, SDL or raylib.
+2. Builds Claycord and the headless binary (`make`, `make headless`).
 3. Fails if the binary links `libGL`, `libEGL`, `libSDL`, `libglfw` or a shared
-   `libraylib`, and checks that the `rlsw` renderer string is compiled in.
+   `libraylib`, and checks that the software renderer string is compiled in.
 4. Runs the headless render self-test and a windowed `Xvfb` render test,
    asserting the frame is not blank and uploading the PNGs.
 5. Uploads the binary as a release artifact.

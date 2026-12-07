@@ -7,6 +7,8 @@
 #include "state.h"
 #include "util.h"
 
+#include <stdio.h>
+
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -328,4 +330,47 @@ void state_clear(void) {
     g_app.needs_mfa = false;
     g_app.mfa_ticket[0] = '\0';
     state_unlock();
+}
+
+/* ---- demo data ----------------------------------------------------------
+ * CLAYCORD_DEMO=1 fills the model with a couple of guilds, channels and
+ * messages so the main screen can be checked (and screenshotted) without a
+ * Discord account, a token or a network connection. Development aid only. */
+void state_seed_demo(void) {
+    state_add_guild("dm", "Direct Messages", true);
+    state_add_channel("dm", "dm1", "sarah", 1, "");
+
+    state_add_guild("g1", "Claycord Lounge", false);
+    state_add_channel("g1", "c1", "general", 0, "Everything and anything");
+    state_add_channel("g1", "c2", "rendering", 0, "Pixels, fonts, software rasterisers");
+    state_add_channel("g1", "c3", "off-topic", 0, "");
+
+    state_add_guild("g2", "C Programming", false);
+    state_add_channel("g2", "c4", "c11", 0, "ISO/IEC 9899:2011");
+
+    const struct { const char *chan, *author, *text; } demo[] = {
+        { "c1", "ada", "Morning! Did anyone else try the new build?" },
+        { "c1", "linus", "Yes - it renders the whole window with the CPU now, "
+                         "no GPU or OpenGL involved at all. The text is baked from "
+                         "a TrueType font once and then blitted glyph by glyph." },
+        { "c1", "ada", "Nice. Scrolling feels smoother too." },
+        { "c1", "grace", "The login screen now says why a token was rejected "
+                         "instead of calling every failure an invalid token." },
+    };
+
+    for (size_t i = 0; i < sizeof demo / sizeof demo[0]; i++) {
+        Message m;
+        memset(&m, 0, sizeof m);
+        snprintf(m.id, sizeof m.id, "m%zu", i + 1);
+        str_cpy(m.author_id, sizeof m.author_id, demo[i].author);
+        str_cpy(m.author_name, sizeof m.author_name, demo[i].author);
+        snprintf(m.timestamp, sizeof m.timestamp, "2026-12-07T09:%02zu:00.000000+00:00", 12 + i);
+        str_cpy(m.content, sizeof m.content, demo[i].text);
+        m.is_self = (i == 2);
+        state_add_message(demo[i].chan, &m);
+    }
+
+    state_select_guild(1);
+    state_select_channel(0);
+    state_request_auto_scroll();
 }

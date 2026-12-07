@@ -1,96 +1,34 @@
 /*
- * main.c - entry point: window + Clay init, login, and the render loop.
+ * main.c - entry point: open a framebuffer, log in, run the frame loop.
  *
- * Claycord renders exclusively through raylib's software rasteriser (rlsw),
- * compiled in-tree from vendor/raylib with GRAPHICS_API_OPENGL_SOFTWARE (see
- * the Makefile). Nothing here needs an OpenGL context, a GPU driver, GLFW or
- * SDL: raylib's RGFW window backend hands the CPU framebuffer straight to the
- * window surface.
+ * The rendering stack is Nuklear (widgets, layout, input) over its raw
+ * framebuffer backend (software rasteriser) and a plain Xlib window in the
+ * windowed build. There is no raylib, no Clay, no SDL, no OpenGL and no GLFW:
+ * every pixel is computed on the CPU and blitted with XPutImage.
  *
- * Clay/to-raylib command rendering happens inside ui_frame(); main() owns the
- * BeginDrawing()/EndDrawing() pair, which is what actually flushes raylib's
- * vertex batch and presents the frame.
+ * The headless build links platform_headless.c instead of platform_x11.c and
+ * draws into the same memory buffer, which is what makes `make smoke`, the
+ * PNG screenshots and the CI render check possible without a display.
  */
-#include "raylib.h"
-#include "clay.h"
-#include "clay_renderer.h"
-#include "renderer.h"
-#include "ui.h"
-#include "state.h"
-#include "discord.h"
-#include "config.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <pthread.h>
 
-/* raylib 6.2's software backend returns screen captures with the rows in
- * bottom-up order and the red/blue channels swapped, because rlReadScreenPixels()
- * is written against an OpenGL framebuffer. The window blit path compensates for
- * that (RGFW asks for BGRA), so only captured PNGs need normalising. */
-static void normalise_software_capture(Image *image) {
-    if (!image->data || image->width <= 0 || image->height <= 0) return;
-    if (image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) return;
-
-    unsigned char *px = (unsigned char *)image->data;
-    size_t stride = (size_t)image->width * 4;
-    unsigned char *row = malloc(stride);
-    if (!row) return;
-
-    for (int y = 0; y < image->height / 2; y++) {
-        unsigned char *top = px + (size_t)y * stride;
-        unsigned char *bot = px + (size_t)(image->height - 1 - y) * stride;
-        memcpy(row, top, stride);
-        memcpy(top, bot, stride);
-        memcpy(bot, row, stride);
-    }
-    free(row);
-
-    size_t pixels = stride * (size_t)image->height;
-    for (size_t i = 0; i + 3 < pixels; i += 4) {
-        unsigned char r = px[i];
-        px[i] = px[i + 2];
-        px[i + 2] = r;
-    }
-}
-
-/* Number of distinct colours in a sparse sample of the captured image. Used by
- * the render self-test: 1 means nothing but the clear colour was drawn. */
-static int captured_color_count(const Image *image) {
-    if (!image->data || image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
-        return 0;
-    const unsigned char *px = (const unsigned char *)image->data;
-    size_t total = (size_t)image->width * (size_t)image->height;
-    size_t step = total / 4096;
-    if (step == 0) step = 1;
-
-    unsigned char seen[64][3];
-    int count = 0;
-    for (size_t i = 0; i < total; i += step) {
-        const unsigned char *c = px + i * 4;
-        bool known = false;
-        for (int k = 0; k < count; k++) {
-            if (seen[k][0] == c[0] && seen[k][1] == c[1] && seen[k][2] == c[2]) {
-                known = true;
-                break;
-            }
-        }
-        if (known) continue;
-        if (count == 64) break;
-        seen[count][0] = c[0];
-        seen[count][1] = c[1];
-        seen[count][2] = c[2];
-        count++;
-    }
-    return count;
-}
+#include "config.h"
+#include "discord.h"
+#include "nk_app.h"
+#include "state.h"
+#include "stb_image_write.h"  /* implementation lives in stb_impl.c */
+#include "util.h"
+#include "ui.h"
 
 /* ---- responsiveness watchdog ---------------------------------------------
- * If the UI thread stops producing frames, report it on stderr together with
- * the phase it is stuck in. A stalled software-rendered window otherwise just
- * looks "frozen" and there is nothing to go on. */
+ * If the UI thread stops producing frames, say so on stderr together with the
+ * phase it is stuck in: a stalled software-rendered window otherwise just looks
+ * "frozen" and there is nothing to go on. */
 enum { STAGE_IDLE = 0, STAGE_UI, STAGE_PRESENT, STAGE_SHUTDOWN, STAGE_CLOSE };
 
 static const char *const STAGE_NAMES[] = {
@@ -135,11 +73,10 @@ static void start_watchdog(void) {
 }
 
 /* ---- exit guard ----------------------------------------------------------
- * Closing the window tears down XIM, the clipboard hand-over and the whole X
- * connection inside RGFW; any of those can wedge against a hung input method
- * or a busy X server, and then claycord stays alive with a dead window on
- * screen - which is exactly what "frozen / not responding" looks like. Give
- * the real teardown two seconds, then leave regardless. */
+ * Closing the window tears down the X connection (and the input method with
+ * it); that can wedge against a hung IM or a busy X server and leave claycord
+ * alive with a dead window on screen. Give the real teardown two seconds, then
+ * leave regardless. */
 static void *exit_guard_thread(void *arg) {
     (void)arg;
     struct timespec ts = { 2, 0 };
@@ -147,7 +84,7 @@ static void *exit_guard_thread(void *arg) {
 
     fprintf(stderr, "claycord: window teardown is taking too long, exiting anyway\n");
     fflush(NULL);
-    _Exit(0); /* nothing left to save: the OS reclaims sockets, threads, memory */
+    _Exit(0);
 }
 
 static void start_exit_guard(void) {
@@ -156,27 +93,81 @@ static void start_exit_guard(void) {
         pthread_detach(thread);
 }
 
-static void ClayError(Clay_ErrorData error) {
-    /* Clay calls this when a layout error occurs (e.g. arena too small). */
-    fprintf(stderr, "[clay] %.*s\n", error.errorText.length, error.errorText.chars);
-}
-
 static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-    printf("Rendering: raylib software renderer (rlsw) - no OpenGL/GPU/SDL\n\n");
+    printf("UI: Nuklear, rasterised in software - no OpenGL/GPU/SDL/raylib\n\n");
     printf("Usage: claycord [options]\n\n");
     printf("  --token TOKEN        log in with an access token\n");
     printf("  --width W            window width  (default 1280)\n");
+    printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
-    printf("  --fps N              frame rate cap (default 60; lower it if the\n");
-    printf("                       window feels sluggish on a slow X server)\n");
+    printf("  --fps N              frame rate cap (default 60)\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --check-token TOKEN  check a token against Discord and exit\n");
-    printf("  --height H           window height (default 800)\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
-    printf("  --software           accepted for compatibility (always on)\n");
     printf("  -h, --help           show this help\n");
+}
+
+/* Convert one framebuffer pixel to RGB using the visual's channel layout, so
+ * the PNG looks the same on a 16-, 24- or 32-bit X server. */
+static void pixel_rgb(const unsigned char *px, const struct rawfb_pl *pl, unsigned char out[3]) {
+    int bpp = pl->bytesPerPixel > 0 ? pl->bytesPerPixel : 4;
+    unsigned v = 0;
+    memcpy(&v, px, (size_t)bpp);
+    out[0] = (unsigned char)(((v >> pl->rshift) << pl->rloss) & 0xff);
+    out[1] = (unsigned char)(((v >> pl->gshift) << pl->gloss) & 0xff);
+    out[2] = (unsigned char)(((v >> pl->bshift) << pl->bloss) & 0xff);
+}
+
+/* Packed RGB copy of the framebuffer, used for both the PNG and the colour
+ * count below. */
+static unsigned char *framebuffer_rgb(const Platform *p) {
+    if (!p->pixels || p->width <= 0 || p->height <= 0) return NULL;
+    unsigned char *rgb = malloc((size_t)p->width * (size_t)p->height * 3);
+    if (!rgb) return NULL;
+
+    for (int y = 0; y < p->height; y++) {
+        const unsigned char *row = p->pixels + (size_t)y * (size_t)p->pitch;
+        unsigned char *dst = rgb + (size_t)y * (size_t)p->width * 3;
+        for (int x = 0; x < p->width; x++, dst += 3)
+            pixel_rgb(row + (size_t)x * (size_t)p->pl.bytesPerPixel, &p->pl, dst);
+    }
+    return rgb;
+}
+
+/* Number of distinct colours in a sparse sample: 1 means nothing but the
+ * clear colour was drawn, which is how the render self-test fails loudly. */
+static int sample_colors(const unsigned char *rgb, int w, int h) {
+    size_t total = (size_t)w * (size_t)h;
+    size_t step = total / 4096;
+    if (step == 0) step = 1;
+
+    unsigned char seen[64][3];
+    int count = 0;
+    for (size_t i = 0; i < total; i += step) {
+        const unsigned char *c = rgb + i * 3;
+        bool known = false;
+        for (int k = 0; k < count; k++) {
+            if (seen[k][0] == c[0] && seen[k][1] == c[1] && seen[k][2] == c[2]) {
+                known = true;
+                break;
+            }
+        }
+        if (known) continue;
+        if (count == 64) break;
+        seen[count][0] = c[0];
+        seen[count][1] = c[1];
+        seen[count][2] = c[2];
+        count++;
+    }
+    return count;
+}
+
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 int main(int argc, char **argv) {
@@ -184,15 +175,15 @@ int main(int argc, char **argv) {
     int frames = 0;                 /* 0 = run until the window is closed */
     const char *screenshot = NULL;
     const char *token = NULL;
-    float scale = 0.0f;             /* 0 = derive from the window height */
+    float scale = 0.0f;
     int fps = 60;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     const char *check_token = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
-            /* The software renderer is the only backend now; keep accepting the
-             * flag so existing launch scripts do not break. */
+            /* Everything is software rendered now; keep accepting the flag so
+             * older launch scripts keep working. */
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             token = argv[++i];
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -226,33 +217,11 @@ int main(int argc, char **argv) {
 
     if (width < 320) width = 320;
     if (height < 240) height = 240;
-
-    /* Token check: no window, no raylib, just the HTTP round trip. */
-    if (check_token) return discord_check_token(check_token) ? 0 : 1;
-
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(width, height, "Claycord");
-
-    if (!IsWindowReady()) {
-        fprintf(stderr, "claycord: could not open a window "
-                        "(is a display/X server available?)\n");
-        return 1;
-    }
-
-    /* Refuse to run on anything but rlsw: this build has no GL backend. */
-    if (!renderer_is_software()) {
-        fprintf(stderr,
-                "claycord: linked raylib uses '%s', but Claycord must run on "
-                "raylib's software renderer (rlsw).\n"
-                "Rebuild with `make` so the vendored software raylib is used.\n",
-                renderer_name());
-        CloseWindow();
-        return 1;
-    }
-
     if (fps < 1) fps = 1;
     if (fps > 240) fps = 240;
-    SetTargetFPS(fps);
+
+    /* Token check: no window, no renderer, just the HTTP round trip. */
+    if (check_token) return discord_check_token(check_token) ? 0 : 1;
 
     if (scale > 0.0f) {
         if (scale < UI_SCALE_MIN) scale = UI_SCALE_MIN;
@@ -260,80 +229,115 @@ int main(int argc, char **argv) {
         ui_set_scale(scale);
     }
 
-    printf("Claycord %s - renderer: %s\n", CLAYCORD_VERSION, renderer_name());
-    printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
-           "arrow keys move between guilds/channels\n");
-    printf("claycord: run with --debug-input to print mouse/keyboard state\n");
-    fflush(stdout);
-    start_watchdog();
+    NkApp app;
+    bool headless =
+#ifdef CLAYCORD_HEADLESS
+        true;
+#else
+        false;
+#endif
 
-    /* ---- Clay initialisation ---- */
-    uint32_t minBytes = Clay_MinMemorySize();
-    size_t arenaSize = (minBytes > (1u << 20)) ? minBytes : (1u << 20);
-    char *arenaMem = malloc(arenaSize);
-    if (!arenaMem) {
-        fprintf(stderr, "Out of memory allocating Clay arena\n");
-        CloseWindow();
+    if (!nk_app_init(&app, width, height, headless)) {
+#ifndef CLAYCORD_HEADLESS
+        fprintf(stderr, "claycord: could not open a window "
+                        "(is a display/X server available?)\n");
+#endif
         return 1;
     }
-    Clay_Arena arena = Clay_CreateArenaWithCapacityAndMemory(arenaSize, arenaMem);
-    Clay_Initialize(arena, (Clay_Dimensions){(float)width, (float)height},
-                    (Clay_ErrorHandler){ClayError, 0});
-    /* Must come *after* Clay_Initialize(): the measure callback is stored in
-     * the context that Clay_Initialize() creates. */
-    Clay_SetMeasureTextFunction(ClayRaylib_MeasureText, ClayRaylib_Fonts());
 
-    ui_load_fonts();
+    printf("Claycord %s - renderer: Nuklear raw framebuffer (software, CPU only)\n",
+           CLAYCORD_VERSION);
+    if (!headless)
+        printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
+               "arrow keys move between guilds/channels\n");
+    printf("claycord: run with --debug-input to print mouse/keyboard state\n");
+    fflush(stdout);
+
     state_init();
+    ui_init(&app);
+
+    /* CLAYCORD_DEMO=1 seeds sample guilds/messages and marks the app logged in,
+     * so the main screen can be rendered (and screenshotted) offline. */
+    if (getenv("CLAYCORD_DEMO")) {
+        state_seed_demo();
+        g_app.logged_in = true;
+        str_cpy(g_app.user_name, sizeof g_app.user_name, "you");
+    }
 
     if (token) {
         if (!discord_login_token(token))
             fprintf(stderr, "Token login failed: %s\n", g_app.error);
     }
 
-    int drawn = 0;
-    while (!WindowShouldClose()) {
-        g_stage = STAGE_UI;
-        BeginDrawing();
-        /* Clay always paints the whole window, but clear first so a partially
-         * covered frame cannot leave stale pixels behind after a resize. */
-        ClearBackground(ClayRaylib_ToColor(COLOR_BG_APP));
-        ui_frame(GetFrameTime());
-        g_stage = STAGE_PRESENT;
-        EndDrawing();
-        g_stage = STAGE_IDLE;
-        g_heartbeat++;
-        g_frames_drawn = (unsigned)drawn + 1u;
-        drawn++;
+    if (headless && frames <= 0) frames = 1; /* nothing to wait for */
+    start_watchdog();
 
-        if (debug_input && (drawn % (unsigned)fps) == 0) {
+    const double frame_time = 1.0 / (double)fps;
+    double last = now_seconds();
+    int drawn = 0;
+
+    for (;;) {
+        double now = now_seconds();
+        float dt = (float)(now - last);
+        last = now;
+        if (dt <= 0.0f) dt = 1.0f / 60.0f;
+        if (dt > 0.25f) dt = 0.25f;   /* a stall must not jump the UI */
+
+        g_stage = STAGE_UI;
+        nk_app_begin(&app);
+        if (app.plat.quit) {
+            g_stage = STAGE_IDLE;
+            break;
+        }
+
+        ui_frame(&app, dt);
+
+        g_stage = STAGE_PRESENT;
+        nk_app_end(&app);
+        g_stage = STAGE_IDLE;
+
+        g_heartbeat++;
+        drawn++;
+        g_frames_drawn = (unsigned)drawn;
+
+        if (debug_input && ((unsigned)drawn % (unsigned)fps) == 0) {
             UiInputStats stats;
             ui_input_stats(&stats);
             fprintf(stderr,
                     "claycord: input mouse=(%.0f,%.0f) mouseDown=%d windowFocused=%d "
                     "field=%d hovers=%u clicks=%u chars=%u keys=%u textEvents=%d\n",
-                    stats.mouse.x, stats.mouse.y, stats.mouseDown,
-                    stats.windowFocused, stats.focusedField,
-                    stats.hovers, stats.clicks, stats.chars, stats.keys,
-                    stats.textEventsWork);
+                    stats.mouseX, stats.mouseY, stats.mouseDown, stats.windowFocused,
+                    stats.focusedField, stats.hovers, stats.clicks, stats.chars,
+                    stats.keys, stats.textEventsWork);
         }
 
         if (frames > 0 && drawn >= frames) break;
+
+        /* Pace the loop: a software renderer will otherwise spin a core for no
+         * visible benefit. */
+        double spent = now_seconds() - now;
+        if (spent < frame_time) {
+            struct timespec ts;
+            double wait = frame_time - spent;
+            ts.tv_sec = (time_t)wait;
+            ts.tv_nsec = (long)((wait - (double)ts.tv_sec) * 1e9);
+            nanosleep(&ts, NULL);
+        }
     }
 
     if (screenshot) {
-        Image shot = LoadImageFromScreen();
-        normalise_software_capture(&shot);
-        if (!shot.data || shot.width <= 0 || shot.height <= 0) {
-            fprintf(stderr, "claycord: could not read the framebuffer\n");
-        } else if (!ExportImage(shot, screenshot)) {
+        unsigned char *rgb = framebuffer_rgb(&app.plat);
+        if (!rgb) {
+            fprintf(stderr, "claycord: no framebuffer to save\n");
+        } else if (!stbi_write_png(screenshot, app.plat.width, app.plat.height, 3, rgb,
+                                   app.plat.width * 3)) {
             fprintf(stderr, "claycord: could not write '%s'\n", screenshot);
         } else {
-            printf("Wrote %s (%dx%d), %d distinct colours sampled\n",
-                   screenshot, shot.width, shot.height,
-                   captured_color_count(&shot));
+            printf("Wrote %s (%dx%d), %d distinct colours sampled\n", screenshot,
+                   app.plat.width, app.plat.height,
+                   sample_colors(rgb, app.plat.width, app.plat.height));
         }
-        UnloadImage(shot);
+        free(rgb);
     }
 
     printf("claycord: closing after %d frames\n", drawn);
@@ -344,8 +348,7 @@ int main(int argc, char **argv) {
 
     g_stage = STAGE_CLOSE;
     start_exit_guard();
-    CloseWindow();
-    free(arenaMem);
+    nk_app_shutdown(&app);
 
     g_stage = STAGE_IDLE;
     return 0;

@@ -7,7 +7,7 @@
 #define CLAYCORD_CONFIG_H
 
 /* ---- Version / endpoints ------------------------------------------------ */
-#define CLAYCORD_VERSION "0.1.0"
+#define CLAYCORD_VERSION "0.2.0"
 #define DISCORD_API_BASE "https://discord.com/api/v10"
 #define DISCORD_CDN_BASE "https://cdn.discordapp.com"
 #define DISCORD_GATEWAY_PATH "/gateway" /* user-account gateway */
@@ -48,24 +48,25 @@
 #define UI_FONT_MAX_PX    96
 
 /* ---- Theme (Discord "dark" palette, 0-255) ------------------------------ */
-/* Each is a (Clay_Color) compound literal so it can be used anywhere. */
-#define COLOR_BG_APP        ((Clay_Color){30, 31, 34, 255})    /* #1e1f22 */
-#define COLOR_BG_RAIL       ((Clay_Color){30, 31, 34, 255})    /* #1e1f22 */
-#define COLOR_BG_SIDEBAR    ((Clay_Color){43, 45, 49, 255})    /* #2b2d31 */
-#define COLOR_BG_CHAT       ((Clay_Color){49, 51, 56, 255})    /* #313338 */
-#define COLOR_BG_INPUT      ((Clay_Color){38, 40, 43, 255})    /* #26282c */
-#define COLOR_BG_HOVER      ((Clay_Color){60, 63, 69, 255})    /* #3c3f45 */
-#define COLOR_BG_ACTIVE     ((Clay_Color){74, 78, 86, 255})    /* #4a4e56 */
-#define COLOR_BG_MODAL      ((Clay_Color){17, 18, 20, 255})    /* #111214 */
-#define COLOR_ACCENT        ((Clay_Color){88, 101, 242, 255})  /* #5865f2 blurple */
-#define COLOR_ACCENT_SOFT   ((Clay_Color){78, 89, 215, 255})
-#define COLOR_ACCENT_HOVER  ((Clay_Color){104, 116, 245, 255})
-#define COLOR_TEXT_NORMAL   ((Clay_Color){219, 222, 225, 255}) /* #dbdee1 */
-#define COLOR_TEXT_MUTED    ((Clay_Color){128, 132, 142, 255}) /* #80848e */
-#define COLOR_TEXT_BRIGHT   ((Clay_Color){255, 255, 255, 255})
-#define COLOR_TEXT_ACCENT   ((Clay_Color){255, 255, 255, 255})
-#define COLOR_DIVIDER       ((Clay_Color){60, 63, 69, 255})
-#define COLOR_RED           ((Clay_Color){242, 63, 67, 255})   /* #f23f43 */
-#define COLOR_GREEN         ((Clay_Color){67, 181, 129, 255})  /* #43b581 */
+/* Each is a (struct nk_color) compound literal so it can be used anywhere a
+ * color is expected (widget, canvas primitive, or style table). */
+#define COLOR_BG_APP        ((struct nk_color){30, 31, 34, 255})    /* #1e1f22 */
+#define COLOR_BG_RAIL       ((struct nk_color){30, 31, 34, 255})    /* #1e1f22 */
+#define COLOR_BG_SIDEBAR    ((struct nk_color){43, 45, 49, 255})    /* #2b2d31 */
+#define COLOR_BG_CHAT       ((struct nk_color){49, 51, 56, 255})    /* #313338 */
+#define COLOR_BG_INPUT      ((struct nk_color){38, 40, 43, 255})    /* #26282c */
+#define COLOR_BG_HOVER      ((struct nk_color){60, 63, 69, 255})    /* #3c3f45 */
+#define COLOR_BG_ACTIVE     ((struct nk_color){74, 78, 86, 255})    /* #4a4e56 */
+#define COLOR_BG_MODAL      ((struct nk_color){17, 18, 20, 255})    /* #111214 */
+#define COLOR_ACCENT        ((struct nk_color){88, 101, 242, 255})  /* #5865f2 blurple */
+#define COLOR_ACCENT_SOFT   ((struct nk_color){78, 89, 215, 255})
+#define COLOR_ACCENT_HOVER  ((struct nk_color){104, 116, 245, 255})
+#define COLOR_TEXT_NORMAL   ((struct nk_color){219, 222, 225, 255}) /* #dbdee1 */
+#define COLOR_TEXT_MUTED    ((struct nk_color){128, 132, 142, 255}) /* #80848e */
+#define COLOR_TEXT_BRIGHT   ((struct nk_color){255, 255, 255, 255})
+#define COLOR_TEXT_ACCENT   ((struct nk_color){255, 255, 255, 255})
+#define COLOR_DIVIDER       ((struct nk_color){60, 63, 69, 255})
+#define COLOR_RED           ((struct nk_color){242, 63, 67, 255})   /* #f23f43 */
+#define COLOR_GREEN         ((struct nk_color){67, 181, 129, 255})  /* #43b581 */
 
 #endif /* CLAYCORD_CONFIG_H */
