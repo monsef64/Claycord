@@ -131,15 +131,18 @@ jobs:
           cat window.log
           if [ "$status" -ne 0 ]; then
             echo "::error::windowed render test exited with status $status"
-            tail -40 window.log | while IFS= read -r line; do echo "::error::$line"; done
             # A crash on a runner we cannot attach to is useless without a stack
-            # trace, so reproduce it under gdb and surface the backtrace.
+            # trace. GitHub keeps only a handful of annotations per step, so
+            # print the frames alone.
             sudo apt-get install -y --no-install-recommends gdb || true
             timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" \
-              gdb -batch -ex run -ex "thread apply all bt" \
+              gdb -batch -ex "set pagination off" -ex run -ex "bt 8" \
+              -ex "thread apply all bt 4" \
               --args ./claycord --width 1280 --height 800 --frames 2 \
               > gdb.log 2>&1 || true
-            tail -60 gdb.log | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::---- gdb ----"
+            grep -E "SIGSEGV|Program received|^#[0-9]+ " gdb.log | head -8 \
+              | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
           fi
           if ! grep -q "renderer: Nuklear raw framebuffer" window.log; then
@@ -168,6 +171,7 @@ jobs:
           path: |
             build/smoke.png
             build/window.png
+            gdb.log
             window.log
             smoke.log
           if-no-files-found: warn
