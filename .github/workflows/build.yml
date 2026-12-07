@@ -74,18 +74,19 @@ jobs:
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             # Raw logs/artifacts are not fetchable from this environment; post
-            # the build errors to the PR as a comment via the API so they are
-            # readable.
-            if [ -n "${{ github.event.pull_request.number }}" ]; then
-              {
-                echo "## Claycord build failed (${{ matrix.label }})"
-                echo '```log'
-                grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
-                echo '```'
-              } > /tmp/comment.md
-              gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
-                -f "body=@/tmp/comment.md" || true
-            fi
+            # the build errors (plus a gh auth probe) to the PR as a comment
+            # via the API so they are readable.
+            {
+              echo "## Claycord build failed (${{ matrix.label }})"
+              echo '```text'
+              echo "--- gh auth ---"
+              gh auth status 2>&1 || true
+              echo "--- build errors ---"
+              grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
+              echo '```'
+            } > /tmp/comment.md
+            gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+              -f "body=@/tmp/comment.md" || true
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
