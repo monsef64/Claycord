@@ -35,13 +35,18 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get update -qq
-          # raylib is built from vendor/raylib with the software renderer, so
-          # there is no GL/GLFW/SDL package here: only the X11 headers RGFW
-          # needs to open a window, plus OpenSSL for HTTPS/WebSocket.
+          # Claycord is CPU-only: Nuklear rasterises into a memory buffer that
+          # is blitted with XPutImage, so the only build dependencies are the
+          # X11 headers (window + input) and OpenSSL (HTTPS/WebSocket). There is
+          # no GL, SDL, GLFW or raylib package here on purpose.
+          # fonts-dejavu-core: the UI bakes a real TrueType face; without one it
+          # falls back to Nuklear's 8x8 bitmap font, which is fine but not what
+          # the screenshots should show.
           pkgs=(
             build-essential
             libssl-dev
-            libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxext6
+            libx11-dev
+            fonts-dejavu-core
           )
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
@@ -49,8 +54,7 @@ jobs:
             pkgs+=(
               gcc-multilib
               libssl-dev:i386
-              libx11-dev:i386 libxrandr-dev:i386 libxi-dev:i386
-              libxcursor-dev:i386 libxext6:i386
+              libx11-dev:i386
             )
           fi
           if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
@@ -64,8 +68,7 @@ jobs:
         run: |
           set -o pipefail
           make clean
-          # 32-bit target: -m32 must be used for both the app and the vendored
-          # raylib objects.
+          # 32-bit target: -m32 must be used for every object.
           MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
           status=0
           make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log || status=$?
@@ -87,23 +90,28 @@ jobs:
         run: |
           set -euo pipefail
           ldd claycord || true
-          # raylib is compiled into the binary from vendor/raylib.
+          # The whole UI stack is compiled into the binary; linking any of these
+          # would mean the "CPU only" promise is broken.
           if ldd claycord | grep -Eiq 'libraylib|libGL|libEGL|libSDL|libglfw'; then
-            echo "::error::claycord links a GL/SDL/raylib shared library; it must be self-contained on rlsw"
+            echo "::error::claycord links a GL/SDL/raylib shared library; it must stay CPU-only"
             exit 1
           fi
-          if ! strings claycord | grep -q "raylib rlsw (software)"; then
-            echo "::error::binary does not report the rlsw software renderer"
+          if ! ldd claycord | grep -q 'libX11'; then
+            echo "::error::claycord does not link libX11 - did platform_x11.c get dropped?"
             exit 1
           fi
-          echo "OK: raylib software renderer (rlsw) compiled in, no GL/SDL linkage"
+          if ! strings claycord | grep -q "Nuklear raw framebuffer"; then
+            echo "::error::binary does not report the Nuklear software renderer"
+            exit 1
+          fi
+          echo "OK: Nuklear software rendering compiled in, no GL/SDL/raylib linkage"
 
-      - name: Headless render self-test (rlsw -> PNG)
+      - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |
           set -euo pipefail
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
-          grep -q "renderer: raylib rlsw (software)" smoke.log
+          grep -q "renderer: Nuklear raw framebuffer" smoke.log
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' smoke.log)
           echo "distinct colours sampled: ${colours:-0}"
           if [ "${colours:-0}" -lt 4 ]; then
@@ -115,19 +123,30 @@ jobs:
       - name: Windowed render test (Xvfb)
         run: |
           set -uo pipefail
-          sudo apt-get install -y --no-install-recommends xvfb
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils
           status=0
           timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" \
-            ./claycord --width 1280 --height 800 --frames 10 \
+            env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
             --screenshot build/window.png > window.log 2>&1 || status=$?
           cat window.log
           if [ "$status" -ne 0 ]; then
             echo "::error::windowed render test exited with status $status"
-            tail -30 window.log | while IFS= read -r line; do echo "::error::$line"; done
+            # A crash on a runner we cannot attach to is useless without a stack
+            # trace. GitHub keeps only a handful of annotations per step, so
+            # print the frames alone.
+            sudo apt-get install -y --no-install-recommends gdb || true
+            timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" \
+              gdb -batch -ex "set pagination off" -ex run -ex "bt 8" \
+              -ex "thread apply all bt 4" \
+              --args ./claycord --width 1280 --height 800 --frames 2 \
+              > gdb.log 2>&1 || true
+            echo "::error::---- gdb ----"
+            grep -E "SIGSEGV|Program received|^#[0-9]+ " gdb.log | head -8 \
+              | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
           fi
-          if ! grep -q "renderer: raylib rlsw (software)" window.log; then
-            echo "::error::windowed binary is not running on rlsw"
+          if ! grep -q "renderer: Nuklear raw framebuffer" window.log; then
+            echo "::error::windowed binary is not using the software rasteriser"
             exit 1
           fi
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' window.log)
@@ -152,6 +171,7 @@ jobs:
           path: |
             build/smoke.png
             build/window.png
+            gdb.log
             window.log
             smoke.log
           if-no-files-found: warn

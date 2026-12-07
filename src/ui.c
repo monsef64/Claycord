@@ -1,104 +1,61 @@
 /*
- * ui.c - the Claycord user interface.
+ * ui.c - the Claycord user interface, built on Nuklear.
  *
- * Two screens are built every frame: a login card (token / email+password /
- * 2FA) and, once connected, a three-pane Discord layout (guild rail, channel
- * list, message view + composer). Clay produces the layout; the raylib
- * renderer draws it. Mouse/keyboard input is fed into Clay, and element clicks
- * are captured via Clay_OnHover callbacks that set a pending action.
+ * Nuklear owns input (mouse, wheel, keys, text) and all drawing: this file
+ * paints through nk_fill_rect / nk_fill_circle / nk_stroke_line / nk_draw_text
+ * on the window canvas, and the bundled raw framebuffer backend rasterises
+ * every command in software. The message composer is a real Nuklear edit
+ * widget, so it gets cursor movement, selection, Ctrl+V and Enter-to-send from
+ * Nuklear itself.
  *
- * Sizing: every dimension below is authored for a ~620px-tall window and
- * multiplied by ui_scale(), which grows the whole UI (text included) on taller
- * windows. Font sizes are always whole pixels and each pixel size gets its own
- * rasterised atlas (see ClayRaylib_FontForSize), so glyphs are drawn 1:1
- * instead of being scaled up/down from a single 32px atlas.
+ * Sizing: dimensions are authored for a ~620px-tall window and multiplied by
+ * ui_scale(); fonts are baked at each pixel size (see nk_app.c) so text is
+ * always drawn 1:1 instead of being scaled.
  *
- * Threading: the model is only touched through the state_* API. The for_each
- * helpers run their callback with the model mutex held, so the builder
- * callbacks must not call any other state_* function.
+ * Threading: the model is only touched through the state_* API, and the
+ * state_for_each_* callbacks run with the model mutex held - they must not call
+ * any other state_* function, so they only record what to do after the lock is
+ * released.
  */
 #include "ui.h"
-#include "clay_renderer.h"
-#include "state.h"
-#include "discord.h"
-#include "config.h"
-#include "util.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
 
-/* ---- interaction model --------------------------------------------------- */
-#define ACT_LOGIN_TOKEN     1
-#define ACT_LOGIN_CREDS     2
-#define ACT_TOGGLE_MODE     3
-#define ACT_SEL_GUILD       4
-#define ACT_SEL_CHANNEL     5
-#define ACT_FOCUS_TOKEN     6
-#define ACT_FOCUS_EMAIL     7
-#define ACT_FOCUS_PASS      8
-#define ACT_FOCUS_MFA       9
-#define ACT_FOCUS_COMPOSER  10
-#define ACT_SEND            11
+#include "config.h"
+#include "discord.h"
+#include "state.h"
+#include "util.h"
+
+/* ---- focus targets ------------------------------------------------------- */
+/* The numbers are the ones --debug-input has always printed, so a log from an
+ * older build still reads the same way (6 = token field). */
+#define F_NONE     0
+#define F_TOKEN    6
+#define F_EMAIL    7
+#define F_PASS     8
+#define F_MFA      9
+#define F_COMPOSER 10
 
 #define C(...) (__VA_ARGS__)
 
-/* ---- per-frame string pool ----------------------------------------------
- * Clay keeps the pointers it is given and only reads them when the render
- * commands are consumed (ClayRaylib_Render(), after every build_*() function
- * has returned). A Clay_String built straight from a temporary buffer - a
- * masked password, a formatted timestamp, a stack copy of a channel name -
- * would therefore dangle and render as garbage or not at all. CSTR() copies
- * runtime text into this pool, which is reset once per frame.
- */
-static char   g_frame_strings[512 * 1024];
-static size_t g_frame_strings_used;
-
-static void frame_strings_reset(void) { g_frame_strings_used = 0; }
-
-static Clay_String frame_string(const char *s) {
-    Clay_String out = CLAY_STRING("");
-    if (!s) return out;
-
-    size_t len = strlen(s);
-    if (g_frame_strings_used + len + 1 > sizeof(g_frame_strings)) {
-        /* Pathological frame (huge message list): fall back to the caller's
-         * buffer instead of dropping the text. */
-        out.chars = s;
-        out.length = (int32_t)len;
-        out.isStaticallyAllocated = false;
-        return out;
-    }
-
-    char *dst = g_frame_strings + g_frame_strings_used;
-    memcpy(dst, s, len + 1);
-    g_frame_strings_used += len + 1;
-
-    out.chars = dst;
-    out.length = (int32_t)len;
-    out.isStaticallyAllocated = false;
-    return out;
-}
-
-/* Build a Clay_String from a NUL-terminated runtime buffer. */
-#define CSTR(s) frame_string(s)
+static NkApp *g_app_nk;
+static struct nk_context *g_ctx;
+static double g_time;   /* seconds since start, for the blinking caret */
 
 /* ---- UI scale ------------------------------------------------------------ */
 static float g_ui_scale = 1.0f;
 static float g_ui_scale_override = 0.0f;
 
-void ui_set_scale(float scale) {
-    g_ui_scale_override = (scale > 0.0f) ? scale : 0.0f;
-}
+void ui_set_scale(float scale) { g_ui_scale_override = (scale > 0.0f) ? scale : 0.0f; }
 
 float ui_scale(void) { return g_ui_scale; }
 
-/* Snap to quarter steps so scaled sizes stay integral often enough for crisp
- * glyphs, and so a window drag does not re-rasterise slightly different atlases
- * on every event. */
-static float ui_scale_for_height(int height) {
+/* Quarter steps: keeps scaled sizes mostly integral, so glyphs land on whole
+ * pixels and dragging a window does not re-bake fonts. */
+static float scale_for_height(int height) {
     if (g_ui_scale_override > 0.0f) return g_ui_scale_override;
 
     float s = (float)height / UI_SCALE_BASE_H;
@@ -109,40 +66,134 @@ static float ui_scale_for_height(int height) {
 
 static float ui_f(float v) { return v * g_ui_scale; }
 
-static uint16_t ui_px(float v) {
-    float px = v * g_ui_scale;
-    if (px < (float)UI_FONT_MIN_PX) px = (float)UI_FONT_MIN_PX;
-    if (px > (float)UI_FONT_MAX_PX) px = (float)UI_FONT_MAX_PX;
-    return (uint16_t)(px + 0.5f);
+/* ---- diagnostics counters (used by the drawing helpers) ------------------ */
+static unsigned g_stat_hovers;
+static unsigned g_stat_clicks;
+static unsigned g_stat_chars;
+static unsigned g_stat_keys;
+
+/* ---- drawing helpers ----------------------------------------------------- */
+
+static struct nk_command_buffer *canvas(void) { return nk_window_get_canvas(g_ctx); }
+
+/* A font as the UI uses it: either a baked TrueType face, or - when this
+ * machine has no TTF at all - Nuklear's built-in bitmap font, which is a bare
+ * nk_user_font and not an nk_font. Keeping the handle and the height together
+ * is what makes both cases safe to draw with. */
+typedef struct {
+    const struct nk_user_font *handle;
+    float height;
+} UiFont;
+
+static UiFont font(float px) {
+    UiFont out = { NULL, 0.0f };
+    struct nk_font *baked = nk_app_font(g_app_nk, px * g_ui_scale);
+    if (baked) {
+        out.handle = &baked->handle;
+        out.height = baked->info.height;
+    } else if (g_ctx && g_ctx->style.font) {
+        out.handle = g_ctx->style.font;
+        out.height = g_ctx->style.font->height;
+    }
+    return out;
 }
 
-/* Font id whose atlas is rasterised exactly `v` logical pixels tall. */
-#define FS(v) ((uint16_t)ClayRaylib_FontForSize((int)ui_px(v)))
+static float text_width(UiFont f, const char *s, int len) {
+    if (!f.handle || !s || len <= 0) return 0.0f;
+    return f.handle->width(f.handle->userdata, f.height, s, len);
+}
 
-#define TXT(v, col)                                                            \
-    CLAY_TEXT_CONFIG({ .fontId = FS(v), .fontSize = ui_px(v), .textColor = (col) })
+static float text_width_s(UiFont f, const char *s) {
+    return s ? text_width(f, s, (int)strlen(s)) : 0.0f;
+}
 
-#define TXT_WRAP(v, col)                                                       \
-    CLAY_TEXT_CONFIG({ .fontId = FS(v), .fontSize = ui_px(v), .textColor = (col), \
-                       .wrapMode = CLAY_TEXT_WRAP_WORDS })
+/* One line of text, top-left anchored. rawfb ignores a text command's
+ * background colour (it only blits glyphs), so passing the foreground twice
+ * leaves the panel underneath untouched. */
+static void draw_text(float x, float y, const char *s, UiFont f,
+                      struct nk_color col) {
+    if (!f.handle || !s || !s[0]) return;
+    int len = (int)strlen(s);
+    struct nk_rect r = nk_rect(x, y, text_width(f, s, len) + 2.0f, f.height);
+    nk_draw_text(canvas(), r, s, len, f.handle, col, col);
+}
+
+static void draw_text_centered(struct nk_rect box, const char *s, UiFont f,
+                               struct nk_color col) {
+    if (!f.handle || !s) return;
+    float tw = text_width_s(f, s);
+    draw_text(box.x + (box.w - tw) * 0.5f, box.y + (box.h - f.height) * 0.5f, s, f, col);
+}
+
+/* Greedy word wrap. Always measures; paints too when `paint` is set, and
+ * returns the height consumed either way. */
+static float wrap_text(struct nk_rect box, const char *s, UiFont f,
+                       struct nk_color col, bool paint) {
+    if (!f.handle || !s || !s[0] || box.w <= 1.0f) return 0.0f;
+
+    const float lh = f.height + ui_f(4);
+    const int len = (int)strlen(s);
+    float y = box.y;
+    int start = 0;
+
+    while (start < len) {
+        int line_end = start;
+        int last_break = -1;
+
+        while (line_end < len) {
+            int probe = line_end;
+            while (probe < len && s[probe] != ' ' && s[probe] != '\n') probe++;
+
+            if (s[probe] == '\n') {
+                line_end = probe;
+                break;
+            }
+            if (text_width(f, s + start, probe - start) > box.w) {
+                line_end = (last_break > start) ? last_break : probe;
+                break;
+            }
+            last_break = probe;
+            line_end = probe;
+            if (probe < len) line_end = probe + 1;
+            if (line_end >= len) break;
+        }
+
+        int draw_end = line_end;
+        while (draw_end > start && (s[draw_end - 1] == ' ' || s[draw_end - 1] == '\n')) draw_end--;
+
+        if (paint && draw_end > start) {
+            char tmp[2048];
+            int n = draw_end - start;
+            if (n > (int)sizeof tmp - 1) n = (int)sizeof tmp - 1;
+            memcpy(tmp, s + start, (size_t)n);
+            tmp[n] = '\0';
+            draw_text(box.x, y, tmp, f, col);
+        }
+        y += lh;
+
+        start = line_end;
+        while (start < len && (s[start] == ' ' || s[start] == '\n')) start++;
+        if (start <= line_end && start < len) start = line_end + 1;
+    }
+    return y - box.y;
+}
+
+static bool hovered(struct nk_rect r) {
+    return nk_input_is_mouse_hovering_rect(&g_ctx->input, r) != 0;
+}
+
+static bool clicked(struct nk_rect r) {
+    if (nk_input_mouse_clicked(&g_ctx->input, NK_BUTTON_LEFT, r)) {
+        g_stat_clicks++;
+        return true;
+    }
+    return false;
+}
 
 /* ---- module state -------------------------------------------------------- */
-static int   g_pending_click = 0;     /* (action << 16) | index */
-static int   g_focused_field = 0;    /* one of the ACT_FOCUS_* */
-static int   g_login_mode = 0;       /* 0 = token, 1 = credentials */
-
-/* Selection snapshot for the frame: read once under the lock so the building
- * callbacks (which run with the lock held) can compare against it. */
-static int   g_sel_guild = 0;
-static int   g_sel_channel = 0;
-
-/* Input diagnostics (see ui_input_stats()): lets `--debug-input` tell apart
- * "events never arrive" from "events arrive but nothing reacts". */
-static bool     g_saw_char_input = false;
-static unsigned g_stat_hovers = 0;
-static unsigned g_stat_clicks = 0;
-static unsigned g_stat_chars = 0;
-static unsigned g_stat_keys = 0;
+static int  g_focus = F_NONE;
+static bool g_focus_requested;
+static int  g_login_mode;          /* 0 = token, 1 = email + password */
 
 static char g_token_input[TOKEN_MAX] = {0};
 static char g_email_input[256] = {0};
@@ -150,15 +201,28 @@ static char g_password_input[256] = {0};
 static char g_mfa_input[32] = {0};
 static char g_composer[CONTENT_MAX] = {0};
 
-static const Clay_Color AVATAR_PALETTE[] = {
-    {88, 101, 242, 255}, {235, 69, 90, 255},  {67, 181, 129, 255},
+static float g_msg_scroll;         /* pixels scrolled down in the chat view */
+static float g_msg_content_h;      /* total height of the message list */
+
+/* Requests collected while drawing; acted on after the frame is built. */
+static bool g_submit_requested;
+static bool g_send_requested;
+static int  g_pick_guild = -1;
+static int  g_pick_channel = -1;
+
+static bool     g_saw_text;
+static bool     g_mouse_down;
+static float    g_mouse_x, g_mouse_y;
+
+static const struct nk_color AVATAR_PALETTE[] = {
+    {88, 101, 242, 255}, {235, 69, 90, 255},   {67, 181, 129, 255},
     {250, 166, 26, 255}, {114, 137, 218, 255}, {149, 165, 166, 255},
     {188, 71, 209, 255}, {14, 171, 114, 255},
 };
 
-static Clay_Color avatar_color(const char *s) {
+static struct nk_color avatar_color(const char *s) {
     unsigned h = 0;
-    while (*s) h = h * 31 + (unsigned char)*s++;
+    while (s && *s) h = h * 31 + (unsigned char)*s++;
 
     return AVATAR_PALETTE[h % (sizeof(AVATAR_PALETTE) / sizeof(AVATAR_PALETTE[0]))];
 }
@@ -167,562 +231,624 @@ static void fmt_time(const char *iso, char *out, size_t n) {
     out[0] = '\0';
     if (!iso || !iso[0]) return;
     const char *t = strchr(iso, 'T');
-    if (t && strlen(t) >= 6) {
-        snprintf(out, n, "%.5s", t + 1); /* HH:MM */
-    } else {
-        str_cpy(out, n, iso);
+    if (t && strlen(t) >= 6) snprintf(out, n, "%.5s", t + 1);
+    else str_cpy(out, n, iso);
+}
+
+/* ---- login text fields --------------------------------------------------- */
+
+static char *field_buffer(int field) {
+    switch (field) {
+        case F_TOKEN: return g_token_input;
+        case F_EMAIL: return g_email_input;
+        case F_PASS:  return g_password_input;
+        case F_MFA:   return g_mfa_input;
+        default:      return NULL;
     }
 }
 
-/* Called by Clay for any element the pointer is over; we record a click when
- * the press happened this frame. */
-static void ui_click(Clay_ElementId id, Clay_PointerData pd, void *userData) {
-    (void)id;
-    g_stat_hovers++;
-    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME) {
-        g_stat_clicks++;
-        g_pending_click = (int)(intptr_t)userData;
+static int field_max(int field) {
+    switch (field) {
+        case F_TOKEN: return TOKEN_MAX - 1;
+        case F_MFA:   return (int)sizeof g_mfa_input - 1;
+        case F_EMAIL:
+        case F_PASS:  return (int)sizeof g_email_input - 1;
+        default:      return 0;
+    }
+}
+
+/* Apply this frame's typed characters and editing keys to the focused login
+ * field (the composer is a Nuklear widget and reads input itself). */
+static void feed_field(void) {
+    if (g_app.logged_in) return;
+
+    char *buf = field_buffer(g_focus);
+    if (!buf) return;
+    int maxlen = field_max(g_focus);
+
+    #define APPEND_CHAR(c)                                                     \
+        do {                                                                   \
+            int len_ = (int)strlen(buf);                                       \
+            if (len_ < maxlen) { buf[len_] = (char)(c); buf[len_ + 1] = '\0'; } \
+        } while (0)
+
+    for (int i = 0; i < g_ctx->input.keyboard.text_len; i++) {
+        unsigned char c = (unsigned char)g_ctx->input.keyboard.text[i];
+        if (c >= 32 && c <= 126) APPEND_CHAR(c);
+    }
+
+    bool ctrl = nk_input_is_key_down(&g_ctx->input, NK_KEY_CTRL) != 0;
+    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_PASTE)) {
+        char clip[8192];
+        if (platform_clipboard_get(&g_app_nk->plat, clip, sizeof clip))
+            for (const char *p = clip; *p; p++)
+                if (*p >= 32 && *p <= 126) APPEND_CHAR(*p);
+    }
+    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_CUT)) buf[0] = '\0';
+    if (nk_input_is_key_pressed(&g_ctx->input, NK_KEY_BACKSPACE)) {
+        int len = (int)strlen(buf);
+        if (len > 0) buf[len - 1] = '\0';
+    }
+    #undef APPEND_CHAR
+}
+
+/* Label above, box with the value (or asterisks) and a blinking caret. */
+static void login_field(struct nk_rect box, const char *label, int field, bool mask) {
+    UiFont small = font(12);
+    UiFont body = font(15);
+
+    draw_text(box.x, box.y, label, small, C(COLOR_TEXT_MUTED));
+
+    struct nk_rect input = nk_rect(box.x, box.y + ui_f(18), box.w, ui_f(40));
+    bool focused = (g_focus == field);
+    bool over = hovered(input);
+    if (over) g_stat_hovers++;
+
+    if (clicked(input)) {
+        g_focus = field;
+        g_focus_requested = true;
+        focused = true;
+    }
+
+    nk_fill_rect(canvas(), input, ui_f(4),
+                 (over && !focused) ? C(COLOR_BG_HOVER) : C(COLOR_BG_INPUT));
+    if (focused)
+        nk_stroke_rect(canvas(), input, ui_f(4), 2.0f, C(COLOR_ACCENT));
+    else
+        nk_stroke_rect(canvas(), input, ui_f(4), 1.0f, C(COLOR_DIVIDER));
+
+    const char *value = field_buffer(field);
+    char display[TOKEN_MAX + 8];
+    int n = 0;
+    if (mask) {
+        size_t len = strlen(value);
+        if (len > sizeof display - 2) len = sizeof display - 2;
+        for (size_t i = 0; i < len; i++) display[n++] = '*';
+    } else {
+        n = (int)strlen(value);
+        if (n > (int)sizeof display - 2) n = (int)sizeof display - 2;
+        memcpy(display, value, (size_t)n);
+    }
+    display[n] = '\0';
+
+    float tx = input.x + ui_f(12);
+    float ty = input.y + (input.h - body.height) * 0.5f;
+
+    if (display[0]) {
+        draw_text(tx, ty, display, body, C(COLOR_TEXT_NORMAL));
+        tx += text_width_s(body, display);
+    }
+
+    /* Blinking caret: the only cue that typing will land in this field. */
+    if (focused && ((int)(g_time * 2.0) % 2) == 0) {
+        nk_fill_rect(canvas(), nk_rect(tx + 1.0f, input.y + ui_f(10), 1.5f,
+                                       input.h - ui_f(20)), 0, C(COLOR_TEXT_BRIGHT));
     }
 }
 
 /* ---- login screen -------------------------------------------------------- */
 
-/* Everything the user types goes through here; `caret` is drawn as a literal
- * block so a focused field is unmistakable (there is no text cursor in a
- * software-rendered Clay layout otherwise). */
-static void input_field(const char *label, const char *buf,
-                        int focus_action, bool mask) {
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(16))},
-                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
-        CLAY_TEXT(CSTR(label), TXT(12, C(COLOR_TEXT_MUTED)));
+static void submit_login(void) {
+    if (g_app.needs_mfa) {
+        if (!g_mfa_input[0]) {
+            str_cpy(g_app.error, sizeof g_app.error, "Enter the 2FA code");
+            g_focus = F_MFA;
+            return;
+        }
+        discord_login_credentials(g_email_input, g_password_input, g_mfa_input);
+        return;
     }
-
-    char disp[1024];
-    int n = 0;
-    if (mask) {
-        int len = (int)strlen(buf);
-        if (len > (int)sizeof(disp) - 4) len = (int)sizeof(disp) - 4;
-        for (int i = 0; i < len; i++) disp[n++] = '*';
-    } else {
-        n = (int)strlen(buf);
-        if (n > (int)sizeof(disp) - 4) n = (int)sizeof(disp) - 4;
-        memcpy(disp, buf, (size_t)n);
+    if (g_login_mode == 0) {
+        if (!g_token_input[0]) {
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Enter your token first, then press Enter");
+            g_focus = F_TOKEN;
+            return;
+        }
+        discord_login_token(g_token_input);
+        return;
     }
-
-    bool focused = (g_focused_field == focus_action);
-    Clay_ElementId fid = CLAY_IDI("InputField", focus_action);
-    bool hovered = Clay_PointerOver(fid);
-    bool pressed = hovered && IsMouseButtonDown(MOUSE_LEFT_BUTTON);
-
-    /* Blinking caret: visible as soon as the field has focus, which is the
-     * only feedback that tells the user their typing will land here. */
-    if (focused && ((int)(GetTime() * 2.0) % 2) == 0) disp[n++] = '|';
-    disp[n] = '\0';
-
-    Clay_Color bg = focused ? C(COLOR_BG_INPUT)
-                            : (pressed ? C(COLOR_BG_ACTIVE) : C(COLOR_BG_HOVER));
-    Clay_BorderElementConfig border = focused
-        ? (Clay_BorderElementConfig){ .width = {2, 2, 2, 2}, .color = C(COLOR_ACCENT) }
-        : (Clay_BorderElementConfig){ .width = {1, 1, 1, 1}, .color = C(COLOR_DIVIDER) };
-
-    CLAY(fid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
-                       .padding = CLAY_PADDING_ALL(ui_f(10)),
-                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-           .backgroundColor = bg,
-           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)),
-           .border = border }) {
-        Clay_OnHover(ui_click, (void *)(intptr_t)focus_action);
-        CLAY_TEXT(CSTR(disp), TXT(15, disp[0] ? C(COLOR_TEXT_NORMAL) : C(COLOR_TEXT_MUTED)));
+    if (!g_email_input[0] || !g_password_input[0]) {
+        str_cpy(g_app.error, sizeof g_app.error, "Enter your email and password");
+        g_focus = g_email_input[0] ? F_PASS : F_EMAIL;
+        return;
     }
+    discord_login_credentials(g_email_input, g_password_input, NULL);
 }
 
-static void build_login_screen(void) {
+static void build_login(float w, float h) {
+    UiFont title = font(34);
+    UiFont sub = font(13);
+    UiFont body = font(15);
+    UiFont hint = font(13);
+
+    bool err = g_app.error[0] != '\0';
     const char *login_hint = g_app.needs_mfa
         ? "Type the 6-digit 2FA code, then press Enter"
         : (g_login_mode == 0
             ? "Paste your token (Ctrl+V) or type it, then press Enter"
             : "Type your email and password, then press Enter");
+    const char *status = err ? g_app.error
+                             : (g_app.status_text[0] ? g_app.status_text : login_hint);
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
-                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-          .backgroundColor = C(COLOR_BG_APP) }) {
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(420)),
-                                              CLAY_SIZING_FIT()},
-                           .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(ui_f(28)),
-                           .childGap = ui_f(14),
-                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP} },
-              .backgroundColor = C(COLOR_BG_MODAL),
-              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)) }) {
-            CLAY_TEXT(CLAY_STRING("Claycord"),
-                      CLAY_TEXT_CONFIG({ .fontId = FS(34), .fontSize = ui_px(34),
-                                         .letterSpacing = 1,
-                                         .textColor = C(COLOR_TEXT_BRIGHT) }));
-            CLAY_TEXT(CLAY_STRING("Native Discord client - pure C + Clay + raylib"),
-                      TXT(13, C(COLOR_TEXT_MUTED)));
+    const float pad = ui_f(28);
+    const float card_w = ui_f(440);
+    const float inner_w = card_w - pad * 2.0f;
 
-            /* Mode toggle */
-            Clay_ElementId tid = CLAY_ID("ModeToggle");
-            bool toggled_hover = Clay_PointerOver(tid);
-            CLAY(tid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(22))},
-                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
-                Clay_OnHover(ui_click, (void *)(intptr_t)ACT_TOGGLE_MODE);
-                CLAY_TEXT(CSTR(g_login_mode ? "Use a token instead"
-                                                  : "Login with email & password"),
-                          TXT(12, toggled_hover ? C(COLOR_TEXT_BRIGHT) : C(COLOR_ACCENT_SOFT)));
-            }
+    float status_h = wrap_text(nk_rect(0, 0, inner_w, 0), status, hint,
+                               C(COLOR_TEXT_MUTED), false);
 
-            if (g_app.needs_mfa) {
-                input_field("2FA Code", g_mfa_input, ACT_FOCUS_MFA, false);
-            } else if (g_login_mode == 0) {
-                input_field("Token", g_token_input, ACT_FOCUS_TOKEN, false);
-            } else {
-                input_field("Email", g_email_input, ACT_FOCUS_EMAIL, false);
-                input_field("Password", g_password_input, ACT_FOCUS_PASS, true);
-            }
+    int field_count = g_app.needs_mfa ? 1 : (g_login_mode == 0 ? 1 : 2);
+    float field_block = ui_f(18 + 40 + 10);
 
-            /* Login button */
-            int login_action = g_app.needs_mfa ? ACT_LOGIN_CREDS
-                               : (g_login_mode == 0 ? ACT_LOGIN_TOKEN : ACT_LOGIN_CREDS);
-            Clay_ElementId bid = CLAY_ID("LoginButton");
-            bool btn_hover = Clay_PointerOver(bid);
-            bool btn_down = btn_hover && IsMouseButtonDown(MOUSE_LEFT_BUTTON);
-            Clay_Color btn_bg = btn_down ? C(COLOR_ACCENT_SOFT)
-                                         : (btn_hover ? C(COLOR_ACCENT_HOVER) : C(COLOR_ACCENT));
-            CLAY(bid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(44))},
-                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-                  .backgroundColor = btn_bg,
-                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
-                Clay_OnHover(ui_click, (void *)(intptr_t)(login_action << 16));
-                CLAY_TEXT(CSTR(g_app.connecting ? "Connecting..." : "Login"),
-                          TXT(16, C(COLOR_TEXT_BRIGHT)));
-            }
+    float card_h = pad * 2.0f
+                 + title.height + ui_f(6) + sub.height + ui_f(14)
+                 + ui_f(22) + ui_f(18)
+                 + (float)field_count * field_block
+                 + ui_f(8) + ui_f(44) + ui_f(14)
+                 + status_h;
 
-            /* Status / error. Something is always shown, so a click or a
-             * keypress visibly does something even when the fields are empty. */
-            {
-                bool err = g_app.error[0] != '\0';
-                const char *msg = err ? g_app.error
-                                      : (g_app.status_text[0] ? g_app.status_text
-                                                              : login_hint);
-                CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                                   .padding = CLAY_PADDING_ALL(ui_f(4)) } }) {
-                    CLAY_TEXT(CSTR(msg),
-                              TXT(13, err ? C(COLOR_RED)
-                                          : (g_app.status_text[0] ? C(COLOR_GREEN)
-                                                                  : C(COLOR_TEXT_MUTED))));
-                }
-            }
+    struct nk_rect card = nk_rect((w - card_w) * 0.5f, (h - card_h) * 0.5f, card_w, card_h);
+    nk_fill_rect(canvas(), card, ui_f(10), C(COLOR_BG_MODAL));
+
+    float x = card.x + pad;
+    float y = card.y + pad;
+
+    {
+        float tw = text_width_s(title, "Claycord");
+        draw_text(card.x + (card_w - tw) * 0.5f, y, "Claycord", title, C(COLOR_TEXT_BRIGHT));
+        y += title.height + ui_f(6);
+    }
+    {
+        const char *s = "Native Discord client - pure C + Nuklear";
+        float tw = text_width_s(sub, s);
+        draw_text(card.x + (card_w - tw) * 0.5f, y, s, sub, C(COLOR_TEXT_MUTED));
+        y += sub.height + ui_f(14);
+    }
+
+    /* Mode toggle */
+    {
+        const char *label = g_login_mode ? "Use a token instead"
+                                         : "Login with email & password";
+        struct nk_rect tbox = nk_rect(x, y, inner_w, ui_f(22));
+        bool over = hovered(tbox);
+        if (over) g_stat_hovers++;
+        draw_text_centered(tbox, label, hint,
+                           over ? C(COLOR_TEXT_BRIGHT) : C(COLOR_ACCENT_SOFT));
+        if (clicked(tbox)) {
+            g_login_mode = g_login_mode ? 0 : 1;
+            g_focus = g_login_mode ? F_EMAIL : F_TOKEN;
+            g_focus_requested = true;
         }
+        y += ui_f(22) + ui_f(18);
+    }
+
+    if (g_app.needs_mfa) {
+        login_field(nk_rect(x, y, inner_w, ui_f(58)), "2FA Code", F_MFA, false);
+    } else if (g_login_mode == 0) {
+        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Token", F_TOKEN, false);
+    } else {
+        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Email", F_EMAIL, false);
+        y += field_block;
+        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Password", F_PASS, true);
+    }
+    y += field_block + ui_f(8);
+
+    /* Login button */
+    {
+        struct nk_rect btn = nk_rect(x, y, inner_w, ui_f(44));
+        bool over = hovered(btn);
+        if (over) g_stat_hovers++;
+        bool down = over && g_mouse_down;
+        nk_fill_rect(canvas(), btn, ui_f(4),
+                     down ? C(COLOR_ACCENT_SOFT)
+                          : (over ? C(COLOR_ACCENT_HOVER) : C(COLOR_ACCENT)));
+        draw_text_centered(btn, g_app.connecting ? "Connecting..." : "Login", body,
+                           C(COLOR_TEXT_BRIGHT));
+        if (clicked(btn)) g_submit_requested = true;
+        y += ui_f(44) + ui_f(14);
+    }
+
+    {
+        struct nk_color col = err ? C(COLOR_RED)
+                                  : (g_app.status_text[0] ? C(COLOR_GREEN)
+                                                          : C(COLOR_TEXT_MUTED));
+        wrap_text(nk_rect(x, y, inner_w, status_h), status, hint, col, true);
     }
 }
 
-/* ---- main UI ------------------------------------------------------------- */
+/* ---- main screen: guild rail -------------------------------------------- */
 
-/* One guild button. Called by state_for_each_guild() with the model lock held. */
-static void build_guild_button(const Guild *g, size_t i, void *userdata) {
-    (void)userdata;
-    bool sel = ((int)i == g_sel_guild);
-    int code = (ACT_SEL_GUILD << 16) | (int)i;
+typedef struct {
+    float x, y, w, h;   /* panel */
+    float cursor;
+    int   selected;
+} RailDraw;
+
+static void rail_guild(const Guild *g, size_t index, void *ud) {
+    RailDraw *d = ud;
+    const float size = ui_f(48);
+    if (d->cursor + size > d->y + d->h) return;
+
+    float bx = d->x + (ui_f(72) - size) * 0.5f;
+    struct nk_rect box = nk_rect(bx, d->cursor, size, size);
+    bool sel = ((int)index == d->selected);
+    bool over = hovered(box);
+    if (over) g_stat_hovers++;
+
+    nk_fill_rect(canvas(), box, sel ? ui_f(16) : ui_f(24),
+                 (sel || over) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR));
+
     char init[2] = { g->name[0] ? g->name[0] : '#', '\0' };
-    /* Clay_PointerOver() reads the previous frame's layout, so the button can
-     * colour itself based on hover before it is declared. */
-    Clay_ElementId gid = CLAY_IDI("GuildButton", (int)i);
-    bool hovered = Clay_PointerOver(gid);
-    Clay_Color bg = (sel || hovered) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR);
+    draw_text_centered(box, init, font(18), C(COLOR_TEXT_BRIGHT));
 
-    CLAY(gid, { .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
-                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-           .backgroundColor = bg,
-           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(sel ? 16 : 24)) }) {
-        Clay_OnHover(ui_click, (void *)(intptr_t)code);
-        CLAY_TEXT(CSTR(init), TXT(18, C(COLOR_TEXT_BRIGHT)));
+    if (clicked(box)) g_pick_guild = (int)index;
+
+    d->cursor += size + ui_f(8);
+}
+
+static void build_rail(float x, float y, float w, float h) {
+    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_RAIL));
+
+    RailDraw d = { x, y + ui_f(12), w, h - ui_f(24), y + ui_f(12),
+                   (int)state_selected_guild() };
+    state_for_each_guild(rail_guild, &d);
+
+    if (state_guild_count() == 0) {
+        const char *msg = "No servers yet";
+        float tw = text_width_s(font(11), msg);
+        draw_text(x + (w - tw) * 0.5f, y + h * 0.5f, msg, font(11), C(COLOR_TEXT_MUTED));
     }
 }
 
-static void build_guild_rail(void) {
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(72)), CLAY_SIZING_GROW()},
-                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                       .padding = CLAY_PADDING_ALL(ui_f(12)), .childGap = ui_f(8) },
-          .backgroundColor = C(COLOR_BG_RAIL) }) {
-        state_for_each_guild(build_guild_button, NULL);
-    }
+/* ---- main screen: channel list ------------------------------------------ */
+
+typedef struct {
+    float x, y, w;      /* list area (below the header) */
+    float cursor;
+    int   selected;
+} ChannelDraw;
+
+static void channel_row(const Channel *c, size_t index, void *ud) {
+    ChannelDraw *d = ud;
+    const float row_h = ui_f(34);
+    if (d->cursor + row_h > d->y + ui_f(100000)) return; /* clipped further down */
+
+    struct nk_rect row = nk_rect(d->x, d->cursor, d->w, row_h);
+    bool sel = ((int)index == d->selected);
+    bool over = hovered(row);
+    if (over) g_stat_hovers++;
+
+    if (sel || over)
+        nk_fill_rect(canvas(), row, ui_f(4),
+                     sel ? C(COLOR_BG_ACTIVE) : C(COLOR_BG_HOVER));
+
+    UiFont f = font(15);
+    struct nk_color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
+    float ty = row.y + (row_h - f.height) * 0.5f;
+    char label[USERNAME_MAX + 4];
+    snprintf(label, sizeof label, "# %s", c->name);
+    draw_text(row.x + ui_f(10), ty, label, f, fg);
+
+    if (clicked(row)) g_pick_channel = (int)index;
+
+    d->cursor += row_h + ui_f(2);
 }
 
-/* One channel row. Called by state_for_each_channel() with the lock held. */
-static void build_channel_row(const Channel *c, size_t j, void *userdata) {
-    (void)userdata;
-    bool sel = ((int)j == g_sel_channel);
-    int code = (ACT_SEL_CHANNEL << 16) | (int)j;
-    Clay_ElementId cid = CLAY_IDI("ChannelButton", (int)j);
-    bool hovered = Clay_PointerOver(cid);
-    Clay_Color bg = sel ? C(COLOR_BG_ACTIVE)
-                       : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_SIDEBAR));
-    Clay_Color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
+static void build_channel_list(float x, float y, float w, float h) {
+    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_SIDEBAR));
 
-    CLAY(cid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(34))},
-                       .padding = CLAY_PADDING_ALL(ui_f(8)),
-                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-           .backgroundColor = bg,
-           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
-        Clay_OnHover(ui_click, (void *)(intptr_t)code);
-        CLAY_TEXT(CLAY_STRING("# "), TXT(15, fg));
-        CLAY_TEXT(CSTR(c->name), TXT(15, fg));
-    }
-}
-
-static void build_channel_list(void) {
-    char gname[USERNAME_MAX] = "Direct Messages";
+    char gname[USERNAME_MAX] = "";
     state_selected_guild_name(gname, sizeof gname);
     if (!gname[0]) str_cpy(gname, sizeof gname, "Direct Messages");
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(240)), CLAY_SIZING_GROW()},
-                       .layoutDirection = CLAY_TOP_TO_BOTTOM },
-          .backgroundColor = C(COLOR_BG_SIDEBAR) }) {
-        /* Header */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(48))},
-                           .padding = CLAY_PADDING_ALL(ui_f(16)),
-                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-              .border = { .width = {0, 0, 1, 0}, .color = C(COLOR_DIVIDER) } }) {
-            CLAY_TEXT(CSTR(gname), TXT(15, C(COLOR_TEXT_BRIGHT)));
-        }
-        /* Channels (scrollable) */
-        CLAY(CLAY_ID("ChannelsScroll"), {
-               .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
-                           .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(ui_f(8)), .childGap = ui_f(2) },
-               .clip = { .vertical = true, .horizontal = false } }) {
-            state_for_each_channel(build_channel_row, NULL);
-        }
+    UiFont bf = font(15);
+    draw_text(x + ui_f(16), y + (ui_f(48) - bf.height) * 0.5f, gname, bf,
+              C(COLOR_TEXT_BRIGHT));
+    nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f, C(COLOR_DIVIDER));
+
+    struct nk_rect list = nk_rect(x + ui_f(8), y + ui_f(54), w - ui_f(16), h - ui_f(60));
+    nk_push_scissor(canvas(), list);
+
+    ChannelDraw d = { list.x, list.y, list.w, list.y, (int)state_selected_channel() };
+    state_for_each_channel(channel_row, &d);
+
+    if (state_selected_channel_count() == 0) {
+        draw_text(list.x + ui_f(4), list.y + ui_f(4), "No channels", font(13),
+                  C(COLOR_TEXT_MUTED));
     }
+
+    nk_push_scissor(canvas(), nk_rect(0, 0, (float)g_app_nk->width,
+                                      (float)g_app_nk->height));
 }
 
-static void build_message_row(const Message *m) {
+/* ---- main screen: messages ---------------------------------------------- */
+
+typedef struct {
+    float x, y, w;      /* message area */
+    float scroll;       /* pixels scrolled down */
+    float cursor;       /* content y before scrolling */
+    bool  paint;
+} MsgDraw;
+
+static float message_row_height(const Message *m, float body_w) {
+    UiFont body = font(15);
+    float header_h = body.height + ui_f(4);
+    float content_h = 0.0f;
+    if (m->content[0])
+        content_h = wrap_text(nk_rect(0, 0, body_w, 0), m->content, body,
+                              C(COLOR_TEXT_NORMAL), false);
+    float text_h = header_h + content_h;
+    float avatar = ui_f(40);
+    return (text_h > avatar ? text_h : avatar) + ui_f(10);
+}
+
+static void message_row(const Message *m, void *ud) {
+    MsgDraw *d = ud;
+    const float avatar = ui_f(40);
+    const float text_x = d->x + avatar + ui_f(12);
+    const float body_w = d->w - avatar - ui_f(12);
+    const float row_h = message_row_height(m, body_w);
+
+    float top = d->cursor - d->scroll;
+    d->cursor += row_h;
+
+    if (!d->paint) return;
+    if (top + row_h < d->y || top > d->y + ui_f(100000)) return;
+
+    UiFont name_f = font(15);
+    UiFont time_f = font(11);
+    UiFont body_f = font(15);
+
+    /* Avatar: a circle with the author's initial. */
+    struct nk_rect av = nk_rect(d->x, top, avatar, avatar);
+    nk_fill_circle(canvas(), av, avatar_color(m->author_name));
     char init[2] = { m->author_name[0] ? m->author_name[0] : '?', '\0' };
+    draw_text_centered(av, init, font(16), C(COLOR_TEXT_BRIGHT));
+
+    struct nk_color name_col = m->bot ? C(COLOR_GREEN) : C(COLOR_TEXT_BRIGHT);
+    draw_text(text_x, top, m->author_name, name_f, name_col);
+
     char timebuf[16];
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
+    float nx = text_x + text_width_s(name_f, m->author_name) + ui_f(8);
+    draw_text(nx, top + (name_f.height - time_f.height) * 0.5f + ui_f(2),
+              timebuf, time_f, C(COLOR_TEXT_MUTED));
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                       .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(12),
-                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP} } }) {
-        /* Avatar */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(40)),
-                                              CLAY_SIZING_FIXED(ui_f(40))},
-                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-              .backgroundColor = avatar_color(m->author_name),
-              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20)) }) {
-            CLAY_TEXT(CSTR(init), TXT(16, C(COLOR_TEXT_BRIGHT)));
-        }
-        /* Body */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                           .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = ui_f(4) } }) {
-            /* Header line */
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                               .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(8),
-                               .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
-                Clay_Color nameColor = m->is_self ? C(COLOR_TEXT_BRIGHT)
-                                                  : (m->bot ? C(COLOR_GREEN) : C(COLOR_TEXT_BRIGHT));
-                CLAY_TEXT(CSTR(m->author_name), TXT(15, nameColor));
-                if (timebuf[0])
-                    CLAY_TEXT(CSTR(timebuf), TXT(11, C(COLOR_TEXT_MUTED)));
-            }
-            /* Content (wrapped) */
-            if (m->content[0]) {
-                CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()} } }) {
-                    CLAY_TEXT(CSTR(m->content), TXT_WRAP(15, C(COLOR_TEXT_NORMAL)));
-                }
-            }
-        }
+    if (m->content[0]) {
+        float cy = top + name_f.height + ui_f(4);
+        wrap_text(nk_rect(text_x, cy, body_w, 0), m->content, body_f,
+                  C(COLOR_TEXT_NORMAL), true);
     }
 }
 
-/* One message row. Called by state_for_each_message() with the lock held. */
-static void build_message_row_cb(const Message *m, void *userdata) {
-    (void)userdata;
-    build_message_row(m);
-}
+static void build_chat(float x, float y, float w, float h, float dt) {
+    (void)dt;
+    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_CHAT));
 
-static void build_chat(void) {
-    char cname[USERNAME_MAX] = "No channel";
+    char cname[USERNAME_MAX] = "";
     char ctopic[1024] = "";
+    state_selected_channel_info(cname, sizeof cname, ctopic, sizeof ctopic);
+    if (!cname[0]) str_cpy(cname, sizeof cname, "No channel");
 
-    char tmp[USERNAME_MAX] = "";
-    state_selected_channel_info(tmp, sizeof tmp, ctopic, sizeof ctopic);
-    if (tmp[0]) str_cpy(cname, sizeof cname, tmp);
-    else str_cpy(cname, sizeof cname, "No channel");
-
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
-                       .layoutDirection = CLAY_TOP_TO_BOTTOM },
-          .backgroundColor = C(COLOR_BG_CHAT) }) {
-        /* Top bar */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(48))},
-                           .padding = CLAY_PADDING_ALL(ui_f(16)),
-                           .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(10),
-                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-              .border = { .width = {0, 0, 1, 0}, .color = C(COLOR_DIVIDER) } }) {
-            CLAY_TEXT(CLAY_STRING("# "), TXT(16, C(COLOR_TEXT_BRIGHT)));
-            CLAY_TEXT(CSTR(cname), TXT(16, C(COLOR_TEXT_BRIGHT)));
-            if (ctopic[0])
-                CLAY_TEXT(CSTR(ctopic), TXT(13, C(COLOR_TEXT_MUTED)));
+    /* Header */
+    {
+        UiFont bf = font(16);
+        UiFont tf = font(13);
+        float ty = y + (ui_f(48) - bf.height) * 0.5f;
+        draw_text(x + ui_f(16), ty, "#", bf, C(COLOR_TEXT_BRIGHT));
+        float nx = x + ui_f(16) + text_width_s(bf, "# ") + ui_f(4);
+        draw_text(nx, ty, cname, bf, C(COLOR_TEXT_BRIGHT));
+        if (ctopic[0]) {
+            float tx = nx + text_width_s(bf, cname) + ui_f(12);
+            float avail = (x + w) - tx - ui_f(16);
+            if (avail > ui_f(60))
+                wrap_text(nk_rect(tx, y + (ui_f(48) - tf.height) * 0.5f, avail, 0),
+                          ctopic, tf, C(COLOR_TEXT_MUTED), true);
         }
+        nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f,
+                       C(COLOR_DIVIDER));
+    }
 
-        /* Messages (scrollable) */
-        CLAY(CLAY_ID("MessagesScroll"), {
-               .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
-                           .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(ui_f(16)), .childGap = ui_f(10) },
-               .clip = { .vertical = true, .horizontal = false } }) {
-            state_for_each_message(build_message_row_cb, NULL);
+    const float composer_h = ui_f(56);
+    struct nk_rect area = nk_rect(x + ui_f(16), y + ui_f(58), w - ui_f(32),
+                                  h - ui_f(58) - composer_h);
+
+    /* Measure the list, then clamp the scroll offset against it. */
+    MsgDraw measure = { area.x, area.y, area.w, g_msg_scroll, area.y, false };
+    state_for_each_message(message_row, &measure);
+    g_msg_content_h = measure.cursor - area.y;
+
+    float max_scroll = g_msg_content_h - area.h;
+    if (max_scroll < 0.0f) max_scroll = 0.0f;
+
+    if (state_take_auto_scroll()) g_msg_scroll = max_scroll;
+    if (hovered(area)) {
+        float wheel = g_ctx->input.mouse.scroll_delta.y;
+        if (wheel != 0.0f) g_msg_scroll -= wheel * ui_f(40);
+    }
+    if (g_msg_scroll > max_scroll) g_msg_scroll = max_scroll;
+    if (g_msg_scroll < 0.0f) g_msg_scroll = 0.0f;
+
+    nk_push_scissor(canvas(), area);
+    MsgDraw draw = { area.x, area.y, area.w, g_msg_scroll, area.y, true };
+    state_for_each_message(message_row, &draw);
+    nk_push_scissor(canvas(), nk_rect(0, 0, (float)g_app_nk->width,
+                                      (float)g_app_nk->height));
+
+    if (state_selected_message_count() == 0) {
+        draw_text(area.x, area.y + ui_f(4), "No messages in this channel yet",
+                  font(13), C(COLOR_TEXT_MUTED));
+    }
+
+    /* Composer: a real Nuklear edit widget. */
+    {
+        struct nk_rect box = nk_rect(x + ui_f(16), y + h - composer_h + ui_f(8),
+                                     w - ui_f(32), ui_f(40));
+
+        struct nk_style_edit *edit = &g_ctx->style.edit;
+        edit->normal = nk_style_item_color(C(COLOR_BG_INPUT));
+        edit->hover = nk_style_item_color(C(COLOR_BG_INPUT));
+        edit->active = nk_style_item_color(C(COLOR_BG_INPUT));
+        edit->border_color = C(COLOR_DIVIDER);
+        edit->rounding = ui_f(20);
+        edit->padding = nk_vec2(ui_f(14), ui_f(10));
+        edit->text_normal = C(COLOR_TEXT_NORMAL);
+        edit->text_hover = C(COLOR_TEXT_NORMAL);
+        edit->text_active = C(COLOR_TEXT_NORMAL);
+        edit->selected_normal = C(COLOR_ACCENT);
+        edit->selected_hover = C(COLOR_ACCENT);
+        edit->selected_text_normal = C(COLOR_TEXT_BRIGHT);
+        edit->selected_text_hover = C(COLOR_TEXT_BRIGHT);
+        edit->cursor_normal = C(COLOR_ACCENT);
+        edit->cursor_hover = C(COLOR_ACCENT);
+        edit->cursor_text_normal = C(COLOR_TEXT_BRIGHT);
+        edit->cursor_text_hover = C(COLOR_TEXT_BRIGHT);
+        edit->border = 0.0f;
+
+        /* The edit widget measures and draws with the context's style font, so
+         * select the 15px face before drawing it. */
+        nk_app_use_font(g_app_nk, ui_f(15));
+
+        nk_layout_space_begin(g_ctx, NK_STATIC, h, 1);
+        nk_layout_space_push(g_ctx, box);
+
+        /* Keep the composer ready for typing without a click: there is nothing
+         * else to focus while chatting, and "typing does nothing until you
+         * click the box" reads as a broken window. */
+        if (g_focus == F_COMPOSER) nk_edit_focus(g_ctx, 0);
+
+        char hint_text[USERNAME_MAX + 64];
+        snprintf(hint_text, sizeof hint_text, "Message #%s", cname);
+
+        nk_flags res = nk_edit_string_zero_terminated(g_ctx,
+            NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g_composer, (int)sizeof g_composer,
+            nk_filter_default);
+        nk_layout_space_end(g_ctx);
+
+        if (!g_composer[0]) {
+            /* Placeholder. When the box is focused Nuklear already drew a caret
+             * at the start of the text, so shift the hint past it instead of
+             * painting over it. */
+            UiFont hf = font(15);
+            float hx = box.x + ui_f(14) + ((res & NK_EDIT_ACTIVE) ? ui_f(9) : 0.0f);
+            draw_text(hx, box.y + (box.h - hf.height) * 0.5f, hint_text, hf,
+                      C(COLOR_TEXT_MUTED));
         }
+        if (res & NK_EDIT_COMMITTED) g_send_requested = true;
+    }
+}
 
-        /* Composer */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(56))},
-                           .padding = CLAY_PADDING_ALL(ui_f(16)),
-                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-              .backgroundColor = C(COLOR_BG_CHAT) }) {
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
-                               .padding = CLAY_PADDING_ALL(ui_f(12)), .childGap = ui_f(8),
-                               .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-                  .backgroundColor = C(COLOR_BG_INPUT),
-                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20)) }) {
-                Clay_OnHover(ui_click, (void *)(intptr_t)ACT_FOCUS_COMPOSER);
-                if (g_composer[0])
-                    CLAY_TEXT(CSTR(g_composer), TXT(15, C(COLOR_TEXT_NORMAL)));
-                else
-                    CLAY_TEXT(CSTR(cname), TXT(15, C(COLOR_TEXT_MUTED)));
-            }
+static void build_main(float w, float h) {
+    const float rail_w = ui_f(72);
+    const float chan_w = ui_f(240);
+
+    build_rail(0, 0, rail_w, h);
+    build_channel_list(rail_w, 0, chan_w, h);
+    build_chat(rail_w + chan_w, 0, w - rail_w - chan_w, h, 0.0f);
+}
+
+/* ---- actions and keys ---------------------------------------------------- */
+
+static void apply_actions(void) {
+    if (g_submit_requested) {
+        g_submit_requested = false;
+        submit_login();
+    }
+
+    if (g_pick_guild >= 0) {
+        int want = g_pick_guild;
+        g_pick_guild = -1;
+        state_select_guild(want);
+        if ((int)state_selected_guild() == want) {
+            char cid[32];
+            state_selected_channel_id(cid, sizeof cid);
+            if (cid[0]) discord_fetch_messages(cid);
+        }
+    }
+
+    if (g_pick_channel >= 0) {
+        int want = g_pick_channel;
+        g_pick_channel = -1;
+        state_select_channel(want);
+        if ((int)state_selected_channel() == want && state_selected_message_count() == 0) {
+            char cid[32];
+            state_selected_channel_id(cid, sizeof cid);
+            if (cid[0]) discord_fetch_messages(cid);
+        }
+    }
+
+    if (g_send_requested) {
+        g_send_requested = false;
+        if (g_composer[0]) {
+            char cid[32];
+            state_selected_channel_id(cid, sizeof cid);
+            if (cid[0]) discord_send_message(cid, g_composer);
+            g_composer[0] = '\0';
         }
     }
 }
 
-static void build_main_ui(void) {
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
-                       .layoutDirection = CLAY_LEFT_TO_RIGHT },
-          .backgroundColor = C(COLOR_BG_APP) }) {
-        build_guild_rail();
-        build_channel_list();
-        build_chat();
-    }
-}
-
-/* ---- click + text handling ---------------------------------------------- */
-static void handle_click(void) {
-    if (!g_pending_click) return;
-    int action = g_pending_click >> 16;
-    int index = g_pending_click & 0xFFFF;
-
-    switch (action) {
-        case ACT_LOGIN_TOKEN:
-            if (!g_token_input[0]) {
-                str_cpy(g_app.error, sizeof g_app.error,
-                        "Enter your token first, then press Enter");
-                g_focused_field = ACT_FOCUS_TOKEN;
-                break;
-            }
-            discord_login_token(g_token_input);
-            break;
-        case ACT_LOGIN_CREDS:
-            if (g_app.needs_mfa) {
-                if (!g_mfa_input[0]) {
-                    str_cpy(g_app.error, sizeof g_app.error, "Enter the 2FA code");
-                    g_focused_field = ACT_FOCUS_MFA;
-                    break;
-                }
-                discord_login_credentials(g_email_input, g_password_input, g_mfa_input);
-            } else {
-                if (!g_email_input[0] || !g_password_input[0]) {
-                    str_cpy(g_app.error, sizeof g_app.error,
-                            "Enter your email and password");
-                    g_focused_field = g_email_input[0] ? ACT_FOCUS_PASS : ACT_FOCUS_EMAIL;
-                    break;
-                }
-                discord_login_credentials(g_email_input, g_password_input, NULL);
-            }
-            break;
-        case ACT_TOGGLE_MODE:
-            g_login_mode = g_login_mode ? 0 : 1;
-            break;
-        case ACT_SEL_GUILD: {
-            state_select_guild(index);
-            if ((int)state_selected_guild() == index) {
-                char cid[32];
-                state_selected_channel_id(cid, sizeof cid);
-                if (cid[0]) discord_fetch_messages(cid);
-            }
-            break;
-        }
-        case ACT_SEL_CHANNEL: {
-            state_select_channel(index);
-            if ((int)state_selected_channel() == index &&
-                state_selected_message_count() == 0) {
-                char cid[32];
-                state_selected_channel_id(cid, sizeof cid);
-                if (cid[0]) discord_fetch_messages(cid);
-            }
-            break;
-        }
-        case ACT_FOCUS_TOKEN:   g_focused_field = ACT_FOCUS_TOKEN; break;
-        case ACT_FOCUS_EMAIL:   g_focused_field = ACT_FOCUS_EMAIL; break;
-        case ACT_FOCUS_PASS:    g_focused_field = ACT_FOCUS_PASS; break;
-        case ACT_FOCUS_MFA:     g_focused_field = ACT_FOCUS_MFA; break;
-        case ACT_FOCUS_COMPOSER:g_focused_field = ACT_FOCUS_COMPOSER; break;
-        case ACT_SEND: {
-            if (g_composer[0]) {
-                char cid[32];
-                state_selected_channel_id(cid, sizeof cid);
-                if (cid[0]) discord_send_message(cid, g_composer);
-                g_composer[0] = '\0';
-            }
-            break;
-        }
-        default: break;
-    }
-}
-
-/* Some X setups (XWayland without a working input method, for instance) never
- * deliver keyChar events, so GetCharPressed() stays empty and typing appears
- * completely dead. Map key codes to US-layout characters as a fallback. Most
- * raylib key codes equal their ASCII value, which keeps this short. */
-static char key_to_ascii(int key, bool shift) {
-    if (key >= KEY_A && key <= KEY_Z) {
-        char c = (char)key;
-        return shift ? c : (char)(c - 'A' + 'a');
-    }
-    if (key >= KEY_ZERO && key <= KEY_NINE) {
-        static const char shifted[] = ")!@#$%^&*(";
-        return shift ? shifted[key - KEY_ZERO] : (char)key;
-    }
-    if (key >= KEY_KP_0 && key <= KEY_KP_9) return (char)('0' + (key - KEY_KP_0));
-
-    switch (key) {
-        case KEY_SPACE:         return ' ';
-        case KEY_PERIOD:        return shift ? '>' : '.';
-        case KEY_COMMA:         return shift ? '<' : ',';
-        case KEY_SLASH:         return shift ? '?' : '/';
-        case KEY_MINUS:         return shift ? '_' : '-';
-        case KEY_EQUAL:         return shift ? '+' : '=';
-        case KEY_SEMICOLON:     return shift ? ':' : ';';
-        case KEY_APOSTROPHE:    return shift ? '"' : '\'';
-        case KEY_LEFT_BRACKET:  return shift ? '{' : '[';
-        case KEY_RIGHT_BRACKET: return shift ? '}' : ']';
-        case KEY_BACKSLASH:     return shift ? '|' : '\\';
-        case KEY_GRAVE:         return shift ? '~' : '`';
-        case KEY_KP_ADD:        return '+';
-        case KEY_KP_SUBTRACT:   return '-';
-        case KEY_KP_MULTIPLY:   return '*';
-        case KEY_KP_DIVIDE:     return '/';
-        case KEY_KP_DECIMAL:    return '.';
-        case KEY_KP_EQUAL:      return '=';
-        default:                return 0;
-    }
-}
-
-static void handle_text_input(void) {
-    char *buf = NULL;
-    int maxlen = 0;
-    switch (g_focused_field) {
-        case ACT_FOCUS_TOKEN:    buf = g_token_input;    maxlen = TOKEN_MAX - 1; break;
-        case ACT_FOCUS_EMAIL:    buf = g_email_input;    maxlen = 255; break;
-        case ACT_FOCUS_PASS:     buf = g_password_input; maxlen = 255; break;
-        case ACT_FOCUS_MFA:      buf = g_mfa_input;      maxlen = 31; break;
-        case ACT_FOCUS_COMPOSER: buf = g_composer;       maxlen = CONTENT_MAX - 1; break;
-        default: return;
+static void handle_keys(void) {
+    if (nk_input_is_key_pressed(&g_ctx->input, NK_KEY_ENTER)) {
+        if (g_app.logged_in) g_send_requested = g_composer[0] != '\0';
+        else g_submit_requested = true;
     }
 
-    /* Append one character, ignoring overflow. */
-    #define APPEND_CHAR(c)                                                      \
-        do {                                                                    \
-            int len_ = (int)strlen(buf);                                        \
-            if (len_ < maxlen) { buf[len_] = (char)(c); buf[len_ + 1] = '\0'; } \
-        } while (0)
-
-    int ch;
-    bool got_text = false;
-    while ((ch = GetCharPressed()) != 0) {
-        got_text = true;
-        g_saw_char_input = true;
-        g_stat_chars++;
-        if (ch >= 32 && ch <= 126) APPEND_CHAR(ch);
-    }
-
-    /* Ctrl+V pastes (tokens are long - nobody types them), Ctrl+U clears,
-     * Tab moves between the login fields. */
-    bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
-    if (ctrl && IsKeyPressed(KEY_V)) {
-        const char *clip = GetClipboardText();
-        if (clip) {
-            for (const char *p = clip; *p; p++)
-                if (*p >= 32 && *p <= 126) APPEND_CHAR(*p);
-            g_stat_chars++;
-        }
-    }
-    if (ctrl && IsKeyPressed(KEY_U)) buf[0] = '\0';
-    if (IsKeyPressed(KEY_TAB)) {
+    if (!g_app.logged_in && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_TAB)) {
         if (g_app.needs_mfa) {
-            g_focused_field = ACT_FOCUS_MFA;
+            g_focus = F_MFA;
         } else if (g_login_mode == 0) {
-            g_focused_field = ACT_FOCUS_TOKEN;
+            g_focus = F_TOKEN;
         } else {
-            g_focused_field = (g_focused_field == ACT_FOCUS_EMAIL) ? ACT_FOCUS_PASS
-                                                                  : ACT_FOCUS_EMAIL;
+            g_focus = (g_focus == F_EMAIL) ? F_PASS : F_EMAIL;
         }
+        g_focus_requested = true;
     }
 
-    /* Raw key fallback (see key_to_ascii). Skipped once real text events have
-     * been seen, otherwise every character would be typed twice. */
-    bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-    int key;
-    while ((key = GetKeyPressed()) != 0) {
-        g_stat_keys++;
-        if (got_text || g_saw_char_input) continue;
-        char c = key_to_ascii(key, shift);
-        if (c >= 32 && c <= 126) APPEND_CHAR(c);
-    }
-    #undef APPEND_CHAR
-    if (IsKeyPressed(KEY_BACKSPACE)) {
-        int len = (int)strlen(buf);
-        if (len > 0) buf[len - 1] = '\0';
-    }
-    if (IsKeyPressed(KEY_ENTER)) {
-        if (g_focused_field == ACT_FOCUS_COMPOSER) {
-            g_pending_click = (ACT_SEND << 16);
-        } else {
-            int a = g_app.needs_mfa ? ACT_LOGIN_CREDS
-                                     : (g_login_mode == 0 ? ACT_LOGIN_TOKEN : ACT_LOGIN_CREDS);
-            g_pending_click = (a << 16);
-        }
-    }
-}
-
-/* Keyboard navigation for the main screen: arrow keys move between guilds
- * (left/right) and channels (up/down). Clicks are the normal path, but this
- * keeps the app usable when a window never receives pointer events. */
-static void handle_navigation(void) {
     if (!g_app.logged_in) return;
 
     size_t guilds = state_guild_count();
     size_t channels = state_selected_channel_count();
     bool changed = false;
 
-    if (guilds > 0 && IsKeyPressed(KEY_LEFT)) {
-        size_t g = (size_t)(int)state_selected_guild();
+    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_LEFT)) {
+        size_t g = (size_t)state_selected_guild();
         state_select_guild((int)((g == 0) ? guilds - 1 : g - 1));
         changed = true;
     }
-    if (guilds > 0 && IsKeyPressed(KEY_RIGHT)) {
-        size_t g = (size_t)(int)state_selected_guild();
+    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_RIGHT)) {
+        size_t g = (size_t)state_selected_guild();
         state_select_guild((int)((g + 1) % guilds));
         changed = true;
     }
-    if (channels > 0 && IsKeyPressed(KEY_DOWN)) {
-        size_t c = (size_t)(int)state_selected_channel();
+    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_DOWN)) {
+        size_t c = (size_t)state_selected_channel();
         state_select_channel((int)((c + 1) % channels));
         changed = true;
     }
-    if (channels > 0 && IsKeyPressed(KEY_UP)) {
-        size_t c = (size_t)(int)state_selected_channel();
+    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_UP)) {
+        size_t c = (size_t)state_selected_channel();
         state_select_channel((int)((c == 0) ? channels - 1 : c - 1));
         changed = true;
     }
@@ -735,80 +861,80 @@ static void handle_navigation(void) {
 }
 
 /* ---- frame --------------------------------------------------------------- */
-void ui_frame(float dt) {
-    frame_strings_reset();
 
-    int w = GetScreenWidth(), h = GetScreenHeight();
-    g_ui_scale = ui_scale_for_height(h);
+void ui_init(NkApp *app) {
+    g_app_nk = app;
+    g_ctx = app->ctx;
 
-    /* Keyboard focus: the composer while chatting, otherwise a login field.
-     * Focus is set up front on purpose - before this, nothing was focused
-     * until the user managed to click a field, and typing appeared to do
-     * nothing at all. */
+    struct nk_style *s = &g_ctx->style;
+    s->window.fixed_background = nk_style_item_color(C(COLOR_BG_APP));
+    s->window.background = C(COLOR_BG_APP);
+    s->window.border = 0;
+    s->window.rounding = 0;
+    s->window.padding = nk_vec2(0, 0);
+    s->window.group_padding = nk_vec2(0, 0);
+
+    /* No OS cursor to mirror in a headless buffer, and the software cursor
+     * would only paint an arrow at the origin in screenshots. */
+    if (app->headless) s->cursor_visible = nk_false;
+
+}
+
+void ui_frame(NkApp *app, float dt) {
+    g_app_nk = app;
+    g_ctx = app->ctx;
+    g_time += dt;
+
+    float w = (float)app->width;
+    float h = (float)app->height;
+    g_ui_scale = scale_for_height(app->height);
+
+    /* Mouse snapshot for hover/click tests and diagnostics. */
+    g_mouse_x = g_ctx->input.mouse.pos.x;
+    g_mouse_y = g_ctx->input.mouse.pos.y;
+    g_mouse_down = g_ctx->input.mouse.buttons[NK_BUTTON_LEFT].down != 0;
+
+    /* Diagnostics: characters and key presses that actually reached the UI. */
+    if (g_ctx->input.keyboard.text_len > 0) {
+        g_stat_chars += (unsigned)g_ctx->input.keyboard.text_len;
+        g_saw_text = true;
+    }
+    for (int k = 0; k < NK_KEY_MAX; k++)
+        if (g_ctx->input.keyboard.keys[k].clicked) g_stat_keys++;
+
+    /* Focus defaults: the token field at startup, the composer once logged in.
+     * Without this nothing is focused until a click lands, and typing looks
+     * completely dead. */
     if (g_app.logged_in) {
-        g_focused_field = ACT_FOCUS_COMPOSER;
-    } else if (g_focused_field == 0) {
-        g_focused_field = g_app.needs_mfa ? ACT_FOCUS_MFA
-                        : (g_login_mode ? ACT_FOCUS_EMAIL : ACT_FOCUS_TOKEN);
+        g_focus = F_COMPOSER;
+    } else if (g_focus == F_NONE) {
+        g_focus = g_app.needs_mfa ? F_MFA : (g_login_mode ? F_EMAIL : F_TOKEN);
     }
 
-    Vector2 mouse = GetMousePosition();
-    float wheel = GetMouseWheelMove();
+    feed_field();
+    handle_keys();
 
-    Clay_SetLayoutDimensions((Clay_Dimensions){(float)w, (float)h});
-    Clay_SetPointerState((Clay_Vector2){mouse.x, mouse.y},
-                         IsMouseButtonDown(MOUSE_LEFT_BUTTON));
-    Clay_UpdateScrollContainers(true, (Clay_Vector2){0, wheel}, dt);
-
-    g_pending_click = 0;
-    g_sel_guild = state_selected_guild();
-    g_sel_channel = state_selected_channel();
-
-    Clay_BeginLayout();
-    if (!g_app.logged_in)
-        build_login_screen();
-    else
-        build_main_ui();
-    Clay_RenderCommandArray cmds = Clay_EndLayout(dt);
-
-    /* Auto-scroll the message view to the bottom when new content arrives. */
-    if (state_take_auto_scroll()) {
-        Clay_ScrollContainerData sd = Clay_GetScrollContainerData(CLAY_ID("MessagesScroll"));
-        if (sd.found && sd.contentDimensions.height > sd.scrollContainerDimensions.height) {
-            *sd.scrollPosition =
-                (Clay_Vector2){0, sd.contentDimensions.height - sd.scrollContainerDimensions.height};
-        }
+    if (nk_begin(g_ctx, "claycord", nk_rect(0, 0, w, h), NK_WINDOW_NO_SCROLLBAR)) {
+        nk_fill_rect(canvas(), nk_rect(0, 0, w, h), 0, C(COLOR_BG_APP));
+        if (!g_app.logged_in) build_login(w, h);
+        else build_main(w, h);
     }
+    nk_end(g_ctx);
 
-    ClayRaylib_Render(cmds, ClayRaylib_Fonts());
-
-    handle_text_input();
-    handle_navigation();
-    handle_click();
+    apply_actions();
 }
 
 void ui_input_stats(UiInputStats *out) {
     if (!out) return;
-    out->mouse = GetMousePosition();
-    out->mouseDown = IsMouseButtonDown(MOUSE_LEFT_BUTTON);
-    out->windowFocused = IsWindowFocused();
+    memset(out, 0, sizeof *out);
+    out->mouseX = g_mouse_x;
+    out->mouseY = g_mouse_y;
+    out->mouseDown = g_mouse_down;
+    out->windowFocused = g_app_nk ? g_app_nk->plat.focused : false;
     out->hovers = g_stat_hovers;
     out->clicks = g_stat_clicks;
     out->chars = g_stat_chars;
     out->keys = g_stat_keys;
-    out->textEventsWork = g_saw_char_input;
-    out->focusedField = g_focused_field;
-}
-
-void ui_load_fonts(void) {
-    ClayRaylib_InitFonts();
-
-    /* Adopt the scale for the window we are about to draw into, then warm the
-     * atlases for the sizes the layout uses so the first frames do not pay for
-     * glyph rasterisation. */
-    g_ui_scale = ui_scale_for_height(GetScreenHeight());
-
-    static const int sizes[] = { 11, 12, 13, 15, 16, 18, 34 };
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
-        ClayRaylib_FontForSize((int)ui_px((float)sizes[i]));
+    out->textEventsWork = g_saw_text;
+    out->focusedField = g_focus;
 }

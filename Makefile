@@ -2,29 +2,29 @@
 #
 # Rendering
 # ---------
-# Claycord runs *only* on raylib's software renderer (rlsw), the CPU
-# rasteriser that ships with raylib 6.x. raylib itself is vendored under
-# vendor/raylib and compiled as part of this build with
+# Claycord runs exclusively on the CPU:
 #
-#     GRAPHICS_API_OPENGL_SOFTWARE
+#   * Nuklear (vendored, vendor/nuklear) provides the widgets, the layout and
+#     the input handling;
+#   * Nuklear's raw framebuffer backend (nuklear_rawfb.h) rasterises the
+#     command buffer - rounded rectangles, circles, lines, glyph blitting -
+#     into a plain pixel array;
+#   * platform_x11.c blits that array to a plain Xlib window with XPutImage.
 #
-# so no OpenGL driver, GPU, Mesa/llvmpipe, GLFW or SDL library is involved at
-# any point. The window is opened through raylib's bundled RGFW backend
-# (PLATFORM_DESKTOP_RGFW), which talks to X11/XWayland directly and blits the
-# software framebuffer straight into the window surface.
+# There is no raylib, no Clay, no SDL, no GLFW and no OpenGL: no driver or GPU
+# is involved at any point.
 #
 # Requirements
 # ------------
 #   - a C11 compiler (gcc or clang) and make
 #   - OpenSSL development headers   e.g. sudo apt install libssl-dev
-#   - X11 development headers        e.g. sudo apt install libx11-dev \
-#                                          libxrandr-dev libxi-dev \
-#                                          libxcursor-dev
+#   - X11 development headers       e.g. sudo apt install libx11-dev
+#     (not needed for the headless target)
 #
 # Build
 # -----
-#   make              -> ./claycord               (windowed, software renderer)
-#   make headless     -> ./build/claycord-headless (no window, renders to RAM)
+#   make              -> ./claycord                 (windowed, X11)
+#   make headless     -> ./build/claycord-headless  (no window, renders to RAM)
 #   make smoke        -> headless render self-test, writes build/smoke.png
 #   make clean
 
@@ -32,7 +32,6 @@
 # environments and the MSYS2 MinGW toolchains used by CI.
 CC       ?= gcc
 BUILD    ?= build
-RAYLIB   := vendor/raylib
 
 # _DEFAULT_SOURCE exposes POSIX APIs (setenv, nanosleep, ...) under strict -std=c11
 CFLAGS   ?= -std=c11 -O2 -g -Wall -Wextra -D_DEFAULT_SOURCE
@@ -45,119 +44,88 @@ ifeq ($(M32),1)
   LDFLAGS += -m32
 endif
 
-# Application include paths.
-# NOTE: -Isrc must precede -I$(RAYLIB); raylib ships its own config.h and our
-# own src/config.h has to win for "#include "config.h"".
-APP_CPPFLAGS := -Ivendor -Ivendor/cjson -Isrc -Isrc/net -I$(RAYLIB)
+# Application include paths. -Isrc must come first so our config.h wins over any
+# other config.h on the include path.
+APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/nuklear -Ivendor/stb
 
-# raylib build configuration: software rasteriser only, window backend RGFW
-# (no GLFW, no SDL), audio and 3D-model modules disabled (Claycord uses
-# neither and they drag in large third-party dependencies).
-RAYLIB_DEFS := \
-    -DGRAPHICS_API_OPENGL_SOFTWARE \
-    -DSUPPORT_MODULE_RAUDIO=0 \
-    -DSUPPORT_MODULE_RMODELS=0
-
-# Third-party code is not warning-clean under -Wall -Wextra; keep the noise out
-# of the build log without hiding anything in Claycord's own sources.
-RAYLIB_CFLAGS := $(filter-out -Werror,$(CFLAGS)) -Wno-unused-parameter \
-                 -Wno-missing-field-initializers -Wno-sign-compare \
-                 -Wno-unused-variable -Wno-unused-but-set-variable \
-                 -Wno-unused-function
-
-RAYLIB_SRC := rcore.c rshapes.c rtextures.c rtext.c
-
-UNAME := $(shell uname 2>/dev/null || echo Windows)
-
-ifeq ($(UNAME),Linux)
-  DESKTOP_DEFS  := -DPLATFORM_DESKTOP_RGFW -DRGFW_X11 -DRGFW_UNIX
-  DESKTOP_LIBS  := -lX11 -lXrandr -lXi -lXcursor -ldl -lpthread -lm
-else ifneq (,$(findstring MINGW,$(UNAME)))
-  # Windows: RGFW handles the window itself (GDI + winmm); no OpenGL needed.
-  DESKTOP_DEFS  := -DPLATFORM_DESKTOP_RGFW
-  DESKTOP_LIBS  := -lgdi32 -lwinmm -lshell32 -luser32 -lws2_32
-else
-  # macOS: RGFW uses Cocoa; the software framebuffer is blitted via a surface.
-  DESKTOP_DEFS  := -DPLATFORM_DESKTOP_RGFW
-  DESKTOP_LIBS  := -framework Cocoa -framework IOKit -framework CoreVideo \
-                   -framework QuartzCore
-endif
-
-# Headless target: raylib's "memory" platform (no window at all).
-HEADLESS_DEFS := -DPLATFORM_MEMORY
-
-APP_SRC := \
+COMMON_SRC := \
     src/main.c \
-    src/renderer.c \
+    src/ui.c \
+    src/nk_app.c \
+    src/nk_impl.c \
+    src/stb_impl.c \
     src/util.c \
     src/state.c \
-    src/ui.c \
-    src/clay_impl.c \
-    src/clay_renderer.c \
     src/net/http.c \
     src/net/websocket.c \
     src/net/json.c \
     src/net/discord.c \
     vendor/cjson/cJSON.c
 
-APP_OBJ      := $(patsubst %.c,$(BUILD)/app/%.o,$(APP_SRC))
-RL_OBJ       := $(patsubst %.c,$(BUILD)/raylib/%.o,$(RAYLIB_SRC))
-RL_OBJ_HL    := $(patsubst %.c,$(BUILD)/raylib-headless/%.o,$(RAYLIB_SRC))
+# The two binaries differ in their platform file and in CLAYCORD_HEADLESS, which
+# main.c uses to decide whether a window is expected; keep their objects apart.
+COMMON_OBJ := $(patsubst %.c,$(BUILD)/obj/%.o,$(COMMON_SRC))
+COMMON_OBJ_HL := $(patsubst %.c,$(BUILD)/obj-hl/%.o,$(COMMON_SRC))
+WINDOW_OBJ := $(BUILD)/obj-win/src/platform_x11.o
+HL_OBJ     := $(BUILD)/obj-hl/src/platform_headless.o
 
-BIN      := claycord
-BIN_HL   := $(BUILD)/claycord-headless
+BIN    := claycord
+BIN_HL := $(BUILD)/claycord-headless
 
 # OpenSSL is required by the network layer (HTTPS + WSS) in both targets.
 CRYPTO_LIBS := -lssl -lcrypto
 
-LDLIBS        := $(CRYPTO_LIBS) $(DESKTOP_LIBS)
-HEADLESS_LIBS := $(CRYPTO_LIBS) -lpthread -lm
+UNAME := $(shell uname -s 2>/dev/null || echo Windows)
+
+ifeq ($(UNAME),Windows)
+  WINDOW_LIBS := -lws2_32 -lgdi32
+else
+  WINDOW_LIBS := -lX11
+endif
+
+WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm
+HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm
 
 .PHONY: all headless smoke clean
 
 all: $(BIN)
 
 # --------------------------------------------------------------- windowed app
-$(BIN): $(APP_OBJ) $(RL_OBJ)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(BIN): $(COMMON_OBJ) $(WINDOW_OBJ)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(WINDOW_LDLIBS)
 
 # ---------------------------------------------------------------- headless app
 headless: $(BIN_HL)
 
-$(BIN_HL): $(APP_OBJ) $(RL_OBJ_HL)
+$(BIN_HL): $(COMMON_OBJ_HL) $(HL_OBJ)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(HEADLESS_LIBS)
 
-# ------------------------------------------------------- render self-test
-# Renders a handful of frames of the login screen with rlsw and dumps a PNG.
-# Used by CI to prove that the software renderer actually produces pixels.
+# ------------------------------------------------------------ render self-test
+# Renders a few frames of the login screen and dumps a PNG, so CI can prove the
+# software rasteriser produced pixels without needing a display.
 smoke: $(BIN_HL)
 	$(BIN_HL) --width 1280 --height 800 --frames 5 --screenshot $(BUILD)/smoke.png
 	@test -s $(BUILD)/smoke.png || { echo "smoke test: no screenshot produced"; exit 1; }
 	@echo "smoke test: wrote $(BUILD)/smoke.png"
 
 # ------------------------------------------------------------------- objects
-# Clay's single-header implementation and cJSON are third-party code: keep their
-# warnings out of the log without relaxing warnings for Claycord's own sources.
-$(BUILD)/app/src/clay_impl.o: CFLAGS += -Wno-unused-parameter -Wno-unused-variable \
-    -Wno-sign-compare -Wno-missing-field-initializers -Wno-unknown-pragmas
-$(BUILD)/app/vendor/cjson/cJSON.o: CFLAGS += -Wno-unused-parameter -Wno-sign-compare
-
-$(BUILD)/app/%.o: %.c
+$(BUILD)/obj/%.o $(BUILD)/obj-win/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-# raylib sources are compiled from inside vendor/raylib: rlsw.h re-includes
-# itself through __FILE__, and the platform files use paths relative to that
-# directory.
-$(BUILD)/raylib/%.o: $(RAYLIB)/%.c
+$(BUILD)/obj-hl/%.o: %.c
 	@mkdir -p $(dir $@)
-	cd $(RAYLIB) && $(CC) -I. $(CPPFLAGS) $(RAYLIB_CFLAGS) $(RAYLIB_DEFS) $(DESKTOP_DEFS) \
-	    -MMD -MP -MF $(abspath $(@:.o=.d)) -c $*.c -o $(abspath $@)
+	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DCLAYCORD_HEADLESS -MMD -MP -c $< -o $@
 
-$(BUILD)/raylib-headless/%.o: $(RAYLIB)/%.c
-	@mkdir -p $(dir $@)
-	cd $(RAYLIB) && $(CC) -I. $(CPPFLAGS) $(RAYLIB_CFLAGS) $(RAYLIB_DEFS) $(HEADLESS_DEFS) \
-	    -MMD -MP -MF $(abspath $(@:.o=.d)) -c $*.c -o $(abspath $@)
+# Third-party single-header code is not warning-clean under -Wall -Wextra; keep
+# the noise out of the log without relaxing warnings for Claycord's sources.
+THIRD_PARTY_WARN := -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
+                    -Wno-missing-field-initializers -Wno-unused-variable \
+                    -Wno-unused-but-set-variable -Wno-unknown-pragmas
+
+$(BUILD)/obj/src/nk_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
+$(BUILD)/obj-hl/src/nk_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
+$(BUILD)/obj-hl/vendor/cjson/cJSON.o: CFLAGS += $(THIRD_PARTY_WARN)
 
 clean:
 	rm -rf $(BUILD) $(BIN)

@@ -133,6 +133,10 @@ void state_selected_channel_id(char *out, size_t out_sz);
 void state_select_guild(int index);
 void state_select_channel(int index);
 
+/* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).
+ * Development aid so the main screen can be inspected without Discord. */
+void state_seed_demo(void);
+
 /* The auto-scroll request is consumed by the UI: true at most once per
  * request. */
 bool state_take_auto_scroll(void);

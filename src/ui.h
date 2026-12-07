@@ -1,36 +1,36 @@
 /*
- * ui.h - Clay/raylib UI layer: layout, input and rendering loop.
+ * ui.h - the Nuklear UI layer.
  */
 #ifndef CLAYCORD_UI_H
 #define CLAYCORD_UI_H
 
-#include "raylib.h"
-#include "clay.h"
+#include <stdbool.h>
 
-/* Load the fonts the UI needs (call once, after InitWindow()). */
-void ui_load_fonts(void);
+#include "nk_app.h"
 
-/* Force a UI scale factor (e.g. from --scale); 0 = derive it from the window
- * height each frame. */
+/* Apply the theme and warm the font cache (call once, after nk_app_init). */
+void ui_init(NkApp *app);
+
+/* Force a UI scale factor (--scale); 0 = derive it from the window height. */
 void ui_set_scale(float scale);
 
 /* Current UI scale (text/padding multiplier). */
 float ui_scale(void);
 
-/* Build and render one frame. */
-void ui_frame(float dt);
+/* Build and draw one frame into the Nuklear command buffer. */
+void ui_frame(NkApp *app, float dt);
 
-/* Input snapshot for diagnostics (--debug-input). Cumulative counters are for
- * the whole session; mouse/focus state is the current frame's. */
+/* Input snapshot for --debug-input. Counters are cumulative for the session,
+ * mouse/focus state is the current frame's. */
 typedef struct {
-    Vector2  mouse;
+    float    mouseX, mouseY;
     bool     mouseDown;
     bool     windowFocused;
-    unsigned hovers;          /* Clay hover callbacks seen */
-    unsigned clicks;          /* presses Clay registered */
-    unsigned chars;           /* text (keyChar) characters received */
-    unsigned keys;            /* raw key presses received */
-    bool     textEventsWork;  /* at least one keyChar event ever arrived */
+    unsigned hovers;
+    unsigned clicks;
+    unsigned chars;
+    unsigned keys;
+    bool     textEventsWork;
     int      focusedField;
 } UiInputStats;
 

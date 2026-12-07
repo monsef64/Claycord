@@ -6,6 +6,11 @@
 
 #include <stdbool.h>
 
+/* Validate a token against GET /users/@me and print what Discord answered
+ * (status, message, and whether the token needed normalising). For
+ * `claycord --check-token <TOKEN>`; does not touch the UI. */
+bool discord_check_token(const char *token);
+
 /* Log in with a user token. Returns true when the login was *started*: the
  * token is validated on the network thread, so the UI never blocks on I/O.
  * Progress/results appear in g_app.status_text / g_app.error. */
