@@ -61,6 +61,7 @@ make M32=1      # 32-bit build
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
+./claycord --fps 30                          # cap the frame rate (default 60)
 ./claycord --help
 ```
 
@@ -127,8 +128,14 @@ If the UI thread ever stops producing frames for five seconds, claycord prints
 the phase it is stuck in on stderr, e.g.
 
 ```
-claycord: UI thread stalled for 5s (inside ui_frame())
+claycord: UI thread stalled for 5s (inside ui_frame()), 214 frames drawn
 ```
+
+Closing the window tears down XIM, the clipboard hand-over and the X connection
+inside RGFW; any of those can wedge against a hung input method or a busy X
+server, which leaves a dead window on screen that looks exactly like a frozen
+app. Teardown therefore runs behind a two-second guard: if it does not finish,
+claycord prints `window teardown is taking too long, exiting anyway` and exits.
 
 ### Supported flows
 
