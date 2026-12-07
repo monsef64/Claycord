@@ -94,7 +94,7 @@ static FieldBox g_box_token, g_box_email, g_box_pass, g_box_mfa, g_box_composer;
  * a size and a place inside the scroll containers - and the pixels are blitted
  * into that box after layout, exactly like the text fields. */
 
-#define IMG_MAX 320
+#define IMG_MAX 512
 
 /* Attachment limits: four files, 512-byte paths. The list is shared by the
  * paperclip, Ctrl+V of a path, and drag-and-drop, and shown above the
@@ -830,7 +830,7 @@ static void build_login(void) {
 /* ---- main screen --------------------------------------------------------- */
 
 /* The rail needs the guild list; gather it once per frame into a small array. */
-#define RAIL_MAX 32
+#define RAIL_MAX 200
 typedef struct RailEntry {
     char name[USERNAME_MAX];
     char id[32];
@@ -851,11 +851,66 @@ static void rail_collect(const Guild *g, size_t index, void *ud) {
     if (index + 1 > g_rail_count) g_rail_count = index + 1;
 }
 
+/* Where each rail tile sits on screen, in the order they are drawn: the DMs
+ * pinned at the top first, then the servers, which scroll. RailTile<k> is the
+ * element id of the k-th tile, so a click can be matched against the boxes Clay
+ * actually laid out - which already account for the server list's scroll
+ * offset. */
+static int g_rail_display[RAIL_MAX];
+static int g_rail_display_count;
+
+/* One 48 px tile: the guild's icon when the CDN has delivered it, its initial
+ * otherwise, rounded, and highlighted when it is the open guild. */
+static void rail_tile(size_t i, int selected) {
+    bool sel = (int)i == selected;
+    const char *label = fs("%c", g_rail[i].is_dm
+                                    ? '@'
+                                    : (g_rail[i].name[0] ? g_rail[i].name[0] : '#'));
+
+    /* A guild has an icon *hash*; the pixels are a CDN URL. DMs have neither,
+     * so they keep the @ tile. */
+    char url[320] = "";
+    if (!g_rail[i].is_dm && g_rail[i].icon[0] && g_rail[i].id[0]) {
+        snprintf(url, sizeof url, "%s/icons/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, g_rail[i].id, g_rail[i].icon);
+    }
+    bool have_px = img_ready(url);
+    Clay_ElementId tile = img_slot(url, IMG_CLIP_NONE, sel ? ui_f(16) : ui_f(24));
+
+    CLAY(tile, {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = sel ? slot(T_ACCENT) : slot(T_BG_HOVER),
+        .cornerRadius = CLAY_CORNER_RADIUS(sel ? ui_f(16) : ui_f(24))}) {
+        if (!have_px) {
+            CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(18),
+                 .textColor = slot(sel ? T_ON_ACCENT : T_TEXT_NORMAL)}));
+        }
+    }
+}
+
 static void build_guild_rail(void) {
     g_rail_count = 0;
     state_for_each_guild(rail_collect, NULL);
 
     int selected = state_selected_guild();
+
+    /* Direct messages stay where they are; the servers scroll under them, the
+     * way the real client keeps the DMs button pinned. */
+    int dms = 0, servers = 0;
+    g_rail_display_count = 0;
+    for (size_t i = 0; i < g_rail_count; i++) {
+        if (!g_rail[i].is_dm) continue;
+        g_rail_display[g_rail_display_count++] = (int)i;
+        dms++;
+    }
+    for (size_t i = 0; i < g_rail_count; i++) {
+        if (g_rail[i].is_dm) continue;
+        if (g_rail_display_count < RAIL_MAX) g_rail_display[g_rail_display_count++] = (int)i;
+        servers++;
+    }
+
     CLAY(CLAY_ID("Rail"), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(72)), CLAY_SIZING_GROW(0)},
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
@@ -863,31 +918,33 @@ static void build_guild_rail(void) {
                    .childGap = (uint16_t)ui_f(8),
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP}},
         .backgroundColor = slot(T_BG_RAIL)}) {
-        for (size_t i = 0; i < g_rail_count; i++) {
-            bool sel = (int)i == selected;
-            const char *label = fs("%c", g_rail[i].is_dm
-                                            ? '@'
-                                            : (g_rail[i].name[0] ? g_rail[i].name[0] : '#'));
-
-            /* A guild has an icon *hash*; the pixels are a CDN URL. DMs have
-             * neither, so they keep the @ tile. */
-            char url[320] = "";
-            if (!g_rail[i].is_dm && g_rail[i].icon[0] && g_rail[i].id[0]) {
-                snprintf(url, sizeof url, "%s/icons/%s/%s.png?size=64",
-                         DISCORD_CDN_BASE, g_rail[i].id, g_rail[i].icon);
+        int k = 0;
+        for (int d = 0; d < dms; d++, k++) {
+            CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k), {
+                .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)),
+                                      CLAY_SIZING_FIXED(ui_f(48))}}}) {
+                rail_tile((size_t)g_rail_display[k], selected);
             }
-            bool have_px = img_ready(url);
-            Clay_ElementId tile = img_slot(url, IMG_CLIP_NONE, sel ? ui_f(16) : ui_f(24));
-
-            CLAY(tile, {
-                .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
-                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
-                .backgroundColor = sel ? slot(T_ACCENT) : slot(T_BG_HOVER),
-                .cornerRadius = CLAY_CORNER_RADIUS(sel ? ui_f(16) : ui_f(24))}) {
-                if (!have_px) {
-                    CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
-                        {.fontSize = (uint16_t)ui_f(18),
-                         .textColor = slot(sel ? T_ON_ACCENT : T_TEXT_NORMAL)}));
+        }
+        /* A thin rule separates what stays from what scrolls, and only when
+         * there is a server list to scroll. */
+        if (servers > 0) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(32)),
+                                                CLAY_SIZING_FIXED(1)}},
+                          .backgroundColor = slot(T_DIVIDER)}) {
+            }
+        }
+        CLAY(CLAY_ID("GuildScroll"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .childGap = (uint16_t)ui_f(8),
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP}},
+            .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
+            for (int s = 0; s < servers && k < RAIL_MAX; s++, k++) {
+                CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k), {
+                    .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)),
+                                          CLAY_SIZING_FIXED(ui_f(48))}}}) {
+                    rail_tile((size_t)g_rail_display[k], selected);
                 }
             }
         }
@@ -1600,12 +1657,19 @@ static void handle_click(void) {
         }
     }
 
-    /* Rail clicks: the whole 72 px strip is carved into 48 px cells. */
+    /* Rail clicks: match the pointer against the tile boxes, in the order they
+     * are drawn. The boxes come from the layout, so they already carry the
+     * server list's scroll offset - a scrolled list needs no arithmetic here. */
     if (p->mouse_x < ui_f(72)) {
-        float top = ui_f(12);
-        int idx = (int)floorf((p->mouse_y - top) / ui_f(56));
-        if (idx >= 0 && (size_t)idx < g_rail_count) {
-            g_pick_guild = idx;
+        for (int k = 0; k < g_rail_display_count; k++) {
+            Clay_ElementData t = Clay_GetElementData(
+                Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k));
+            if (!t.found) continue;
+            if (p->mouse_x < t.boundingBox.x ||
+                p->mouse_x > t.boundingBox.x + t.boundingBox.width ||
+                p->mouse_y < t.boundingBox.y ||
+                p->mouse_y > t.boundingBox.y + t.boundingBox.height) continue;
+            g_pick_guild = g_rail_display[k];
             g_focus = F_COMPOSER;
             return;
         }
@@ -1939,6 +2003,7 @@ bool ui_init(Platform *p) {
     g_scroll_count = 0;
     scroll_track(CLAY_ID("Messages"));
     scroll_track(CLAY_ID("ChannelScroll"));
+    scroll_track(CLAY_ID("GuildScroll"));
     g_scale = g_scale_override > 0.0f ? g_scale_override
                                       : scale_for_height(p->height);
 
@@ -2094,6 +2159,32 @@ static void history_step(void) {
     fprintf(stderr, "claycord: history: loading older messages before %s in %s\n",
             oldest, cid);
     discord_fetch_older(cid, oldest);
+}
+
+/* When the open server changes, make sure its tile is in the rail's window -
+ * Alt+Left/Right walks the whole list, and a highlight you cannot see is not a
+ * highlight. Only on a change, so a deliberate scroll is never undone. */
+static int g_rail_revealed = -1;
+static void rail_reveal_selected(void) {
+    int sel = state_selected_guild();
+    if (sel == g_rail_revealed) return;
+    Clay_ElementData view = Clay_GetElementData(CLAY_ID("GuildScroll"));
+    if (!view.found) return;
+    for (int k = 0; k < g_rail_display_count; k++) {
+        if (g_rail_display[k] != sel) continue;
+        Clay_ElementData t = Clay_GetElementData(
+            Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k));
+        if (!t.found) return;
+        float view_top = view.boundingBox.y;
+        float view_bottom = view_top + view.boundingBox.height;
+        float top = t.boundingBox.y;
+        float bottom = top + t.boundingBox.height;
+        if (top < view_top) scroll_shift(CLAY_ID("GuildScroll"), view_top - top);
+        else if (bottom > view_bottom)
+            scroll_shift(CLAY_ID("GuildScroll"), view_bottom - bottom);
+        g_rail_revealed = sel;
+        return;
+    }
 }
 
 static void cache_boxes(void) {
@@ -2349,7 +2440,10 @@ void ui_frame(Platform *p, float dt) {
 
     /* After the layout (the rows have boxes) and after the snap: a page that
      * just arrived can be pinned to where the reader was. */
-    if (g_app.logged_in) history_step();
+    if (g_app.logged_in) {
+        rail_reveal_selected();
+        history_step();
+    }
 
     apply_actions();
 
@@ -2644,18 +2738,35 @@ bool ui_selftest(void) {
      * its channel names). */
     if (state_guild_count() > 1) {
         int want = (state_selected_guild() == 0) ? 1 : 0;
-        p.mouse_x = ui_f(36);
-        p.mouse_y = ui_f(12) + ui_f(56) * (float)want + ui_f(10);
-        p.mouse_pressed = true;
-        p.mouse_down = true;
-        ui_frame(&p, dt);
-        p.mouse_pressed = false;
-        p.mouse_down = false;
-        ui_frame(&p, dt);
-        if (state_selected_guild() != want) {
-            fprintf(stderr, "ui: clicking the rail selected guild %d, wanted %d\n",
-                    state_selected_guild(), want);
+        /* Click the middle of the tile that shows that guild: the rail
+         * scrolls, so a fixed y is not a fixed server. */
+        float cx = -1.0f, cy = -1.0f;
+        for (int k = 0; k < g_rail_display_count; k++) {
+            if (g_rail_display[k] != want) continue;
+            Clay_ElementData t = Clay_GetElementData(
+                Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k));
+            if (!t.found) break;
+            cx = t.boundingBox.x + t.boundingBox.width * 0.5f;
+            cy = t.boundingBox.y + t.boundingBox.height * 0.5f;
+            break;
+        }
+        if (cx < 0.0f) {
+            fprintf(stderr, "ui: the rail never laid out the tile for guild %d\n", want);
             ok = false;
+        } else {
+            p.mouse_x = cx;
+            p.mouse_y = cy;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (state_selected_guild() != want) {
+                fprintf(stderr, "ui: clicking the rail selected guild %d, wanted %d\n",
+                        state_selected_guild(), want);
+                ok = false;
+            }
         }
     }
 
