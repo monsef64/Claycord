@@ -76,12 +76,21 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             # Raw logs are not fetchable from this environment; post the build
             # errors to the PR as a comment so they are readable via the API.
-            {
-              echo "## Claycord build failed (${{ matrix.label }})"
-              echo '```log'
-              grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -120
-              echo '```'
-            } | gh pr comment "${{ github.event.pull_request.number }}" --body-file - || true
+            # Resolve the PR number from the event, or from the branch if this
+            # was a push-triggered run (which has no pull_request context).
+            PR_NUM="${{ github.event.pull_request.number }}"
+            if [ -z "$PR_NUM" ]; then
+              PR_NUM=$(gh pr list --head "${{ github.ref_name }}" --state open \
+                        --json number --jq '.[0].number' 2>/dev/null || true)
+            fi
+            if [ -n "$PR_NUM" ]; then
+              {
+                echo "## Claycord build failed (${{ matrix.label }})"
+                echo '```log'
+                grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -120
+                echo '```'
+              } | gh pr comment "$PR_NUM" --body-file - || true
+            fi
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
