@@ -136,6 +136,12 @@ smoke: $(BIN_HL)
 	@echo "smoke test: wrote $(BUILD)/smoke.png"
 
 # ------------------------------------------------------------------- objects
+# Clay's single-header implementation and cJSON are third-party code: keep their
+# warnings out of the log without relaxing warnings for Claycord's own sources.
+$(BUILD)/app/src/clay_impl.o: CFLAGS += -Wno-unused-parameter -Wno-unused-variable \
+    -Wno-sign-compare -Wno-missing-field-initializers -Wno-unknown-pragmas
+$(BUILD)/app/vendor/cjson/cJSON.o: CFLAGS += -Wno-unused-parameter -Wno-sign-compare
+
 $(BUILD)/app/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
