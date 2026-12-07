@@ -66,8 +66,20 @@ jobs:
           # 32-bit target: -m32 must be used for both the app and the vendored
           # raylib objects.
           MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
-          make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log
-          make -j"$(nproc)" $MAKE_FLAGS headless 2>&1 | tee -a claycord-build.log
+          status=0
+          make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log || status=$?
+          if [ "$status" -eq 0 ]; then
+            make -j"$(nproc)" $MAKE_FLAGS headless 2>&1 | tee -a claycord-build.log || status=$?
+          fi
+          if [ "$status" -ne 0 ]; then
+            # Surface the compiler errors as annotations: job logs are not always
+            # downloadable from automation, annotations are.
+            grep -E "error:|fatal error:|undefined reference|No rule to make" claycord-build.log \
+              | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -25 claycord-build.log | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::build failed with status $status"
+            exit "$status"
+          fi
           cp claycord "claycord-${{ matrix.label }}"
 
       - name: Verify software renderer and dependencies

@@ -18,8 +18,8 @@ compile-time choice (`GRAPHICS_API_OPENGL_SOFTWARE`), not a runtime one.
 | `platforms/rcore_desktop_rgfw.c` | window backend: RGFW → X11/XWayland (no GLFW, no SDL) |
 | `platforms/rcore_memory.c` | headless backend used by `make headless` / `make smoke` |
 | `external/rlsw.h` | the software renderer itself |
-| `external/RGFW/RGFW.h` | bundled windowing library |
-| `external/stb_*, qoi.h, rltexgpu.h, stb_perlin.h, sinfl.h, sdefl.h, rprand.h, dirent.h` | dependencies of the modules above |
+| `external/RGFW/RGFW.h`, `external/RGFW/deps/minigamepad.h` | bundled windowing library (+ gamepad support it uses) |
+| `external/stb_*, qoi.h, rltexgpu.h, stb_perlin.h, sinfl.h, sdefl.h, rprand.h, dirent.h, win32_clipboard.h, fix_win32_compatibility.h` | dependencies of the modules above |
 | `LICENSE` | raylib's zlib/libpng licence |
 
 Audio (`raudio.c` + miniaudio) and 3D models (`rmodels.c` + m3d/cgltf) are left

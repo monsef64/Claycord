@@ -34,9 +34,11 @@ for f in rcore_desktop_rgfw.c rcore_memory.c; do
     cp "$SRC/platforms/$f" "$DEST/platforms/$f"
 done
 cp "$SRC/external/RGFW/RGFW.h" "$DEST/external/RGFW/RGFW.h"
+mkdir -p "$DEST/external/RGFW/deps"
+cp "$SRC/external/RGFW/deps/minigamepad.h" "$DEST/external/RGFW/deps/minigamepad.h"
 for f in rlsw.h stb_image.h stb_image_write.h stb_truetype.h stb_rect_pack.h \
          stb_image_resize2.h qoi.h stb_perlin.h sinfl.h sdefl.h rprand.h \
-         rltexgpu.h dirent.h; do
+         rltexgpu.h dirent.h win32_clipboard.h fix_win32_compatibility.h; do
     cp "$SRC/external/$f" "$DEST/external/$f"
 done
 cp "$TMP/raylib-$VERSION/LICENSE" "$DEST/LICENSE"
