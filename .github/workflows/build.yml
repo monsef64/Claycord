@@ -75,9 +75,11 @@ jobs:
             # Commit the build log to a dedicated debug branch so it is
             # readable via the API (pushing a non-tag/non-PR branch does not
             # retrigger this workflow, so there is no run loop).
+            git config user.email "actions@github.com"
+            git config user.name "GitHub Actions"
             git add claycord-build.log
             git commit -m "debug: build log for ${{ matrix.label }}" || true
-            git push origin HEAD:debug-build-log 2>/dev/null || true
+            git push --force origin HEAD:debug-build-log || true
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
