@@ -15,11 +15,16 @@
 #define CLAY_RECTANGLE_TO_RAYLIB_RECTANGLE(rectangle)                          \
     (Rectangle) { .x = rectangle.x, .y = rectangle.y, .width = rectangle.width, \
                   .height = rectangle.height }
-#define CLAY_COLOR_TO_RAYLIB_COLOR(color)                                     \
-    (Color) { .r = (unsigned char)roundf(color.r), .g = (unsigned char)roundf(color.g), \
-              .b = (unsigned char)roundf(color.b), .a = (unsigned char)roundf(color.a) }
+#define CLAY_COLOR_TO_RAYLIB_COLOR(color) ClayRaylib_ToColor(color)
 
 static char g_text_buf[8192]; /* reused scratch buffer for text rendering */
+
+Color ClayRaylib_ToColor(Clay_Color color) {
+    return (Color){ .r = (unsigned char)roundf(color.r),
+                    .g = (unsigned char)roundf(color.g),
+                    .b = (unsigned char)roundf(color.b),
+                    .a = (unsigned char)roundf(color.a) };
+}
 
 Clay_Dimensions ClayRaylib_MeasureText(Clay_StringSlice text,
                                        Clay_TextElementConfig *config,
@@ -49,7 +54,9 @@ Clay_Dimensions ClayRaylib_MeasureText(Clay_StringSlice text,
     }
     if (lineWidth > maxWidth) maxWidth = lineWidth;
 
-    size.width = maxWidth * scale + (float)(text.length ? config->letterSpacing : 0);
+    /* raylib adds letterSpacing between every pair of glyphs. */
+    size.width = maxWidth * scale +
+                 (float)(text.length > 1 ? config->letterSpacing * (text.length - 1) : 0);
     size.height = (float)lines * config->fontSize;
     return size;
 }
@@ -65,11 +72,16 @@ void ClayRaylib_Render(Clay_RenderCommandArray renderCommands, Font *fonts) {
                 Font font = fonts[t->fontId];
                 if (!font.glyphs) font = GetFontDefault();
 
-                int need = t->stringContents.length + 1;
-                if (need > (int)sizeof(g_text_buf)) need = (int)sizeof(g_text_buf);
-                memcpy(g_text_buf, t->stringContents.chars,
-                       (size_t)t->stringContents.length);
-                g_text_buf[t->stringContents.length] = '\0';
+                /* Clamp to the scratch buffer: Clay strings can be arbitrarily
+                 * long (message bodies, topics) and copying the full length
+                 * would overflow g_text_buf. */
+                int len = t->stringContents.length;
+                if (len < 0) len = 0;
+                if (len > (int)sizeof(g_text_buf) - 1)
+                    len = (int)sizeof(g_text_buf) - 1;
+                if (len > 0 && t->stringContents.chars)
+                    memcpy(g_text_buf, t->stringContents.chars, (size_t)len);
+                g_text_buf[len] = '\0';
                 DrawTextEx(font, g_text_buf,
                            (Vector2){bb.x, bb.y}, (float)t->fontSize,
                            (float)t->letterSpacing,

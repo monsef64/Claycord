@@ -12,9 +12,6 @@ on:
 permissions:
   contents: read
 
-env:
-  RAYLIB_VERSION: '6.2'
-
 jobs:
   # ----------------------------------------------------------- Linux builds
   build-linux:
@@ -27,93 +24,89 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, label: linux-64, bits: '64', ext: '',
-              raylib_asset: 'raylib-6.2_linux_amd64.tar.gz' }
-          - { arch: i386,  label: linux-32, bits: '32', ext: '',
-              raylib_asset: 'raylib-6.2_linux_i386.tar.gz' }
+          - { label: linux-64, bits: '64' }
+          - { label: linux-32, bits: '32' }
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build deps
+      - name: Install build dependencies
         run: |
           set -o pipefail
           sudo apt-get update -qq
+          # raylib is built from vendor/raylib with the software renderer, so
+          # there is no GL/GLFW/SDL package here: only the X11 headers RGFW
+          # needs to open a window, plus OpenSSL for HTTPS/WebSocket.
           pkgs=(
-            build-essential pkg-config
+            build-essential
             libssl-dev
-            libgl1-mesa-dev libopengl-dev
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev
-            libxi-dev libxext-dev libxfixes-dev
+            libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxext6
           )
-          # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update -qq
             pkgs+=(
-              gcc-multilib g++-multilib
+              gcc-multilib
               libssl-dev:i386
-              libgl1-mesa-dev:i386 libopengl-dev:i386
-              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386
-              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386
-              libxfixes-dev:i386
+              libx11-dev:i386 libxrandr-dev:i386 libxi-dev:i386
+              libxcursor-dev:i386 libxext6:i386
             )
           fi
           if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
-            # Surface the apt error as a readable annotation (raw logs are not fetchable).
             grep -E "^E:|Unable to locate|not be installed|conflict|held back" /tmp/apt-install.log \
               | while IFS= read -r line; do echo "::error::$line"; done
             tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
 
-      - name: Download prebuilt raylib (${{ matrix.label }})
-        run: |
-          set -euo pipefail
-          raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
-          echo "Downloading $raylib_url"
-          curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url"
-          ls -l raylib.tar.gz
-          if ! tar xzf raylib.tar.gz; then
-            echo "::error::tar xzf failed on raylib.tar.gz"
-            echo "::error::size=$(wc -c < raylib.tar.gz) bytes"
-            if command -v file >/dev/null 2>&1; then
-              file raylib.tar.gz | while IFS= read -r l; do echo "::error::$l"; done
-            fi
-            od -An -c raylib.tar.gz | head -4 | while IFS= read -r l; do echo "::error::$l"; done
-            exit 1
-          fi
-          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
-          raylib_dir="$(find . -maxdepth 1 -type d -name 'raylib-*' | head -n1)"
-          if [ -z "$raylib_dir" ] || [ ! -f "$raylib_dir/lib/libraylib.a" ]; then
-            echo "::error::could not locate extracted raylib dir with lib/libraylib.a"
-            echo "::error::top-level dirs: $(find . -maxdepth 1 -type d | tr '\n' ' ')"
-            exit 1
-          fi
-          echo "raylib_dir=$raylib_dir"
-          echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
-          ls -R "$raylib_dir"
-
       - name: Build Claycord
         run: |
           set -o pipefail
           make clean
-          # Linux 32-bit target: the i386 prebuilt raylib is built with -m32,
-          # so Claycord must be compiled and linked with -m32 too.
-          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
-          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
+          # 32-bit target: -m32 must be used for both the app and the vendored
+          # raylib objects.
+          MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
+          make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log
+          make -j"$(nproc)" $MAKE_FLAGS headless 2>&1 | tee -a claycord-build.log
+          cp claycord "claycord-${{ matrix.label }}"
 
-      - name: Verify raylib is statically linked
+      - name: Verify software renderer and dependencies
         run: |
           set -euo pipefail
-          echo "Dynamic dependencies of claycord:"
-          ldd "claycord-${{ matrix.label }}${{ matrix.ext }}"
-          if ldd "claycord-${{ matrix.label }}${{ matrix.ext }}" | grep -qi raylib; then
-            echo "::error::claycord dynamically links a raylib shared library; raylib must be static"
+          ldd claycord || true
+          # raylib is compiled into the binary from vendor/raylib.
+          if ldd claycord | grep -Eiq 'libraylib|libGL|libEGL|libSDL|libglfw'; then
+            echo "::error::claycord links a GL/SDL/raylib shared library; it must be self-contained on rlsw"
             exit 1
           fi
-          echo "OK: raylib is statically linked (no libraylib.* in ldd output)"
+          if ! strings claycord | grep -q "raylib rlsw (software)"; then
+            echo "::error::binary does not report the rlsw software renderer"
+            exit 1
+          fi
+          echo "OK: raylib software renderer (rlsw) compiled in, no GL/SDL linkage"
+
+      - name: Headless render self-test (rlsw -> PNG)
+        run: |
+          set -euo pipefail
+          ./build/claycord-headless --width 1280 --height 800 --frames 5 \
+            --screenshot build/smoke.png | tee smoke.log
+          grep -q "renderer: raylib rlsw (software)" smoke.log
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' smoke.log)
+          echo "distinct colours sampled: ${colours:-0}"
+          if [ "${colours:-0}" -lt 4 ]; then
+            echo "::error::the software renderer produced a blank frame"
+            exit 1
+          fi
+          test -s build/smoke.png || { echo "::error::no screenshot produced"; exit 1; }
+
+      - name: Windowed render test (Xvfb)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends xvfb
+          xvfb-run -a -s "-screen 0 1280x800x24" \
+            ./claycord --width 1280 --height 800 --frames 10 \
+            --screenshot build/window.png | tee window.log
+          grep -q "renderer: raylib rlsw (software)" window.log
 
       - name: Upload build log (Linux)
         if: failure()
@@ -122,11 +115,23 @@ jobs:
           name: claycord-build-log-${{ matrix.label }}
           path: claycord-build.log
 
+      - name: Upload render artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claycord-render-${{ matrix.label }}
+          path: |
+            build/smoke.png
+            build/window.png
+            window.log
+            smoke.log
+          if-no-files-found: warn
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: claycord-${{ matrix.label }}
-          path: claycord-${{ matrix.label }}${{ matrix.ext }}
+          path: claycord-${{ matrix.label }}
           if-no-files-found: error
 
   # --------------------------------------------------------------- Release
@@ -150,7 +155,7 @@ jobs:
         run: |
           set -e
           mkdir -p release
-          for d in release/claycord-*; do
+          for d in release/claycord-linux-*; do
             [ -d "$d" ] && cp "$d"/* release/ 2>/dev/null || true
           done
           ls -la release/
