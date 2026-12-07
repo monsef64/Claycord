@@ -1315,8 +1315,10 @@ static void build_chat(void) {
          * sits to its right. The button is a plain "+" tile rather than a
          * glyph, because a paperclip needs an emoji font that may not be
          * installed and a missing glyph would leave an empty box. */
-        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
-                                            CLAY_SIZING_FIXED(ui_f(52))},
+        /* Height is FIT, not fixed: the row is its padding (8 + 8) plus the
+         * box (48). A fixed row shorter than that drew the box past the bottom
+         * edge of the window, which clipped its lower half. */
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0)},
                                  .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
                                  .childGap = (uint16_t)ui_f(6),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
