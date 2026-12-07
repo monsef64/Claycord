@@ -220,8 +220,7 @@ static void input_field(const char *label, const char *buf,
     disp[n] = '\0';
 
     Clay_Color bg = focused ? C(COLOR_BG_INPUT)
-                           : (pressed ? C(COLOR_BG_ACTIVE)
-                                      : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_HOVER)));
+                            : (pressed ? C(COLOR_BG_ACTIVE) : C(COLOR_BG_HOVER));
     Clay_BorderElementConfig border = focused
         ? (Clay_BorderElementConfig){ .width = {2, 2, 2, 2}, .color = C(COLOR_ACCENT) }
         : (Clay_BorderElementConfig){ .width = {1, 1, 1, 1}, .color = C(COLOR_DIVIDER) };
