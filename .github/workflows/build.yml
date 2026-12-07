@@ -17,9 +17,8 @@ jobs:
   build-linux:
     name: Build (${{ matrix.label }})
     runs-on: ubuntu-latest
-    # contents: read for checkout; issues: write so a failed build can post
-    # its errors to the PR as a readable comment (raw logs and artifacts are
-    # not fetchable from this environment).
+    # contents: read is enough: checkout needs read access, and a failed
+    # build surfaces its errors directly in the step log.
     permissions:
       contents: read
     defaults:
@@ -77,7 +76,6 @@ jobs:
             grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error|missing separator" claycord-build.log | head -200
             echo "===== end ====="
             exit 1
-          fi
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
