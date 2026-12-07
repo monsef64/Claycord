@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""A tiny Discord stand-in for Claycord's offline end-to-end test.
+
+It answers the way Discord (Cloudflare) actually does: HTTP/1.1,
+Transfer-Encoding: chunked, no Content-Length, TLS. The gateway endpoint
+upgrades to WebSocket, sends HELLO in the *same* write as the 101 response, and
+answers IDENTIFY with READY, GUILD_CREATE and a couple of MESSAGE_CREATEs.
+
+Usage: mock_discord.py --port N --cert cert.pem --key key.pem
+"""
+import base64
+import hashlib
+import json
+import zlib
+import ssl
+import struct
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ME = {
+    "id": "424242424242424242",
+    "username": "mockuser",
+    "global_name": "Mock User",
+    "discriminator": "0",
+    "avatar": "abc123",
+}
+GUILDS = [{"id": "100", "name": "Mock Guild", "icon": "iconhash"}]
+CHANNELS = [
+    {"id": "200", "type": 0, "name": "general", "position": 0, "topic": "Everything and anything", "guild_id": "100"},
+    {"id": "201", "type": 0, "name": "rendering", "position": 1, "guild_id": "100"},
+    {"id": "202", "type": 0, "name": "off-topic", "position": 2, "guild_id": "100"},
+]
+DMS = [
+    {"id": "900", "type": 1, "recipients": [
+        {"id": "3", "username": "dmfriend", "global_name": "DM Friend", "discriminator": "0"}]},
+    {"id": "901", "type": 3, "name": "study group", "recipients": [
+        {"id": "3", "username": "dmfriend"}, {"id": "4", "username": "ada"}]},
+]
+# 301 is a reply to 300 and carries two reactions (one custom emoji, one
+# unicode), so the reply line, the reaction chips and the custom-emoji picture
+# fetch are all exercised by the end-to-end run.
+MESSAGES = [
+    {"id": "300", "channel_id": "200", "content": "hello from the mock", "timestamp": "2026-12-07T15:00:00.000000+00:00",
+     "author": {"id": "1", "username": "ada", "global_name": "ada", "discriminator": "0",
+                "avatar": "avhash1"}},
+    {"id": "301", "channel_id": "200", "content": "the body is no longer empty <:kekw:4242>",
+     "timestamp": "2026-12-07T15:01:00.000000+00:00",
+     "type": 19,
+     "author": {"id": "2", "username": "linus", "global_name": "linus", "discriminator": "0",
+                "avatar": "avhash2"},
+     "referenced_message": {
+        "id": "300", "channel_id": "200", "content": "hello from the mock",
+        "author": {"id": "1", "username": "ada", "global_name": "ada"},
+     },
+     "reactions": [
+        {"count": 3, "me": False, "emoji": {"id": "4242", "name": "kekw"}},
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001F44D"}},
+     ]},
+]
+
+
+def _png(w, h, pixel):
+    """A tiny RGBA PNG, hand-built: no Pillow on CI runners."""
+    raw = b""
+    for y in range(h):
+        raw += b"\x00" + pixel(y) * w
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
+
+
+# 8x8 avatars/icons: a gradient in one channel, so "it decoded" and "it is the
+# right picture" are both checkable by eye in the screenshot.
+AVATAR_PNG = _png(8, 8, lambda y: bytes([255, (y * 32) & 0xFF, 60, 255]))
+ICON_PNG = _png(8, 8, lambda y: bytes([60, (y * 30) & 0xFF, 255, 255]))
+# A custom emoji picture: yellow, so it stands out in a screenshot.
+EMOJI_PNG = _png(8, 8, lambda y: bytes([255, 210, (y * 5) & 0xFF, 255]))
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+PORT = [8443]  # set by main(); the gateway URL has to point back at us
+
+READY = {
+    "op": 0, "t": "READY", "s": 1,
+    "d": {
+        "session_id": "mock-session",
+        "user": ME,
+        "guilds": [{"id": "100", "name": "Mock Guild"}],
+        "private_channels": [],
+    },
+}
+GUILD_CREATE = {
+    "op": 0, "t": "GUILD_CREATE", "s": 2,
+    "d": {"id": "100", "name": "Mock Guild", "icon": "iconhash", "channels": CHANNELS},
+}
+MESSAGE_CREATE = {
+    "op": 0, "t": "MESSAGE_CREATE", "s": 3,
+    "d": MESSAGES[0],
+}
+
+
+def ws_frame(opcode, payload):
+    data = payload.encode() if isinstance(payload, str) else payload
+    head = bytes([0x80 | opcode])
+    n = len(data)
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += bytes([126]) + struct.pack(">H", n)
+    else:
+        head += bytes([127]) + struct.pack(">Q", n)
+    return head + data
+
+
+def ws_read_frame(rfile):
+    b = rfile.read(2)
+    if len(b) < 2:
+        return None, None
+    opcode = b[0] & 0x0F
+    masked = bool(b[1] & 0x80)
+    n = b[1] & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", rfile.read(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", rfile.read(8))[0]
+    key = rfile.read(4) if masked else b"\0\0\0\0"
+    data = rfile.read(n) if n else b""
+    if masked:
+        data = bytes(c ^ key[i & 3] for i, c in enumerate(data))
+    return opcode, data
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("mock: %s %s\n" % (self.command, self.path))
+
+    def send_chunked(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        # deliberate split: header line and payload in separate writes
+        for start in range(0, len(body), 7):
+            piece = body[start:start + 7]
+            self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+
+    def do_GET(self):
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            self.websocket()
+            return
+        path = self.path.split("?")[0]
+        routes = {
+            "/api/v10/users/@me": ME,
+            "/api/v10/users/@me/guilds": GUILDS,
+            "/api/v10/guilds/100/channels": CHANNELS,
+            "/api/v10/channels/200/messages": MESSAGES,
+            "/api/v10/users/@me/channels": DMS,
+        }
+        # The client is pointed at us with CLAYCORD_CDN_BASE, so avatar and
+        # icon URLs land here: /avatars/<id>/<hash>.png?size=64 and
+        # /icons/<id>/<hash>.png?size=64.
+        if path.startswith("/avatars/") or path.startswith("/icons/") or \
+                path.startswith("/emojis/"):
+            if path.startswith("/icons/"):
+                body = ICON_PNG
+            elif path.startswith("/emojis/"):
+                body = EMOJI_PNG
+            else:
+                body = AVATAR_PNG
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path in routes:
+            self.send_chunked(200, routes[path])
+        elif path == "/api/v10/gateway":
+            # Discord really answers with a bare host and no path; the client
+            # has to turn that into "wss://host/?v=10&encoding=json" or the
+            # query ends up inside the hostname.
+            self.send_chunked(200, {"url": "wss://localhost:%d" % PORT[0]})
+        elif path == "/api/v10/experiments":
+            self.send_chunked(200, {"fingerprint": "mockfingerprint"})
+        else:
+            self.send_chunked(404, {"message": "404: Not Found", "code": 0})
+
+    def websocket(self):
+        """101 + HELLO in ONE write, so the client has to keep the bytes that
+        follow the handshake (Discord sends HELLO straight away too)."""
+        # Discord's gateway is "wss://gateway.discord.gg" plus a query; if the
+        # client drops or mangles that query the request line arrives as "/".
+        sys.stderr.write("mock: ws upgrade path=%s host=%s\n"
+                         % (self.path, self.headers.get("Host", "")))
+        if "encoding=json" not in self.path:
+            sys.stderr.write("mock: ws upgrade WITHOUT the gateway query\n")
+            self.send_chunked(400, {"message": "missing gateway query"})
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        accept = base64.b64encode(
+            hashlib.sha1((key + GUID).encode()).digest()).decode()
+        head = ("HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode()
+        hello = ws_frame(0x1, json.dumps({"op": 10, "d": {"heartbeat_interval": 45000}}))
+        self.connection.sendall(head + hello)
+        sys.stderr.write("mock: ws upgrade\n")
+
+        self.close_connection = True
+        while True:
+            opcode, data = ws_read_frame(self.rfile)
+            if opcode is None or opcode == 0x8:
+                return
+            if opcode == 0x1:
+                try:
+                    msg = json.loads(data.decode())
+                except Exception:
+                    continue
+                op = msg.get("op")
+                if op == 2:  # IDENTIFY
+                    sys.stderr.write("mock: ws identify\n")
+                    self.connection.sendall(ws_frame(0x1, json.dumps(READY)))
+                    self.connection.sendall(ws_frame(0x1, json.dumps(GUILD_CREATE)))
+                    for m in MESSAGES:
+                        ev = {"op": 0, "t": "MESSAGE_CREATE", "s": 4, "d": m}
+                        self.connection.sendall(ws_frame(0x1, json.dumps(ev)))
+                elif op == 1:  # heartbeat
+                    self.connection.sendall(ws_frame(0x1, json.dumps({"op": 11, "d": None})))
+            elif opcode == 0x9:  # ping
+                self.connection.sendall(ws_frame(0xA, data))
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.send_chunked(404, {"message": "404: Not Found", "code": 0})
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--cert", required=True)
+    ap.add_argument("--key", required=True)
+    args = ap.parse_args()
+    port = args.port
+    PORT[0] = port
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(args.cert, args.key)
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    print("mock discord api on https://localhost:%d" % port, flush=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

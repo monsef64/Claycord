@@ -18,14 +18,40 @@
 #include <stddef.h>
 #include "config.h"
 
+#define MAX_REACTIONS 4
+
+/* One reaction on a message. `emoji` is the unicode emoji when `emoji_id` is
+ * empty (custom emoji live on the CDN by id), `count` is what Discord last
+ * told us, `me` whether the logged-in user reacted. */
+typedef struct {
+    char emoji[32];
+    char emoji_id[24];
+    int count;
+    bool me;
+} Reaction;
+
 typedef struct {
     char id[32];
     char content[CONTENT_MAX];
     char author_id[32];
     char author_name[USERNAME_MAX];
+    /* Avatar *hash* as Discord sent it (empty when the user has none). The URL
+     * is built from it when the row is drawn, so the model stays URL-free. */
+    char author_avatar[128];
     char timestamp[64];
     bool is_self;
     bool bot;
+
+    /* A reply: Discord includes the message being answered as
+     * "referenced_message" on MESSAGE_CREATE and in the REST history. We keep
+     * only enough of it to show the "author: snippet" line above the message -
+     * the full parent is usually already in the list. */
+    bool has_reply;
+    char reply_author[USERNAME_MAX];
+    char reply_content[128];
+
+    Reaction reactions[MAX_REACTIONS];
+    int reaction_count;
 } Message;
 
 typedef struct {
@@ -51,6 +77,7 @@ typedef struct {
 typedef struct {
     char id[32];
     char name[USERNAME_MAX];
+    char icon[128];   /* icon hash, empty when the guild has none */
     bool is_dm;
     ChannelList channels;
 } Guild;
@@ -95,6 +122,9 @@ void state_clear(void); /* wipe guilds/channels/messages (logout) */
  * state_* call. Prefer state_add_channel()/state_add_message(), which take ids
  * and do the lookup themselves under the same lock acquisition. */
 Guild *state_add_guild(const char *id, const char *name, bool is_dm);
+
+/* Record a guild's icon hash (from GUILD_CREATE or the guild list). */
+void state_set_guild_icon(const char *guild_id, const char *icon);
 Channel *state_add_channel(const char *guild_id, const char *id,
                            const char *name, int type, const char *topic);
 void state_add_message(const char *channel_id, const Message *m);
@@ -118,19 +148,40 @@ void state_for_each_message(StateMessageFn fn, void *userdata);
 
 size_t state_guild_count(void);
 size_t state_selected_message_count(void);
+
+/* Bumped by every change to the model. The frame loop compares it to decide
+ * whether the window has anything new to draw. */
+unsigned long state_version(void);
+
+/* Apply one reaction add/remove to a message we already hold: create the
+ * entry if this emoji is new, then move its count. Missing messages (an event
+ * for a channel we have not loaded) are ignored. */
+void state_update_reaction(const char *channel_id, const char *message_id,
+                           const char *emoji, const char *emoji_id, int delta,
+                           bool me);
 size_t state_selected_channel_count(void);
 int    state_selected_guild(void);
 int    state_selected_channel(void);
 
 /* Copy the selected guild / channel text out. Always NUL-terminated. */
 void state_selected_guild_name(char *out, size_t out_sz);
+/* Id of the selected guild ("" when nothing is selected). */
+void state_selected_guild_id(char *out, size_t out_sz);
 void state_selected_channel_info(char *name, size_t name_sz,
                                  char *topic, size_t topic_sz);
 void state_selected_channel_name(char *out, size_t out_sz);
+
+/* Discord channel type of the selection (1 = DM, 3 = group DM, 0 = text). */
+int  state_selected_channel_type(void);
 void state_selected_channel_id(char *out, size_t out_sz);
 
 /* Selection changes (called by the UI on click). */
 void state_select_guild(int index);
+
+/* Select the direct-messages pseudo-guild if there is one, so the client opens
+ * on DMs after login instead of on the first server. Returns false when the
+ * user has no DMs (the current selection is then left alone). */
+bool state_select_dm(void);
 void state_select_channel(int index);
 
 /* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).

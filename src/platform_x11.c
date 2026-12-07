@@ -1,27 +1,39 @@
 /*
  * platform_x11.c - the windowed platform: plain Xlib, nothing else.
  *
- * This replaces both raylib (whose software rasteriser used to drive the
- * window) and its RGFW backend. The window owns a malloc'd/XImage framebuffer
- * that Nuklear's raw framebuffer backend writes into; each finished frame is
- * blitted with a single XPutImage. No OpenGL context, no XRender, no XShm, no
- * SDL/GLFW: just libX11.
+ * The UI draws into an RGBA buffer this file owns; each finished frame is
+ * The window presents through OpenGL/GLX when the server has it: the whole
+ * frame is composited on the CPU (that is where the glyph atlas and the text
+ * run) and then handed to the GPU as one texture upload. Without GL - a bare
+ * Xvfb, an old server - it falls back to converting the pixels to the
+ * server's TrueColor layout and pushing them with a single XPutImage, which
+ * costs a full-frame conversion and a megabyte-scale copy through the X
+ * socket every frame. No XRender, no XShm, no SDL/GLFW.
  *
- * Key handling goes through an X input method when one is available (so
- * dead keys and non-US layouts produce the right characters) and falls back to
- * XLookupString, which is enough for ASCII tokens and passwords.
+ * Key handling goes through an X input method when one is available, so dead
+ * keys, compose sequences and non-US layouts produce the right UTF-8, and
+ * falls back to XLookupString.
  */
 #include "platform.h"
+#include "pixfmt.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef CLAYCORD_OPENGL
+#include <GL/gl.h>
+#include <GL/glx.h>
+#endif
 
 /* CLAYCORD_TRACE=1 prints one line per startup step and per first frame; used
  * by CI to localise a crash on a machine we cannot debug interactively. */
@@ -35,72 +47,123 @@ typedef struct {
     Display *dpy;
     Window win;
     GC gc;
-    XImage *img;
-    unsigned char *fb_mem;   /* the pixels XPutImage reads; owned by us */
+    XImage *img;             /* wraps img_mem, in the server's pixel layout */
+    unsigned char *img_mem;
+    unsigned char *rgba;     /* what the UI draws into */
     int screen;
     Atom wm_delete;
+    PixelLayout pl;
+    int bytes_pp;
 
     XIM im;
     XIC ic;
 
     bool have_selection;
     char selection[8192];
+
+    /* Drag and drop (XDND): the source window of the drag in progress and the
+     * files it handed over, waiting for the UI to pick them up. */
+    Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop,
+         xdnd_finished, xdnd_selection, xdnd_type_list, xdnd_action_copy,
+         xdnd_drop_prop, xdnd_leave;
+    Window xdnd_source;
+    Window drop_owner;
+    bool drop_active;   /* a drag is over the window right now */
+    char drops[8][512];
+    int drop_head, drop_tail;
+
+#ifdef CLAYCORD_OPENGL
+    GLXContext gl_ctx;
+    GLuint gl_tex;
+    int gl_w, gl_h;
+    bool gl_ok;          /* context current on this window */
+    const char *gl_renderer;
+#endif
 } X11;
 
-/* Bit-tricks so any TrueColor visual (16, 24 or 32 bits) works with rawfb. */
-static unsigned mask_shift(unsigned long mask) {
-    unsigned s = 0;
-    if (!mask) return 0;
-    while (!(mask & 1u)) { mask >>= 1; s++; }
-    return s;
+#ifdef CLAYCORD_OPENGL
+/* Defined further down, next to the present path they belong to; platform_open()
+ * needs the first of them before the window is mapped. */
+static bool gl_start(Platform *p, X11 *x);
+static void gl_stop(X11 *x);
+static bool gl_present(Platform *p, X11 *x);
+#endif
+
+static bool visual_is_truecolor(Visual *vis, int depth) {
+    if (vis->class != TrueColor) return false;
+    if (!vis->red_mask || !vis->green_mask || !vis->blue_mask) return false;
+    return depth >= 15;
 }
 
-static unsigned mask_loss(unsigned long mask) {
-    unsigned c = 0;
-    if (!mask) return 8;
-    while (mask & 1u) { c++; mask >>= 1; }
-    return 8 - c;
-}
-
-static struct rawfb_pl pl_from_visual(Visual *vis) {
-    struct rawfb_pl pl;
-    memset(&pl, 0, sizeof pl);
-    pl.bytesPerPixel = 4;
-    pl.rshift = (unsigned char)mask_shift(vis->red_mask);
-    pl.gshift = (unsigned char)mask_shift(vis->green_mask);
-    pl.bshift = (unsigned char)mask_shift(vis->blue_mask);
-    pl.ashift = 24;
-    pl.rloss = (unsigned char)mask_loss(vis->red_mask);
-    pl.gloss = (unsigned char)mask_loss(vis->green_mask);
-    pl.bloss = (unsigned char)mask_loss(vis->blue_mask);
-    pl.aloss = 8;
-    return pl;
-}
-
-/* (Re)create the framebuffer and the XImage that wraps it.
- *
- * XCreateImage() does NOT allocate pixels when it is handed a NULL data
- * pointer - it stores the NULL and leaves the first draw to crash. So the
- * buffer is allocated here, handed to Xlib, and owned by this file: X is told
- * not to free it (data is cleared before XDestroyImage) and it is released
- * with free(). */
 static void destroy_image(X11 *x) {
     if (x->img) {
         x->img->data = NULL;
         XDestroyImage(x->img);
         x->img = NULL;
     }
-    free(x->fb_mem);
-    x->fb_mem = NULL;
+    free(x->img_mem);
+    x->img_mem = NULL;
+    free(x->rgba);
+    x->rgba = NULL;
 }
 
+/* The pixel buffer the UI draws into, and the size the Platform reports. */
+static bool alloc_framebuffer(Platform *p, X11 *x, int w, int h) {
+    if (x->rgba && p->width == w && p->height == h) return true;
+
+    /* A resize must not flash black. The new buffer starts as a copy of the
+     * old picture (clipped to the overlap, the rest filled with the app
+     * background), so even the frame between the resize and the next paint
+     * shows a plausible window instead of a void. */
+    unsigned char *fresh = calloc((size_t)w * (size_t)h * 4u, 1);
+    if (!fresh) {
+        fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
+        return false;
+    }
+    if (x->rgba && p->width > 0 && p->height > 0) {
+        int cw = p->width < w ? p->width : w;
+        int ch = p->height < h ? p->height : h;
+        for (int y = 0; y < ch; y++)
+            memcpy(fresh + (size_t)y * (size_t)w * 4u,
+                   x->rgba + (size_t)y * (size_t)p->width * 4u,
+                   (size_t)cw * 4u);
+    }
+    free(x->rgba);
+    x->rgba = fresh;
+    p->pixels = x->rgba;
+    p->width = w;
+    p->height = h;
+    p->pitch = w * 4;
+    return true;
+}
+
+/* (Re)create the framebuffer and the XImage that wraps it. XCreateImage()
+ * stores the data pointer it is given and does not copy, so the buffer is
+ * allocated here and released here. */
 static bool make_image(Platform *p, X11 *x, int w, int h) {
-    destroy_image(x);
+    if (x->img) {
+        x->img->data = NULL;
+        XDestroyImage(x->img);
+        x->img = NULL;
+    }
+    free(x->img_mem);
+    x->img_mem = NULL;
 
     Visual *vis = DefaultVisual(x->dpy, x->screen);
     int depth = DefaultDepth(x->dpy, x->screen);
 
-    /* XPutImage wants a row stride that is a multiple of the bitmap pad (32). */
+    if (!visual_is_truecolor(vis, depth)) {
+        fprintf(stderr,
+                "claycord: this X server's default visual is not TrueColor "
+                "(class %d, depth %d, masks %lx/%lx/%lx).\n"
+                "          Claycord needs a 15/16/24/30-bit TrueColor visual; run it "
+                "on a normal desktop session\n"
+                "          or point DISPLAY at one (Xvfb -screen 0 WxHx24 also "
+                "works).\n",
+                vis->class, depth, vis->red_mask, vis->green_mask, vis->blue_mask);
+        return false;
+    }
+
     int bits_pp = (depth <= 16) ? 16 : 32;
     int bytes_pp = bits_pp / 8;
     int pitch = ((w * bits_pp + 31) / 32) * 4;
@@ -108,6 +171,10 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
     unsigned char *mem = calloc((size_t)pitch * (size_t)h, 1);
     if (!mem) {
         fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
+        return false;
+    }
+    if (!alloc_framebuffer(p, x, w, h)) {
+        free(mem);
         return false;
     }
 
@@ -119,13 +186,10 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
     }
 
     trace("framebuffer allocated");
-    x->fb_mem = mem;
-    p->pixels = mem;
-    p->width = w;
-    p->height = h;
-    p->pitch = pitch;
-    p->pl = pl_from_visual(vis);
-    p->pl.bytesPerPixel = (unsigned char)bytes_pp;
+    x->img_mem = mem;
+    x->bytes_pp = bytes_pp;
+    pixfmt_pl_from_masks(&x->pl, vis->red_mask, vis->green_mask, vis->blue_mask,
+                         (unsigned)bytes_pp);
     return true;
 }
 
@@ -135,46 +199,44 @@ static Atom intern(Display *dpy, const char *name) {
 
 /* ---- keyboard ------------------------------------------------------------ */
 
-static void feed_key_sym(Platform *p, X11 *x, struct nk_context *ctx, KeySym ks, int down) {
-    (void)p;
-    (void)x;
-    enum nk_keys key = NK_KEY_NONE;
+/* Map an X keysym to one of our named keys, or 0. */
+static int key_from_keysym(KeySym ks) {
     switch (ks) {
-        case XK_Shift_L: case XK_Shift_R:       key = NK_KEY_SHIFT; break;
-        case XK_Control_L: case XK_Control_R:   key = NK_KEY_CTRL; break;
-        case XK_Alt_L: case XK_Alt_R:           key = NK_KEY_ALT; break;
-        case XK_Return: case XK_KP_Enter:       key = NK_KEY_ENTER; break;
-        case XK_Tab: case XK_ISO_Left_Tab:      key = NK_KEY_TAB; break;
-        case XK_BackSpace:                      key = NK_KEY_BACKSPACE; break;
-        case XK_Delete:                         key = NK_KEY_DEL; break;
-        case XK_Left:                           key = NK_KEY_LEFT; break;
-        case XK_Right:                          key = NK_KEY_RIGHT; break;
-        case XK_Up:                             key = NK_KEY_UP; break;
-        case XK_Down:                           key = NK_KEY_DOWN; break;
-        case XK_Home:                           key = NK_KEY_TEXT_LINE_START; break;
-        case XK_End:                            key = NK_KEY_TEXT_LINE_END; break;
-        case XK_a:                              key = NK_KEY_TEXT_SELECT_ALL; break;
-        case XK_c:                              key = NK_KEY_COPY; break;
-        case XK_v:                              key = NK_KEY_PASTE; break;
-        case XK_x:                              key = NK_KEY_CUT; break;
-        case XK_z:                              key = NK_KEY_TEXT_UNDO; break;
-        case XK_y:                              key = NK_KEY_TEXT_REDO; break;
-        default: break;
+        case XK_Left:   return PK_LEFT;
+        case XK_Right:  return PK_RIGHT;
+        case XK_Up:     return PK_UP;
+        case XK_Down:   return PK_DOWN;
+        case XK_Home:   return PK_HOME;
+        case XK_End:    return PK_END;
+        case XK_Page_Up:   return PK_PAGEUP;
+        case XK_Page_Down: return PK_PAGEDOWN;
+        case XK_BackSpace: return PK_BACKSPACE;
+        case XK_Delete:    return PK_DELETE;
+        case XK_Return:
+        case XK_KP_Enter:  return PK_ENTER;
+        case XK_Tab:
+        case XK_ISO_Left_Tab: return PK_TAB;
+        case XK_Escape:    return PK_ESCAPE;
+        case XK_Shift_L:
+        case XK_Shift_R:   return PK_SHIFT;
+        case XK_Control_L:
+        case XK_Control_R: return PK_CTRL;
+        case XK_Alt_L:
+        case XK_Alt_R:     return PK_ALT;
+        default: return 0;
     }
-    if (key == NK_KEY_NONE) return;
-
-    /* The a/c/v/x/z/y shortcuts only mean something with Ctrl held; without it
-     * they are ordinary letters and must reach the text queue instead. */
-    switch (key) {
-        case NK_KEY_TEXT_SELECT_ALL: case NK_KEY_COPY: case NK_KEY_CUT:
-        case NK_KEY_PASTE: case NK_KEY_TEXT_UNDO: case NK_KEY_TEXT_REDO:
-            return; /* handled by key_press() once the modifier state is known */
-        default: break;
-    }
-    nk_input_key(ctx, key, down ? nk_true : nk_false);
 }
 
-static void handle_key_press(Platform *p, X11 *x, struct nk_context *ctx, XKeyEvent *ke) {
+static void sync_modifiers(Platform *p, unsigned state) {
+    p->shift = (state & ShiftMask) != 0;
+    p->ctrl = (state & ControlMask) != 0;
+    p->alt = (state & Mod1Mask) != 0;
+    p->key_down[PK_SHIFT] = p->shift;
+    p->key_down[PK_CTRL] = p->ctrl;
+    p->key_down[PK_ALT] = p->alt;
+}
+
+static void handle_key_press(Platform *p, X11 *x, XKeyEvent *ke) {
     KeySym ks = NoSymbol;
     char buf[64];
     int n = 0;
@@ -188,40 +250,46 @@ static void handle_key_press(Platform *p, X11 *x, struct nk_context *ctx, XKeyEv
         ks = ks2;
         status = n > 0 ? XLookupChars : XLookupKeySym;
     }
-    buf[n > 0 ? n : 0] = '\0';
+    if (n < 0) n = 0;
+    buf[n] = '\0';
+    sync_modifiers(p, ke->state);
 
-    bool ctrl = (ke->state & ControlMask) != 0;
-    bool shift = (ke->state & ShiftMask) != 0;
-    (void)shift;
-
-    feed_key_sym(p, x, ctx, ks, 1);
-
-    if (ctrl) {
-        switch (ks) {
-            case XK_a: nk_input_key(ctx, NK_KEY_TEXT_SELECT_ALL, nk_true); return;
-            case XK_c: nk_input_key(ctx, NK_KEY_COPY, nk_true); return;
-            case XK_v: nk_input_key(ctx, NK_KEY_PASTE, nk_true); return;
-            case XK_x: nk_input_key(ctx, NK_KEY_CUT, nk_true); return;
-            case XK_z: nk_input_key(ctx, NK_KEY_TEXT_UNDO, nk_true); return;
-            case XK_y: nk_input_key(ctx, NK_KEY_TEXT_REDO, nk_true); return;
-            default: break;
-        }
+    int key = key_from_keysym(ks);
+    if (key) {
+        if (!p->key_down[key]) p->key_pressed[key] = true;
+        p->key_down[key] = true;
+        if (!p->ctrl && !p->alt) return; /* modifiers/specials: no text */
+        if (!p->ctrl) return;
     }
+
+    /* Ctrl+<letter> shortcuts still need to be visible to the UI. */
+    if (key == 0 && ks >= 0x20 && ks < 0x7f) {
+        int ch = tolower((int)ks);
+        if (!p->key_down[ch]) p->key_pressed[ch] = true;
+        p->key_down[ch] = true;
+    }
+
+    if (p->ctrl || p->alt) return; /* a shortcut, not a character */
 
     if (status == XLookupChars || status == XLookupBoth || (!x->ic && n > 0)) {
-        for (int i = 0; i < n;) {
-            nk_rune rune = 0;
-            int len = nk_utf_decode(buf + i, &rune, n - i);
-            if (len <= 0) break;
-            nk_input_unicode(ctx, rune);
-            i += len;
-        }
+        /* Append the UTF-8 as-is: the font layer decodes and shapes it. */
+        for (int i = 0; i < n && p->text_len < PL_TEXT_MAX - 1; i++)
+            p->text[p->text_len++] = buf[i];
+        p->text[p->text_len] = '\0';
     }
+}
+
+static void handle_key_release(Platform *p, XKeyEvent *ke) {
+    KeySym ks = XLookupKeysym(ke, 0);
+    sync_modifiers(p, ke->state);
+    int key = key_from_keysym(ks);
+    if (key) p->key_down[key] = false;
+    if (ks >= 0x20 && ks < 0x7f) p->key_down[tolower((int)ks)] = false;
 }
 
 /* ---- clipboard ----------------------------------------------------------- */
 
-static bool read_selection(Platform *p, X11 *x, Atom prop, char *out, size_t out_sz) {
+static bool read_selection(X11 *x, Atom prop, char *out, size_t out_sz) {
     Atom type = None;
     int format = 0;
     unsigned long nitems = 0, after = 0;
@@ -240,7 +308,6 @@ static bool read_selection(Platform *p, X11 *x, Atom prop, char *out, size_t out
     memcpy(out, data, n);
     out[n] = '\0';
     XFree(data);
-    (void)p;
     return n > 0;
 }
 
@@ -261,7 +328,7 @@ static bool clipboard_get(Platform *p, char *out, size_t out_sz) {
         XEvent ev;
         if (XCheckTypedWindowEvent(x->dpy, x->win, SelectionNotify, &ev)) {
             if (ev.xselection.property == (Atom)None) return false;
-            bool ok = read_selection(p, x, ev.xselection.property, out, out_sz);
+            bool ok = read_selection(x, ev.xselection.property, out, out_sz);
             XDeleteProperty(x->dpy, x->win, ev.xselection.property);
             return ok;
         }
@@ -283,8 +350,7 @@ static bool clipboard_set(Platform *p, const char *text, size_t len) {
     return XGetSelectionOwner(x->dpy, intern(x->dpy, "CLIPBOARD")) == x->win;
 }
 
-/* Answer a clipboard request from another client with the text we own. */
-static void serve_selection(Platform *p, X11 *x, XSelectionRequestEvent *req) {
+static void serve_selection(X11 *x, XSelectionRequestEvent *req) {
     XSelectionEvent reply;
     memset(&reply, 0, sizeof reply);
     reply.type = SelectionNotify;
@@ -308,7 +374,6 @@ static void serve_selection(Platform *p, X11 *x, XSelectionRequestEvent *req) {
     }
     XSendEvent(x->dpy, req->requestor, False, 0, (XEvent *)&reply);
     XFlush(x->dpy);
-    (void)p;
 }
 
 /* ---- platform API -------------------------------------------------------- */
@@ -337,6 +402,12 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof swa);
     swa.background_pixel = BlackPixel(x->dpy, x->screen);
+    /* NorthWest gravity: on resize the server moves the pixels that are
+     * already in the window instead of clearing the whole thing to the
+     * background. Without this every resize frame is black until our next
+     * paint arrives, which is exactly the flicker you see while dragging a
+     * window edge. */
+    swa.bit_gravity = NorthWestGravity;
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask |
                      KeyReleaseMask | ButtonPressMask | ButtonReleaseMask |
                      PointerMotionMask | EnterWindowMask | LeaveWindowMask |
@@ -344,7 +415,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
 
     x->win = XCreateWindow(x->dpy, root, 0, 0, (unsigned)width, (unsigned)height, 0,
                            (int)depth, InputOutput, vis,
-                           CWBackPixel | CWEventMask, &swa);
+                           CWBackPixel | CWBitGravity | CWEventMask, &swa);
     if (!x->win) {
         fprintf(stderr, "claycord: XCreateWindow failed\n");
         XCloseDisplay(x->dpy);
@@ -358,6 +429,25 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     XSetWMProtocols(x->dpy, x->win, &x->wm_delete, 1);
 
     x->gc = XCreateGC(x->dpy, x->win, 0, NULL);
+
+    /* Announce that this window takes drops, so a file manager will offer
+     * them. Version 5 is what every current toolkit speaks. */
+    x->xdnd_aware = intern(x->dpy, "XdndAware");
+    x->xdnd_enter = intern(x->dpy, "XdndEnter");
+    x->xdnd_position = intern(x->dpy, "XdndPosition");
+    x->xdnd_status = intern(x->dpy, "XdndStatus");
+    x->xdnd_drop = intern(x->dpy, "XdndDrop");
+    x->xdnd_finished = intern(x->dpy, "XdndFinished");
+    x->xdnd_selection = intern(x->dpy, "XdndSelection");
+    x->xdnd_type_list = intern(x->dpy, "text/uri-list");
+    x->xdnd_action_copy = intern(x->dpy, "XdndActionCopy");
+    x->xdnd_drop_prop = intern(x->dpy, "CLAYCORD_DROP");
+    x->xdnd_leave = intern(x->dpy, "XdndLeave");
+    {
+        Atom version = 5;
+        XChangeProperty(x->dpy, x->win, x->xdnd_aware, XA_ATOM, 32,
+                        PropModeReplace, (unsigned char *)&version, 1);
+    }
 
     /* Input method: needed for anything beyond plain ASCII. Failure is fine. */
     XSetLocaleModifiers("");
@@ -376,22 +466,230 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     p->headless = false;
     p->focused = true;
 
-    if (!make_image(p, x, width, height)) {
+    bool gl = false;
+#ifdef CLAYCORD_OPENGL
+    /* The window has to exist before a GLX context can be made current on it,
+     * so this happens here rather than before XCreateWindow. */
+    gl = gl_start(p, x);
+    if (!gl) trace("OpenGL unavailable");
+#else
+    trace("built without OpenGL");
+#endif
+
+    if (gl) {
+        if (!alloc_framebuffer(p, x, width, height)) {
+            platform_shutdown(p);
+            return false;
+        }
+        trace("OpenGL framebuffer allocated");
+    } else if (!make_image(p, x, width, height)) {
         fprintf(stderr, "claycord: could not create the framebuffer image\n");
         platform_shutdown(p);
         return false;
     }
 
-    trace("framebuffer image created");
+    trace("framebuffer ready");
     XMapWindow(x->dpy, x->win);
     XFlush(x->dpy);
     trace("window mapped");
     return true;
 }
 
-bool platform_poll(Platform *p, struct nk_context *ctx) {
+/* Resize whichever present path is in use. */
+static bool fb_resize(Platform *p, X11 *x, int w, int h) {
+#ifdef CLAYCORD_OPENGL
+    if (x->gl_ok) return alloc_framebuffer(p, x, w, h);
+#endif
+    return make_image(p, x, w, h);
+}
+
+/* ---- drag and drop (XDND) ------------------------------------------------
+ * A file manager asks the window whether it takes drops (the XdndAware
+ * property), sends XdndPosition while the pointer is over it and XdndDrop when
+ * the button is released. The payload arrives as text/uri-list through the
+ * XdndSelection, which is a normal X selection conversion, so it is read in the
+ * SelectionNotify that follows. Paths are queued; the UI drains the queue once
+ * per frame with platform_take_drop(). */
+
+static void xdnd_status(X11 *x, Window source, bool accept) {
+    XEvent reply;
+    memset(&reply, 0, sizeof reply);
+    reply.xclient.type = ClientMessage;
+    reply.xclient.window = source;
+    reply.xclient.message_type = x->xdnd_status;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long)x->win;
+    reply.xclient.data.l[1] = accept ? 1 : 0;
+    reply.xclient.data.l[4] = accept ? (long)x->xdnd_action_copy : 0;
+    XSendEvent(x->dpy, source, False, NoEventMask, &reply);
+    XFlush(x->dpy);
+}
+
+static void xdnd_finished(X11 *x, bool ok) {
+    if (!x->drop_owner) return;
+    XEvent reply;
+    memset(&reply, 0, sizeof reply);
+    reply.xclient.type = ClientMessage;
+    reply.xclient.window = x->drop_owner;
+    reply.xclient.message_type = x->xdnd_finished;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long)x->win;
+    reply.xclient.data.l[1] = ok ? 1 : 0;
+    reply.xclient.data.l[2] = ok ? (long)x->xdnd_action_copy : 0;
+    XSendEvent(x->dpy, x->drop_owner, False, NoEventMask, &reply);
+    XFlush(x->dpy);
+    x->drop_owner = 0;
+}
+
+static void drop_push(X11 *x, const char *uri_list) {
+    const char *p = uri_list;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
+        if (len > 7 && strncmp(p, "file://", 7) == 0) {
+            const char *path = p + 7;
+            size_t plen = len - 7;
+            if (plen > 9 && strncmp(path, "localhost/", 10) == 0) {
+                path += 9;
+                plen -= 9;
+            }
+            int next = (x->drop_tail + 1) % 8;
+            if (next != x->drop_head) {
+                char *out = x->drops[x->drop_tail];
+                size_t o = 0;
+                for (size_t i = 0; i < plen && o + 1 < 512; i++) {
+                    if (path[i] == '%' && i + 2 < plen) {
+                        char hex[3] = {path[i + 1], path[i + 2], 0};
+                        char *end = NULL;
+                        long v = strtol(hex, &end, 16);
+                        if (end && *end == 0) {
+                            out[o++] = (char)v;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    out[o++] = path[i];
+                }
+                out[o] = '\0';
+                if (o > 0) x->drop_tail = next;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
+    if (ev->message_type == x->xdnd_enter) {
+        x->xdnd_source = (Window)ev->data.l[0];
+        x->drop_active = true;
+        /* data.l[1] is the version in the high byte; only version 3+ sends
+         * the list in l[2..4], which we do not need - we ask for the URI list
+         * directly on drop. */
+    } else if (ev->message_type == x->xdnd_position) {
+        Window source = (Window)ev->data.l[0];
+        x->drop_active = true;
+        xdnd_status(x, source, true);
+    } else if (ev->message_type == x->xdnd_leave) {
+        /* The pointer left (or the drag was cancelled): withdraw the hint. */
+        x->drop_active = false;
+        x->xdnd_source = 0;
+    } else if (ev->message_type == x->xdnd_drop) {
+        Window source = (Window)ev->data.l[0];
+        x->drop_owner = source;
+        x->drop_active = false;
+        XConvertSelection(x->dpy, x->xdnd_selection, x->xdnd_type_list,
+                          x->xdnd_drop_prop, x->win, CurrentTime);
+    } else if (ev->message_type == x->xdnd_finished) {
+        /* Not for us: we are the target. */
+    }
+}
+
+static void xdnd_selection_notify(X11 *x, XSelectionEvent *ev) {
+    if (ev->property != x->xdnd_drop_prop) return;
+    if (ev->property == None) {
+        xdnd_finished(x, false);
+        return;
+    }
+    Atom type = None;
+    int format = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(x->dpy, x->win, x->xdnd_drop_prop, 0, 65536, True,
+                           AnyPropertyType, &type, &format, &n, &after,
+                           &data) == Success &&
+        data) {
+        drop_push(x, (const char *)data);
+        XFree(data);
+    }
+    xdnd_finished(x, true);
+}
+
+/* ---- file dialog --------------------------------------------------------- */
+
+bool platform_drop_active(Platform *p) {
+    X11 *x = p ? p->impl : NULL;
+    return x && x->drop_active;
+}
+
+int platform_pick_files(Platform *p, char (*out)[512], int max) {
+    X11 *x = p ? p->impl : NULL;
+    if (!x || !out || max <= 0) return 0;
+
+    /* CLAYCORD_FILE_DIALOG lets a test (or a user without zenity) supply the
+     * command; it must print one path per line on stdout. */
+    const char *custom = getenv("CLAYCORD_FILE_DIALOG");
+    const char *cmd = custom && custom[0]
+                          ? custom
+                          : "zenity --file-selection --multiple --separator='\\n' "
+                            "2>/dev/null";
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+
+    int n = 0;
+    char line[512];
+    while (n < max && fgets(line, sizeof line, fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (len == 0) continue;
+        snprintf(out[n], 512, "%s", line);
+        n++;
+    }
+    int status = pclose(fp);
+    if (n == 0) {
+        if (status == 0)
+            fprintf(stderr, "claycord: the file dialog returned nothing\\n");
+        else if (!custom)
+            fprintf(stderr, "claycord: no file dialog (install zenity or set "
+                            "CLAYCORD_FILE_DIALOG)\\n");
+        return 0;
+    }
+    return n;
+}
+
+bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
+    X11 *x = p ? p->impl : NULL;
+    if (!x || !out || out_sz == 0) return false;
+    if (x->drop_head == x->drop_tail) return false;
+    snprintf(out, out_sz, "%s", x->drops[x->drop_head]);
+    x->drop_head = (x->drop_head + 1) % 8;
+    return true;
+}
+
+bool platform_poll(Platform *p) {
     X11 *x = p->impl;
     if (!x) return false;
+
+    /* Per-frame input, cleared before this frame's events are read. */
+    p->mouse_pressed = false;
+    p->mouse_released = false;
+    p->wheel = 0.0f;
+    p->text_len = 0;
+    p->text[0] = '\0';
+    memset(p->key_pressed, 0, sizeof p->key_pressed);
+    p->resized = false;
 
     while (XPending(x->dpy)) {
         XEvent ev;
@@ -404,51 +702,67 @@ bool platform_poll(Platform *p, struct nk_context *ctx) {
                 break; /* the whole window is repainted every frame */
 
             case ClientMessage:
-                if ((Atom)ev.xclient.data.l[0] == x->wm_delete) p->quit = true;
+                if (ev.xclient.message_type == x->xdnd_enter ||
+                    ev.xclient.message_type == x->xdnd_position ||
+                    ev.xclient.message_type == x->xdnd_drop ||
+                    ev.xclient.message_type == x->xdnd_finished) {
+                    xdnd_client_message(x, &ev.xclient);
+                } else if ((Atom)ev.xclient.data.l[0] == x->wm_delete) {
+                    p->quit = true;
+                }
+                break;
+
+            case SelectionNotify:
+                xdnd_selection_notify(x, &ev.xselection);
                 break;
 
             case ConfigureNotify: {
                 int nw = ev.xconfigure.width;
                 int nh = ev.xconfigure.height;
                 if (nw != p->width || nh != p->height) {
-                    if (make_image(p, x, nw, nh)) {
-                        p->resized = true;
-                        nk_set_display_size(ctx, (float)nw, (float)nh);
-                    }
+                    if (fb_resize(p, x, nw, nh)) p->resized = true;
                 }
             } break;
 
             case KeyPress:
-                handle_key_press(p, x, ctx, &ev.xkey);
+                handle_key_press(p, x, &ev.xkey);
                 break;
 
-            case KeyRelease: {
-                KeySym ks = XLookupKeysym(&ev.xkey, 0);
-                feed_key_sym(p, x, ctx, ks, 0);
-            } break;
+            case KeyRelease:
+                handle_key_release(p, &ev.xkey);
+                break;
 
             case ButtonPress:
+                sync_modifiers(p, ev.xbutton.state);
+                p->mouse_x = (float)ev.xbutton.x;
+                p->mouse_y = (float)ev.xbutton.y;
                 if (ev.xbutton.button == Button1) {
-                    nk_input_button(ctx, NK_BUTTON_LEFT, ev.xbutton.x, ev.xbutton.y, nk_true);
-                    nk_input_motion(ctx, ev.xbutton.x, ev.xbutton.y);
-                } else if (ev.xbutton.button == Button3) {
-                    nk_input_button(ctx, NK_BUTTON_RIGHT, ev.xbutton.x, ev.xbutton.y, nk_true);
+                    p->mouse_down = true;
+                    p->mouse_pressed = true;
                 } else if (ev.xbutton.button == Button4) {
-                    nk_input_scroll(ctx, nk_vec2(0.0f, 1.0f));
+                    /* Wheel up. Clay's scroll offset is 0 at the top and
+                     * negative further down, so "up" is a positive delta;
+                     * getting this backwards makes every list scroll the wrong
+                     * way. */
+                    p->wheel += 1.0f;
                 } else if (ev.xbutton.button == Button5) {
-                    nk_input_scroll(ctx, nk_vec2(0.0f, -1.0f));
+                    p->wheel -= 1.0f;
                 }
                 break;
 
             case ButtonRelease:
-                if (ev.xbutton.button == Button1)
-                    nk_input_button(ctx, NK_BUTTON_LEFT, ev.xbutton.x, ev.xbutton.y, nk_false);
-                else if (ev.xbutton.button == Button3)
-                    nk_input_button(ctx, NK_BUTTON_RIGHT, ev.xbutton.x, ev.xbutton.y, nk_false);
+                sync_modifiers(p, ev.xbutton.state);
+                p->mouse_x = (float)ev.xbutton.x;
+                p->mouse_y = (float)ev.xbutton.y;
+                if (ev.xbutton.button == Button1) {
+                    p->mouse_down = false;
+                    p->mouse_released = true;
+                }
                 break;
 
             case MotionNotify:
-                nk_input_motion(ctx, ev.xmotion.x, ev.xmotion.y);
+                p->mouse_x = (float)ev.xmotion.x;
+                p->mouse_y = (float)ev.xmotion.y;
                 break;
 
             case FocusIn:
@@ -462,7 +776,7 @@ bool platform_poll(Platform *p, struct nk_context *ctx) {
                 break;
 
             case SelectionRequest:
-                serve_selection(p, x, &ev.xselectionrequest);
+                serve_selection(x, &ev.xselectionrequest);
                 break;
 
             case SelectionClear:
@@ -476,9 +790,173 @@ bool platform_poll(Platform *p, struct nk_context *ctx) {
     return !p->quit;
 }
 
+#ifdef CLAYCORD_OPENGL
+/* Pick an FBConfig whose X visual is the one the window was created with;
+ * anything else needs a second window with a different visual. */
+static GLXFBConfig pick_fbconfig(Display *dpy, int screen, Visual *want) {
+    int attribs[] = {GLX_X_RENDERABLE,  True,
+                     GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
+                     GLX_RENDER_TYPE,   GLX_RGBA_BIT,
+                     GLX_DOUBLEBUFFER,  True,
+                     GLX_RED_SIZE,      8,
+                     GLX_GREEN_SIZE,    8,
+                     GLX_BLUE_SIZE,     8,
+                     GLX_ALPHA_SIZE,    8,
+                     None};
+    int n = 0;
+    GLXFBConfig *cfgs = glXChooseFBConfig(dpy, screen, attribs, &n);
+    if (!cfgs) return NULL;
+
+    GLXFBConfig chosen = NULL;
+    for (int i = 0; i < n && !chosen; i++) {
+        XVisualInfo *vi = glXGetVisualFromFBConfig(dpy, cfgs[i]);
+        if (!vi) continue;
+        if (vi->visualid == XVisualIDFromVisual(want)) chosen = cfgs[i];
+        XFree(vi);
+    }
+    XFree(cfgs);
+    return chosen;
+}
+
+static bool gl_start(Platform *p, X11 *x) {
+    (void)p;
+    int major = 0, minor = 0;
+    if (!glXQueryVersion(x->dpy, &major, &minor)) {
+        fprintf(stderr, "claycord: no GLX on this display, using the X11 blitter\n");
+        return false;
+    }
+
+    GLXFBConfig cfg = pick_fbconfig(x->dpy, x->screen,
+                                    DefaultVisual(x->dpy, x->screen));
+    if (!cfg) {
+        fprintf(stderr, "claycord: no GLX FBConfig for the window visual, "
+                        "using the X11 blitter\n");
+        return false;
+    }
+
+    x->gl_ctx = glXCreateNewContext(x->dpy, cfg, GLX_RGBA_TYPE, NULL, True);
+    if (!x->gl_ctx) {
+        fprintf(stderr, "claycord: glXCreateNewContext failed, "
+                        "using the X11 blitter\n");
+        return false;
+    }
+    if (!glXMakeCurrent(x->dpy, x->win, x->gl_ctx)) {
+        fprintf(stderr, "claycord: glXMakeCurrent failed, "
+                        "using the X11 blitter\n");
+        glXDestroyContext(x->dpy, x->gl_ctx);
+        x->gl_ctx = NULL;
+        return false;
+    }
+
+    x->gl_renderer = (const char *)glGetString(GL_RENDERER);
+    if (!x->gl_renderer) x->gl_renderer = "unknown";
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glGenTextures(1, &x->gl_tex);
+    glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    x->gl_ok = true;
+    fprintf(stderr, "claycord: present: OpenGL/GLX (%s)\n", x->gl_renderer);
+    return true;
+}
+
+static void gl_stop(X11 *x) {
+    if (!x->gl_ctx) return;
+    if (x->gl_ok && x->gl_tex) glDeleteTextures(1, &x->gl_tex);
+    x->gl_tex = 0;
+    glXMakeCurrent(x->dpy, None, NULL);
+    glXDestroyContext(x->dpy, x->gl_ctx);
+    x->gl_ctx = NULL;
+    x->gl_ok = false;
+}
+
+/* One texture upload and one quad: no per-pixel conversion, no XPutImage. */
+static bool gl_present(Platform *p, X11 *x) {
+    if (!x->gl_ok || !x->rgba) return false;
+
+    if (x->gl_w != p->width || x->gl_h != p->height) {
+        glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->width, p->height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        x->gl_w = p->width;
+        x->gl_h = p->height;
+    }
+
+    glViewport(0, 0, p->width, p->height);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, (double)p->width, (double)p->height, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p->width, p->height, GL_RGBA,
+                    GL_UNSIGNED_BYTE, x->rgba);
+
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f); glVertex2f(0.0f, 0.0f);
+    glTexCoord2f(1.0f, 0.0f); glVertex2f((float)p->width, 0.0f);
+    glTexCoord2f(1.0f, 1.0f); glVertex2f((float)p->width, (float)p->height);
+    glTexCoord2f(0.0f, 1.0f); glVertex2f(0.0f, (float)p->height);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+
+    glXSwapBuffers(x->dpy, x->win);
+    return true;
+}
+#endif /* CLAYCORD_OPENGL */
+
 void platform_present(Platform *p) {
     X11 *x = p->impl;
-    if (!x || !x->img) return;
+    if (!x) return;
+#ifdef CLAYCORD_OPENGL
+    if (x->gl_ok) {
+        gl_present(p, x);
+        return;
+    }
+#endif
+    if (!x->img || !x->rgba) return;
+
+    /* RGBA -> the server's TrueColor layout. 24/32-bit BGR(X) servers, which is
+     * every normal desktop, get the fast path. */
+    bool fast = x->bytes_pp == 4 && x->pl.rloss == 0 && x->pl.gloss == 0 && x->pl.bloss == 0 &&
+                x->pl.rshift == 0 && x->pl.gshift == 8 && x->pl.bshift == 16;
+    if (fast) {
+        size_t n = (size_t)p->width * (size_t)p->height;
+        unsigned char *dst = x->img_mem;
+        unsigned char *src = x->rgba;
+        for (size_t i = 0; i < n; i++) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 0;
+            dst += 4;
+            src += 4;
+        }
+    } else {
+        for (int y = 0; y < p->height; y++) {
+            const unsigned char *src = x->rgba + (size_t)y * (size_t)p->pitch;
+            unsigned char *dst = x->img_mem + (size_t)y * (size_t)x->img->bytes_per_line;
+            for (int x2 = 0; x2 < p->width; x2++) {
+                unsigned long px = pixfmt_pack(&x->pl, src[0], src[1], src[2]);
+                memcpy(dst, &px, (size_t)x->bytes_pp);
+                src += 4;
+                dst += x->bytes_pp;
+            }
+        }
+    }
 
     XPutImage(x->dpy, x->win, x->gc, x->img, 0, 0, 0, 0,
               (unsigned)p->width, (unsigned)p->height);
@@ -492,6 +970,9 @@ void platform_present(Platform *p) {
 
 void platform_shutdown(Platform *p) {
     if (!p) return;
+#ifdef CLAYCORD_OPENGL
+    if (p->impl) gl_stop((X11 *)p->impl);
+#endif
     X11 *x = p->impl;
     if (!x) return;
 
@@ -505,6 +986,18 @@ void platform_shutdown(Platform *p) {
 
     p->impl = NULL;
     p->pixels = NULL;
+}
+
+double platform_time(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+void platform_sleep_ms(int ms) {
+    if (ms <= 0) return;
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
 }
 
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {

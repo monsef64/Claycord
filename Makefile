@@ -4,15 +4,17 @@
 # ---------
 # Claycord runs exclusively on the CPU:
 #
-#   * Nuklear (vendored, vendor/nuklear) provides the widgets, the layout and
-#     the input handling;
-#   * Nuklear's raw framebuffer backend (nuklear_rawfb.h) rasterises the
-#     command buffer - rounded rectangles, circles, lines, glyph blitting -
-#     into a plain pixel array;
-#   * platform_x11.c blits that array to a plain Xlib window with XPutImage.
+#   * Clay (vendored, vendor/clay.h) computes the layout and emits a render
+#     command list;
+#   * src/render.c turns that list into primitives from src/gfx.c, which
+#     rasterises rounded rectangles, borders, clips and glyph masks into a
+#     plain RGBA buffer;
+#   * src/font.c owns the text: stb_truetype rasterises glyphs into a shared
+#     atlas, and - when available - FriBidi orders and HarfBuzz shapes them,
+#     so Arabic joins and reads right to left;
+#   * platform_x11.c blits that buffer to a plain Xlib window with XPutImage.
 #
-# There is no raylib, no Clay, no SDL, no GLFW and no OpenGL: no driver or GPU
-# is involved at any point.
+# No OpenGL, no GPU driver, no widget toolkit.
 #
 # Requirements
 # ------------
@@ -20,11 +22,15 @@
 #   - OpenSSL development headers   e.g. sudo apt install libssl-dev
 #   - X11 development headers       e.g. sudo apt install libx11-dev
 #     (not needed for the headless target)
+#   - HarfBuzz + FriBidi (optional, but required for Arabic):
+#                                   e.g. sudo apt install libharfbuzz-dev libfribidi-dev
 #
 # Build
 # -----
 #   make              -> ./claycord                 (windowed, X11)
 #   make headless     -> ./build/claycord-headless  (no window, renders to RAM)
+#   make HARFBUZZ=0   -> force a build without text shaping
+#   make STATIC_HB=1  -> link HarfBuzz/FriBidi statically (release binaries)
 #   make smoke        -> headless render self-test, writes build/smoke.png
 #   make clean
 
@@ -37,25 +43,67 @@ BUILD    ?= build
 CFLAGS   ?= -std=c11 -O2 -g -Wall -Wextra -D_DEFAULT_SOURCE
 
 # Build a 32-bit binary: `make M32=1`. Adds -m32 to compile + link flags.
-# (Windows 32-bit is handled by the native i686 MinGW toolchain, so no flag needed.)
 M32 ?=
 ifeq ($(M32),1)
   CFLAGS  += -m32
   LDFLAGS += -m32
 endif
 
+# ------------------------------------------------------- text shaping (HarfBuzz)
+# Detected with pkg-config; HARFBUZZ=0 disables it explicitly and HARFBUZZ=1
+# makes a missing library a hard error instead of a silent fallback.
+HARFBUZZ ?= auto
+HB_CFLAGS := $(shell pkg-config --cflags harfbuzz fribidi 2>/dev/null)
+HB_LIBS   := $(shell pkg-config --libs harfbuzz fribidi 2>/dev/null)
+HB_LIBDIR := $(shell pkg-config --variable=libdir harfbuzz 2>/dev/null)
+FB_LIBDIR := $(shell pkg-config --variable=libdir fribidi 2>/dev/null)
+
+ifeq ($(HARFBUZZ),0)
+  HB_CFLAGS :=
+  HB_LIBS   :=
+endif
+ifeq ($(HARFBUZZ),1)
+  ifeq ($(strip $(HB_LIBS)),)
+    $(error HARFBUZZ=1 but pkg-config cannot find harfbuzz and fribidi)
+  endif
+endif
+ifneq ($(strip $(HB_LIBS)),)
+  SHAPING_DEFS := -DCLAYCORD_HAVE_HARFBUZZ
+endif
+ifeq ($(STATIC_HB),1)
+  # Release binaries: no libharfbuzz.so.0 / libfribidi.so.0 at run time.
+  # The two libraries are pulled from their static archives; whatever they
+  # themselves need (freetype, glib, ...) stays dynamic, because those are
+  # present on every desktop that has a font stack at all, and bundling a
+  # full glib too would be a different project.
+  HB_STATIC_DEPS := $(shell pkg-config --libs --static harfbuzz fribidi 2>/dev/null \
+                      | tr ' ' '\n' | grep -v -e '^-lharfbuzz$$' -e '^-lfribidi$$' \
+                      | tr '\n' ' ')
+  HB_LIBS := -L$(HB_LIBDIR) -Wl,-Bstatic -lharfbuzz -L$(FB_LIBDIR) -lfribidi \
+             -Wl,-Bdynamic $(HB_STATIC_DEPS) -lm
+endif
+
 # Application include paths. -Isrc must come first so our config.h wins over any
 # other config.h on the include path.
-APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/nuklear -Ivendor/stb
+APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/stb \
+                $(SHAPING_DEFS) $(HB_CFLAGS)
 
 COMMON_SRC := \
     src/main.c \
     src/ui.c \
-    src/nk_app.c \
-    src/nk_impl.c \
+    src/render.c \
+    src/gfx.c \
+    src/font.c \
+    src/emoji.c \
+    src/theme.c \
+    src/pixfmt.c \
+    src/textfield.c \
+    src/imagecache.c \
+    src/clay_impl.c \
     src/stb_impl.c \
     src/util.c \
     src/state.c \
+    src/profile.c \
     src/net/http.c \
     src/net/websocket.c \
     src/net/json.c \
@@ -83,10 +131,22 @@ else
   WINDOW_LIBS := -lX11
 endif
 
-WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm
-HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm
+# The windowed build presents through OpenGL/GLX when the headers are there.
+# Detected, never required: without them the X11 blitter is used (and a machine
+# without a GL-capable server falls back to it at run time as well).
+# Probe with the real compiler flags and a real link, so a missing 32-bit
+# libGL cannot turn into a link error later. `-include` rather than a #include
+# line: make would hand the shell a literal backslash-hash.
+GL_PROBE := $(shell printf 'int main(void){return 0;}\n' | $(CC) $(CFLAGS) -include GL/glx.h -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(GL_PROBE),yes)
+  GL_CFLAGS := -DCLAYCORD_OPENGL
+  GL_LIBS   := -lGL
+endif
 
-.PHONY: all headless smoke clean
+WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS) $(GL_LIBS)
+HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm $(HB_LIBS)
+
+.PHONY: all headless smoke e2e clean
 
 all: $(BIN)
 
@@ -108,23 +168,39 @@ smoke: $(BIN_HL)
 	@test -s $(BUILD)/smoke.png || { echo "smoke test: no screenshot produced"; exit 1; }
 	@echo "smoke test: wrote $(BUILD)/smoke.png"
 
+# ----------------------------------------------------- offline end-to-end test
+# Runs the real client against a local Discord stand-in (chunked REST + a
+# gateway that sends HELLO with the handshake). Needs python3 and openssl.
+e2e: $(BIN_HL)
+	@sh tests/e2e.sh
+
 # ------------------------------------------------------------------- objects
-$(BUILD)/obj/%.o $(BUILD)/obj-win/%.o: %.c
+# Separate rules on purpose: one pattern rule with two peer targets makes make
+# warn that the recipe "did not update peer target", and a -j build can then
+# build the same object twice.
+$(BUILD)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/obj-win/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_CPPFLAGS) $(GL_CFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/obj-hl/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DCLAYCORD_HEADLESS -MMD -MP -c $< -o $@
 
-# Third-party single-header code is not warning-clean under -Wall -Wextra; keep
-# the noise out of the log without relaxing warnings for Claycord's sources.
+# Third-party code (Clay, cJSON, stb) is not warning-clean under -Wall -Wextra;
+# keep the noise out of the log without relaxing warnings for Claycord's own
+# sources. src/clay_impl.c and src/stb_impl.c exist only to host the
+# implementations, so they inherit this too.
 THIRD_PARTY_WARN := -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
                     -Wno-missing-field-initializers -Wno-unused-variable \
-                    -Wno-unused-but-set-variable -Wno-unknown-pragmas
+                    -Wno-unused-but-set-variable -Wno-unknown-pragmas \
+                    -Wno-missing-braces -Wno-type-limits
 
-$(BUILD)/obj/src/nk_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
-$(BUILD)/obj-hl/src/nk_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
+$(BUILD)/obj/src/clay_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
+$(BUILD)/obj-hl/src/clay_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
 $(BUILD)/obj-hl/vendor/cjson/cJSON.o: CFLAGS += $(THIRD_PARTY_WARN)
 
 clean:

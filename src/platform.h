@@ -1,11 +1,10 @@
 /*
- * platform.h - the tiny window/event layer Claycord sits on.
+ * platform.h - the window, the clock and the input queue.
  *
- * There is no raylib and no SDL: on a real display this is Xlib, and the
- * pixel buffer Claycord draws into is a plain malloc'd RGBA array that gets
- * blitted with XPutImage. In headless mode (CI, `--frames`, screenshots)
- * the same array simply lives in memory, so the renderer, the UI code and the
- * screenshot path are byte-for-byte the same in both builds.
+ * On a real display this is Xlib; in headless mode (CI, --frames, screenshots)
+ * the "window" is just a memory buffer. Both hand the UI the same thing: an
+ * RGBA pixel buffer to draw into and a per-frame snapshot of the mouse,
+ * keyboard and text input. The UI never sees Xlib.
  *
  * Only one platform_*.c is compiled into a binary:
  *   platform_x11.c      - windowed build
@@ -17,36 +16,103 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#include "nk_config.h"
+#include "gfx.h"
+
+/* Keys the UI cares about by name. Printable characters arrive through
+ * platform_text(), not here, so this list stays short. */
+enum PKey {
+    PK_NONE = 0,
+    PK_LEFT = 0x100,
+    PK_RIGHT,
+    PK_UP,
+    PK_DOWN,
+    PK_HOME,
+    PK_END,
+    PK_PAGEUP,
+    PK_PAGEDOWN,
+    PK_BACKSPACE,
+    PK_DELETE,
+    PK_ENTER,
+    PK_TAB,
+    PK_ESCAPE,
+    PK_SHIFT,
+    PK_CTRL,
+    PK_ALT,
+    PK_MAX
+};
+
+#define PL_TEXT_MAX 256
 
 typedef struct Platform {
-    int width;              /* framebuffer width in pixels */
-    int height;             /* framebuffer height in pixels */
-    int pitch;              /* bytes per framebuffer row */
-    unsigned char *pixels;  /* width*height pixels, 4 bytes each, RGBA order */
-    struct rawfb_pl pl;     /* how rawfb should pack colours into pixels */
+    int width;
+    int height;
+    int pitch;             /* bytes per row of `pixels` */
+    unsigned char *pixels; /* RGBA, 4 bytes per pixel */
+
     bool headless;
-    bool quit;              /* the user closed the window / asked to exit */
-    bool focused;           /* does the window have keyboard focus? */
-    bool resized;           /* geometry changed since the last poll */
-    void *impl;             /* backend private state */
+    bool quit;
+    bool focused;
+    bool resized;
+
+    /* Input snapshot, rebuilt on every platform_poll(). */
+    float mouse_x, mouse_y;
+    bool mouse_down;
+    bool mouse_pressed;    /* went down this frame */
+    bool mouse_released;   /* went up this frame */
+    float wheel;           /* +1 per notch up (towards the start of a list) */
+    bool shift, ctrl, alt;
+    bool key_down[PK_MAX];
+    bool key_pressed[PK_MAX];
+    char text[PL_TEXT_MAX]; /* UTF-8 typed this frame */
+    int text_len;
+
+    void *impl;
 } Platform;
 
-/* Allocate the framebuffer and, when windowed, open the window. */
 bool platform_open(Platform *p, int width, int height, const char *title);
 
-/* Pump events into Nuklear's input queue (call between nk_input_begin and
- * nk_input_end). Returns false once the window has been closed. */
-bool platform_poll(Platform *p, struct nk_context *ctx);
+/* Pump events into the input snapshot. Clears the per-frame fields
+ * (mouse_pressed/released, key_pressed, text, wheel) first. */
+bool platform_poll(Platform *p);
 
-/* Blit the framebuffer to the display. No-op when headless. */
+/* Blit the framebuffer. No-op when headless. */
 void platform_present(Platform *p);
 
-/* Release the window, the X connection and the framebuffer. */
 void platform_shutdown(Platform *p);
 
-/* Clipboard text (Ctrl+V). Returns false when nothing is available. */
+/* Timing. */
+double platform_time(void);
+void platform_sleep_ms(int ms);
+
+/* File picking and drag-and-drop.
+ *
+ * platform_pick_files asks the desktop for files (zenity, or the command in
+ * CLAYCORD_FILE_DIALOG) and writes up to `max` paths into `out`, returning how
+ * many it filled; 0 means "nothing chosen" or "no dialog available".
+ *
+ * platform_take_drop pops one path from the queue of files dropped onto the
+ * window (XDND). Call it until it returns false. */
+int platform_pick_files(Platform *p, char (*out)[512], int max);
+bool platform_take_drop(Platform *p, char *out, size_t out_sz);
+
+/* True while a drag-and-drop is hovering the window (XdndEnter/Position seen,
+ * no drop or leave yet). The UI uses it to show where the file will land. */
+bool platform_drop_active(Platform *p);
+
+/* Clipboard text (Ctrl+C/V). */
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz);
 bool platform_clipboard_set(Platform *p, const char *text, size_t len);
+
+/* Convenience wrappers, valid after platform_poll(). */
+static inline bool platform_key_down(const Platform *p, int key) {
+    return key > 0 && key < PK_MAX && p->key_down[key];
+}
+static inline bool platform_key_pressed(const Platform *p, int key) {
+    return key > 0 && key < PK_MAX && p->key_pressed[key];
+}
+static inline Surface platform_surface(Platform *p) {
+    Surface s = {p->pixels, p->width, p->height, p->pitch};
+    return s;
+}
 
 #endif /* CLAYCORD_PLATFORM_H */

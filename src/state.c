@@ -17,6 +17,10 @@ AppState g_app;
 
 static pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Bumped by every mutation. The frame loop uses it to tell "nothing changed"
+ * from "something did", which is what lets an idle window stop redrawing. */
+static unsigned long g_version;
+
 void state_lock(void)   { pthread_mutex_lock(&g_state_mutex); }
 void state_unlock(void) { pthread_mutex_unlock(&g_state_mutex); }
 
@@ -89,7 +93,17 @@ Guild *state_add_guild(const char *id, const char *name, bool is_dm) {
         g_app.guilds = ng;
         g_app.guild_cap = ncap;
     }
-    Guild *g = &g_app.guilds[g_app.guild_count++];
+    /* "Direct Messages" belongs at the top of the rail, like Discord. */
+    Guild *g;
+    if (is_dm && g_app.guild_count > 0) {
+        memmove(&g_app.guilds[1], &g_app.guilds[0],
+                g_app.guild_count * sizeof(Guild));
+        if (g_app.selected_guild >= 0) g_app.selected_guild++;
+        g = &g_app.guilds[0];
+    } else {
+        g = &g_app.guilds[g_app.guild_count];
+    }
+    g_app.guild_count++;
     memset(g, 0, sizeof(*g));
     str_cpy(g->id, sizeof(g->id), id);
     str_cpy(g->name, sizeof(g->name), name);
@@ -167,10 +181,54 @@ void state_add_message(const char *channel_id, const Message *m) {
     }
     ml->items[ml->count++] = *m;
     g_app.auto_scroll = true;
+    g_version++;
     state_unlock();
 }
 
 /* ---- readers ------------------------------------------------------------- */
+
+void state_update_reaction(const char *channel_id, const char *message_id,
+                           const char *emoji, const char *emoji_id, int delta,
+                           bool me) {
+    if (!channel_id || !message_id) return;
+    if (!emoji || (!emoji[0] && (!emoji_id || !emoji_id[0]))) return;
+    const char *id = emoji_id ? emoji_id : "";
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (!c) { state_unlock(); return; }
+    MessageList *ml = &c->messages;
+    for (size_t i = 0; i < ml->count; i++) {
+        Message *m = &ml->items[i];
+        if (strcmp(m->id, message_id) != 0) continue;
+        for (int k = 0; k < m->reaction_count; k++) {
+            Reaction *r = &m->reactions[k];
+            if (strcmp(r->emoji, emoji ? emoji : "") == 0 &&
+                strcmp(r->emoji_id, id) == 0) {
+                r->count += delta;
+                if (r->count < 0) r->count = 0;
+                if (me && delta > 0) r->me = true;
+                if (me && delta < 0) r->me = false;
+                g_version++;
+                state_unlock();
+                return;
+            }
+        }
+        if (delta <= 0 || m->reaction_count >= MAX_REACTIONS) {
+            state_unlock();
+            return;
+        }
+        Reaction *r = &m->reactions[m->reaction_count++];
+        memset(r, 0, sizeof *r);
+        str_cpy(r->emoji, sizeof r->emoji, emoji ? emoji : "");
+        str_cpy(r->emoji_id, sizeof r->emoji_id, id);
+        r->count = delta;
+        r->me = me;
+        g_version++;
+        state_unlock();
+        return;
+    }
+    state_unlock();
+}
 
 void state_for_each_guild(StateGuildFn fn, void *userdata) {
     if (!fn) return;
@@ -203,6 +261,13 @@ void state_for_each_message(StateMessageFn fn, void *userdata) {
             fn(&c->messages.items[i], userdata);
     }
     state_unlock();
+}
+
+unsigned long state_version(void) {
+    state_lock();
+    unsigned long v = g_version;
+    state_unlock();
+    return v;
 }
 
 size_t state_guild_count(void) {
@@ -242,6 +307,23 @@ int state_selected_channel(void) {
     return i;
 }
 
+void state_set_guild_icon(const char *guild_id, const char *icon) {
+    if (!guild_id || !guild_id[0]) return;
+    state_lock();
+    Guild *g = find_guild_locked(guild_id);
+    if (g) str_cpy(g->icon, sizeof g->icon, icon ? icon : "");
+    state_unlock();
+}
+
+void state_selected_guild_id(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    state_lock();
+    Guild *g = selected_guild_locked();
+    if (g) str_cpy(out, out_sz, g->id);
+    state_unlock();
+}
+
 void state_selected_guild_name(char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
@@ -249,6 +331,14 @@ void state_selected_guild_name(char *out, size_t out_sz) {
     Guild *g = selected_guild_locked();
     if (g) str_cpy(out, out_sz, g->name);
     state_unlock();
+}
+
+int state_selected_channel_type(void) {
+    state_lock();
+    Channel *c = selected_channel_locked();
+    int type = c ? c->type : -1;
+    state_unlock();
+    return type;
 }
 
 void state_selected_channel_info(char *name, size_t name_sz,
@@ -283,6 +373,7 @@ void state_select_guild(int index) {
         g_app.selected_guild = index;
         g_app.selected_channel = 0;
         g_app.auto_scroll = true;
+        g_version++;
     }
     state_unlock();
 }
@@ -293,8 +384,25 @@ void state_select_channel(int index) {
     if (g && index >= 0 && (size_t)index < g->channels.count) {
         g_app.selected_channel = index;
         g_app.auto_scroll = true;
+        g_version++;
     }
     state_unlock();
+}
+
+bool state_select_dm(void) {
+    state_lock();
+    for (size_t i = 0; i < g_app.guild_count; i++) {
+        if (!g_app.guilds[i].is_dm) continue;
+        if (g_app.guilds[i].channels.count == 0) continue;
+        g_app.selected_guild = (int)i;
+        g_app.selected_channel = 0;
+        g_app.auto_scroll = true;
+        g_version++;
+        state_unlock();
+        return true;
+    }
+    state_unlock();
+    return false;
 }
 
 bool state_take_auto_scroll(void) {
@@ -349,13 +457,23 @@ void state_seed_demo(void) {
     state_add_channel("g2", "c4", "c11", 0, "ISO/IEC 9899:2011");
 
     const struct { const char *chan, *author, *text; } demo[] = {
-        { "c1", "ada", "Morning! Did anyone else try the new build?" },
-        { "c1", "linus", "Yes - it renders the whole window with the CPU now, "
-                         "no GPU or OpenGL involved at all. The text is baked from "
-                         "a TrueType font once and then blitted glyph by glyph." },
-        { "c1", "ada", "Nice. Scrolling feels smoother too." },
+        { "c1", "ada", "Morning! Did anyone else try the new build? \xF0\x9F\x8E\x89" },
+        { "c1", "linus", "Yes - the frame goes to the GPU as one texture now, so "
+                         "the window no longer converts a million pixels per frame. "
+                         "Clay still lays out and our rasteriser still draws, which "
+                         "is what keeps the screenshots honest. \xF0\x9F\x91\x8D" },
+        { "c1", "ada", "Nice. Scrolling feels smoother too. \xE2\x9C\xA8" },
         { "c1", "grace", "The login screen now says why a token was rejected "
                          "instead of calling every failure an invalid token." },
+        /* Arabic, with a Latin word and a number in the middle: the demo needs
+         * a line where the two directions meet, because that is exactly what
+         * the bidi pass and the shaping pass have to get right together. */
+        { "c1", "amal", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xD8\x9F "
+                         "\xD8\x9B\xD9\x85 \xD8\xA3\xD8\xAE\xD8\xA8\xD8\xB1\xD8\xAA "
+                         "Claycord 0.2 \xD9\x88\xD9\x87\xD9\x88 "
+                         "\xD9\x8A\xD8\xB9\xD9\x85\xD9\x84 "
+                         "\xD8\xA8\xD8\xAF\xD9\x88\xD9\x86 "
+                         "\xD8\xA7\xD9\x84\xD8\xB4\xD8\xA8\xD9\x83\xD8\xA9." },
     };
 
     for (size_t i = 0; i < sizeof demo / sizeof demo[0]; i++) {
@@ -368,6 +486,30 @@ void state_seed_demo(void) {
         str_cpy(m.content, sizeof m.content, demo[i].text);
         m.is_self = (i == 2);
         state_add_message(demo[i].chan, &m);
+    }
+
+    /* A reply and a couple of reactions, so the demo shows what a real channel
+     * looks like instead of only plain text rows. */
+    {
+        Message r;
+        memset(&r, 0, sizeof r);
+        snprintf(r.id, sizeof r.id, "m%zu", sizeof demo / sizeof demo[0] + 1);
+        str_cpy(r.author_id, sizeof r.author_id, "grace");
+        str_cpy(r.author_name, sizeof r.author_name, "grace");
+        snprintf(r.timestamp, sizeof r.timestamp, "2026-12-07T09:30:00.000000+00:00");
+        str_cpy(r.content, sizeof r.content,
+                "Seconded. The channel list stopped jumping as well.");
+        r.has_reply = true;
+        str_cpy(r.reply_author, sizeof r.reply_author, "ada");
+        str_cpy(r.reply_content, sizeof r.reply_content,
+                "Nice. Scrolling feels smoother too.");
+        r.reactions[0].count = 3;
+        str_cpy(r.reactions[0].emoji, sizeof r.reactions[0].emoji, "\xF0\x9F\x91\x8D");
+        r.reactions[1].count = 1;
+        r.reactions[1].me = true;
+        str_cpy(r.reactions[1].emoji, sizeof r.reactions[1].emoji, "\xE2\x9C\xA8");
+        r.reaction_count = 2;
+        state_add_message("c1", &r);
     }
 
     state_select_guild(1);

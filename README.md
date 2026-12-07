@@ -1,47 +1,89 @@
 # Claycord
 
-A **native Discord client written in pure C**, with a modern UI built on the
-[Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) immediate-mode UI library
-and rasterised entirely on the CPU.
+A **native Discord client written in pure C**, laid out with
+[Clay](https://github.com/nicbarker/clay), drawn by our own rasteriser and
+presented through **OpenGL** when the X server offers GLX.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
-- **Modern UI** via Nuklear (guild rail, channel list, chat view, composer).
-- **Software rendering only** — Nuklear's raw framebuffer backend paints every
-  rectangle, circle, line and glyph into a memory buffer that is blitted to a
-  plain Xlib window with `XPutImage`. No OpenGL, GPU, Mesa, SDL, GLFW or raylib.
+- **Clay layout** (guild rail, channel list, chat view, composer) with a small
+  renderer of our own on top: rounded rectangles, borders, clips, glyph masks
+  and bitmaps into an RGBA buffer, which goes to the GPU as **one texture** per
+  frame (`platform_present()`), with a plain `XPutImage` blit as the fallback
+  on a server without GLX.
+- **No widget toolkit**: no raylib, no SDL, no GLFW, no Qt/GTK. Clay is the
+  layout engine and the drawing is ours.
+- **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
+  bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+- **Attachments**: drag a file onto the window, click the paperclip, or paste a
+  path with Ctrl+V; files upload with the message as a multipart POST.
+- **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
+  line is ordered right to left, and Latin words or numbers inside Arabic stay
+  left to right (see [Text](#text-arabic-and-rtl)).
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
-- Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
+- Discord REST + Gateway (WebSocket) for channels, messages and real-time events,
+  including DMs and servers fetched after `READY`.
+- **A release per merge**: every merge to `main` is built, tested and published.
 
-## Why software rendering?
+## How a frame gets on screen
 
-Nuklear's raw framebuffer backend (`nuklear_rawfb.h`) turns the UI command
-buffer into pixels itself: filled and rounded rectangles, circles, lines,
-scissors and glyph blits, all plain integer/float loops writing into a malloc'd
-array. `src/platform_x11.c` hands that array to the X server with a single
-`XPutImage` per frame. Nothing in the stack needs a GPU, a GL driver, a
-compositor with acceleration, or even a working `/dev/dri` — Claycord runs the
-same way in a VM, over SSH-forwarded X, inside a container and in CI.
+Clay computes the layout and hands back a list of render commands; `src/render.c`
+turns those into primitives from `src/gfx.c`, which fills rounded rectangles,
+draws borders, applies the scissor stack and blits glyph masks and bitmaps into a
+malloc'd RGBA array. That part is CPU work and stays CPU work: it is a few
+milliseconds at 1280x800, and it is what makes the headless screenshot path
+(`--screenshot`) draw exactly the same pixels as the window.
 
-There is **no SDL, GLFW or raylib dependency at all** — `ldd claycord` shows only
-`libX11`, `libssl`, `libcrypto` and libc. The window, the input method, the
-clipboard and the rasteriser are the only platform-specific parts, and they all
-live in one 400-line file.
+The *presenting* is where the GPU comes in. `src/platform_x11.c` used to convert
+every pixel of that buffer into the server's TrueColor layout and push it
+through `XPutImage` - a million-pixel conversion plus a multi-megabyte copy over
+the X socket, sixty times a second. That is gone: when the server offers GLX,
+`platform_present()` uploads the buffer as a texture (`glTexSubImage2D`) and
+draws it as a single quad, so the conversion loop and the socket copy disappear
+and the pixels are moved by the driver instead of by a `for` loop.
+
+OpenGL is **detected, never required**:
+
+* the `Makefile` compiles and links a two-line probe; only when that succeeds
+  does it define `CLAYCORD_OPENGL` and add `-lGL`;
+* at run time a display without GLX (a bare `Xvfb`, an old server, a remote
+  session without the extension) falls back to the `XPutImage` blitter and says
+  so on stderr;
+* CI asserts the OpenGL path when the display advertises a renderer and the
+  fallback otherwise, so both are exercised.
+
+`ldd claycord` shows `libX11`, `libGL`, `libssl`, `libcrypto` and libc (the
+release build also has HarfBuzz and FriBidi linked statically) - and no widget
+toolkit.
+
+The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
+X session has one. A palette-mode server cannot show the UI's colours, so
+Claycord says so at startup instead of drawing a window in which two channels
+have collapsed; `--self-test` checks the packing maths for the layouts that do
+work.
 
 ## Requirements
 
 - A C11 compiler (`gcc` or `clang`) and `make`
 - **OpenSSL** development headers (`libssl-dev`)
 - **X11** development headers (window + input): `libx11-dev`
+- **HarfBuzz** and **FriBidi** (optional, but needed for Arabic):
+  `libharfbuzz-dev libfribidi-dev`
 
-Nuklear, cJSON, `stb_image_write` and the raw framebuffer backend are vendored
-under `vendor/`, so nothing is downloaded at build time. A TrueType font is
-looked up on the system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or
-`$CLAYCORD_FONT`); without one, Nuklear's built-in bitmap font is used
-(`CLAYCORD_NO_FONT=1` forces that fallback, which is handy for testing).
+Clay, cJSON, `stb_image_write` and `stb_truetype` are vendored under `vendor/`,
+so nothing is downloaded at build time. A TrueType font is looked up on the
+system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or `$CLAYCORD_FONT`);
+without one the text layer refuses to start, because Claycord has no bitmap-font
+fallback any more.
 
 ```sh
-sudo apt install build-essential libssl-dev libx11-dev
+sudo apt install build-essential libssl-dev libx11-dev libharfbuzz-dev libfribidi-dev
 ```
+
+`make` detects HarfBuzz with `pkg-config`. `make HARFBUZZ=0` builds without it
+(text still draws, but Arabic is shown as isolated, unreordered letters and the
+startup line says `Arabic shaping off`), `make HARFBUZZ=1` makes a missing
+library a hard error, and `make STATIC_HB=1` links the two libraries statically
+for a release binary that runs anywhere.
 
 ## Build
 
@@ -49,6 +91,8 @@ sudo apt install build-essential libssl-dev libx11-dev
 make            # -> ./claycord                 (X11 window, CPU rasteriser)
 make headless   # -> ./build/claycord-headless  (no window, renders to RAM)
 make smoke      # headless render self-test -> build/smoke.png
+make e2e        # run the client against a local mock Discord (python3 + openssl)
+./build/claycord-headless --self-test   # unit checks: pixel format, HTTP, WS, JSON
 make clean
 make M32=1      # 32-bit build
 ```
@@ -61,23 +105,112 @@ make M32=1      # 32-bit build
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
 ./claycord --fps 30                          # cap the frame rate (default 60)
+./claycord --theme light                     # or dark (default) / system
+./claycord --theme list                      # show the palettes
 ./claycord --help
 ```
+
+### Signing in
+
+The login screen offers both ways in, and the **Login** button logs in - it
+used to be wired to the same action as the "use a token instead" link, which
+made it flip between the two forms instead of submitting anything. Choose:
+
+* **a token** (`Login with a token`, the default) - pasted into the field;
+* **email and password** - press the link above the button; Discord may then
+  answer with a 2FA ticket, and the 2FA field replaces the password field.
+
+Enter submits, Tab moves between the fields, and nothing blocks: validation
+runs on the network thread, so the window keeps painting while the request is
+in flight. If Discord wants a captcha, the client says so rather than
+pretending the password was wrong.
+
+**A successful login lands on your DMs**, not on the first server - the same
+place the real client opens.
+
+### Saved logins
+
+After a successful login the account is remembered: the display name and the
+token go into `~/.config/claycord/profiles`, and the login screen lists it
+under *Saved profiles* so the next start is one click (and one `x` to forget).
+`CLAYCORD_CONFIG_DIR` moves the store for tests.
+
+The file is `0600`, and every record is sealed with **AES-256-GCM** under a key
+derived from the machine name, the user id, and `CLAYCORD_PROFILE_KEY` if you
+set one. That means:
+
+| Copy the file to another machine | Cannot be decrypted |
+| Copy it to another user account | Cannot be decrypted |
+| `grep` it for your token | Nothing readable |
+| Code running as **you** | Can derive the key - so can your own client |
+
+So it keeps the token off casual eyes and off a stolen disk image, and it is
+not a substitute for protecting your account. Set `CLAYCORD_PROFILE_KEY` to
+something you keep in your head or your keyring if you want a secret that is
+not on the disk at all. Deleting the file simply forgets every saved login;
+`--self-test` round-trips the store in a temporary directory and fails if the
+token is readable on disk.
+
+### Appearance: light, dark, or the desktop
+
+Pick it in the app: the button at the bottom-left of the sidebar opens the
+Appearance sheet, and the choice is remembered in `~/.config/claycord/theme`.
+The same thing from the command line:
+
+```sh
+./claycord --theme light      # white chat, dark text, same blurple
+./claycord --theme dark       # Discord's dark palette (the default)
+./claycord --theme system     # follow the desktop
+./claycord --theme list
+```
+
+Switching fades over ~220 ms instead of flashing: every colour goes through
+`theme_color()`, which returns the current interpolation rather than a palette
+entry, and `theme_advance()` moves it on once per frame. `make e2e` pins that
+down — the frame right after a switch must differ from the settled one, and the
+settled frame must be byte-identical to what `--theme light` draws from the
+start.
+
+`system` is resolved by asking the desktop, in order: `gsettings get
+org.gnome.desktop.interface color-scheme`, `GTK_THEME`, `COLORFGBG`, then dark
+as the fallback. `CLAYCORD_SYSTEM_THEME=light|dark` forces the answer for tests.
+It is re-resolved on every switch, so it follows a desktop that changes its
+mind. `--theme` / `CLAYCORD_THEME` always wins over the saved preference.
+
+| Palette | Look |
+| --- | --- |
+| `dark` (`discord`) | Discord's dark palette with blurple accents |
+| `light` | Discord's light palette, dark text on white |
+| `graphite` | neutral dark grey surfaces, muted slate accent |
+| `mono` | greys only, light accent, no chroma at all |
+| `midnight` | cool blue-grey surfaces, soft steel accent |
+| `system` | the two above, chosen by the desktop |
 
 ### Keyboard
 
 The token field (or email field) has focus as soon as the window opens, shown by
 a blinking caret, so typing works immediately:
 
+The login fields are a real single-line editor: the caret goes where you click,
+long values scroll instead of running out of the box, and the usual editing keys
+work.
+
 | Key | Action |
 | --- | --- |
-| `Ctrl+V` | paste the token from the clipboard |
-| `Ctrl+U` | clear the focused input |
+| `Ctrl+V` / `Ctrl+C` / `Ctrl+X` | paste / copy / cut (a selection, otherwise nothing) |
+| `Ctrl+A` | select all |
+| `Shift+Left/Right`, `Shift+Home/End` | extend the selection |
+| `Ctrl+Left/Right` | jump a word |
+| `Backspace` / `Delete` | delete the selection, or one character / the word with `Ctrl` |
+| `Home` / `End` | start / end |
 | `Tab` | switch between the email / password fields |
 | `Enter` | log in (or send, in the message composer) |
-| `Left` / `Right` | previous / next guild |
-| `Up` / `Down` | previous / next channel |
-| `Backspace` | delete the last character |
+| `Alt+Left` / `Alt+Right` | previous / next guild while the composer has focus |
+| `Alt+Up` / `Alt+Down` | previous / next channel while the composer has focus |
+
+Plain arrow keys move the caret inside the composer, so guild/channel
+navigation sits on `Alt` once you are typing (there is no composer on the login
+screen, where the arrows move between fields instead).
 
 If a window ever receives no pointer events, the arrow keys still navigate the
 guild and channel lists. `--debug-input` prints the mouse position, button
@@ -156,7 +289,7 @@ now the only backend, so it does nothing.
 ### Headless / CI render check
 
 `make smoke` builds the headless target (a memory framebuffer instead of an X11
-window), renders the login screen with the Nuklear rasteriser and writes
+window), renders a frame with the Clay + software rasteriser and writes
 `build/smoke.png`. CI runs it for both architectures and also runs the windowed
 binary under `Xvfb`, which proves the rasteriser *and* the X11 path work without
 any GPU.
@@ -165,6 +298,37 @@ any GPU.
 method, framebuffer, first present), which is how a windowed crash is localised
 on a machine without a debugger.
 
+### Offline end-to-end test
+
+`make e2e` (needs `python3` and `openssl`, no network and no account) starts
+`tests/mock_discord.py` on localhost behind a throwaway certificate and drives
+the real binary against it. The mock behaves like Discord's edge: TLS,
+`Transfer-Encoding: chunked`, no `Content-Length`, and a gateway that sends
+`HELLO` in the same write as the `101` response. The test fails unless the token
+check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
+session screen actually renders content.
+
+It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
+so avatars and guild icons are really downloaded and PNG-decoded offline. Run
+`make e2e` and read its last line; each clause is a check that failed at least
+once during development.
+
+Pointing the client at another server is just an environment variable:
+
+```sh
+CLAYCORD_API_BASE=https://localhost:8443/api/v10 CLAYCORD_INSECURE=1 ./claycord
+```
+
+`CLAYCORD_INSECURE=1` disables certificate verification (self-signed test
+certificates only).
+
+`--self-test` includes a UI check that is worth knowing about: it drives the
+real interface through a headless surface - click the composer, type,
+Backspace, click a server in the rail, click Settings, Escape, switch palette
+and let the fade finish - because a screenshot cannot see whether the input
+handlers are still wired up. (They were silently dropped once during a
+refactor; the window kept rendering perfectly.)
+
 `CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
 screen, which is how the main window is screenshotted without an account:
 
@@ -172,29 +336,127 @@ screen, which is how the main window is screenshotted without an account:
 CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
 ```
 
+## Resizing
+
+Dragging the window edge must not flash black. Three things keep the picture on
+screen: the window is created with `NorthWestGravity` bit gravity, so the X
+server *moves* the pixels already in the window into the new area instead of
+clearing it; a resize copies the previous framebuffer into the new one (clipped
+to the overlap) rather than starting from zeroed memory; and the idle gate
+forces the next three frames to repaint after a `ConfigureNotify` so the seam
+is covered before the resize stream pauses. The GPU path reallocates the
+texture on the first frame at the new size and still uploads the frame it just
+drew, so it cannot present a stale or undefined buffer.
+
+## Avatars, icons and scrolling
+
+Discord sends avatars and server icons as *hashes*, not pixels; the images live
+on the CDN. `src/imagecache.c` owns one worker thread: the UI asks for a URL with
+`image_request()`, gets an id back immediately (0 = "not yet"), and the worker
+downloads and decodes the PNG in the background. Decoding is `stb_image` with
+only the PNG codec compiled in. Clay has no concept of a bitmap, so each avatar
+is declared as an ordinary Clay element - that is what gives it a position and a
+place inside the scroll containers - and `gfx_image()` blits the pixels into the
+box after layout, clipped to the same rectangle as the pane it lives in.
+
+Server icons appear in the guild rail and next to the selected server's name;
+user avatars on messages and in the user panel. Anything without an icon keeps
+the coloured initial it always had, so nothing is ever an empty hole. The
+64-bit cache holds 96 images and evicts the least recently used one.
+
+The user panel is pinned to the bottom of the sidebar, outside the scroll
+container, so it stays put while the channel list scrolls under it.
+
+Scrolling is smoothed in `ui.c`: Clay decides which container the wheel is over
+and clamps the offset, its result is read back as the target, and the offset
+that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
+constant). Repeated notches accumulate onto the target rather than the lagging
+drawn value, so a fast scroll does not stutter, and drag momentum still works.
+
+## Emoji, reactions and replies
+
+Discord writes its own emoji into message text as `<:name:id>` (or `<a:name:id>`
+for animated ones). `src/emoji.c` rewrites those tokens once, when the message
+arrives, into a private-use code point that names a slot in a small table; from
+then on the text pipeline treats a custom emoji like any other character - it
+measures as one emoji and draws as one picture, which is fetched from
+`/emojis/<id>.png` through the same image cache the avatars use. Reaction chips
+and the "replying to" line go through exactly the same path, so a custom emoji
+looks the same everywhere.
+
+Unicode emoji (👍 😀 ✨) are ordinary code points, and the text face has no glyph
+for them. `src/emoji.c` therefore carries a reader for the **CBDT** table of a
+colour emoji font - the PNG-per-glyph format Noto Color Emoji uses - and pulls
+the picture out, scales it once to the size it is drawn at and caches it. If no
+such font is installed the client says so once and lays the text out correctly
+anyway; nothing crashes and nothing disappears from the line.
+
+Reactions come from the `reactions` array in a message and from
+`MESSAGE_REACTION_ADD` / `_REMOVE` on the gateway, and are drawn as chips under
+the message (accent-coloured when it was you who reacted). Clicking a message
+sets it as the reply target: a strip appears above the composer, and Send posts
+`message_reference` with the text. A message that is itself a reply shows the
+parent's author and the start of its text on one quiet line above the body.
+
+## Attachments
+
+Three ways in, one list out:
+
+* **drag and drop** - the window advertises `XdndAware` and reads `text/uri-list`
+  on drop (XDND, in `platform_x11.c`), so a file manager can hand files over;
+* **paperclip** - the `+` button next to the input runs `zenity` (or whatever
+  `CLAYCORD_FILE_DIALOG` points at) and takes the paths it prints;
+* **Ctrl+V** - if the clipboard holds a path or a `file://` URI instead of text,
+  it becomes an attachment instead of being typed into the message.
+
+Files show as chips above the input with their own remove button. While a drag
+hovers the window it marks the window with a "drop to attach" frame and a
+label - the data only arrives on release, so that is as much preview as XDND
+allows before the drop.
+
+A file that is a picture (PNG, the decoder the client ships with) gets a
+thumbnail in its chip instead of a bare name, and clicking the chip opens the
+full-size preview on a scrim - click anywhere or press Escape to close. Local
+pictures are decoded through `image_load_file()` in `imagecache.c`, cached by
+path, and never touch the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
+attaches files at startup and `CLAYCORD_UI_PREVIEW=1` opens the preview, which
+is how the screenshots and CI cover the two.
+
+Send posts
+them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
+8 MB per file, four files), with `src/net/http.c` writing a length-delimited body
+so binary parts survive. A file that cannot be read is reported and dropped
+rather than failing the whole message.
+
 ## How it works
 
 | Area | File |
 | --- | --- |
 | Entry point, frame loop, PNG screenshots | `src/main.c` |
-| Nuklear context, fonts, framebuffer | `src/nk_app.c`, `src/nk_app.h` |
-| Nuklear configuration | `src/nk_config.h`, `src/nk_impl.c` |
-| UI (Nuklear widgets, layout, input) | `src/ui.c` |
+| UI: Clay element declarations, input routing | `src/ui.c` |
+| Clay render commands -> primitives | `src/render.c` |
+| Software rasteriser (rects, borders, clips, masks) | `src/gfx.c`, `src/gfx.h` |
+| Text: bidi, shaping, glyph atlas, drawing | `src/font.c`, `src/font.h` |
+| Single-line text editor model | `src/textfield.c`, `src/textfield.h` |
+| Palettes | `src/theme.c` |
 | Window/event platform (X11) | `src/platform_x11.c` |
 | Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
+| Saved logins, AES-256-GCM store | `src/profile.c`, `src/profile.h` |
+| Avatars/icons/local picture decode | `src/imagecache.c` |
 | HTTPS client (OpenSSL) | `src/net/http.c` |
 | WebSocket client | `src/net/websocket.c` |
 | cJSON helpers | `src/net/json.c` |
 | Login + gateway + REST | `src/net/discord.c` |
 | base64 / sha1 / url utils | `src/util.c` |
-| vendored Nuklear + rawfb backend | `vendor/nuklear/` |
-| PNG writer | `vendor/stb/stb_image_write.h` |
+| Clay layout engine | `vendor/clay.h` (+ `src/clay_impl.c`) |
+| PNG writer, TrueType rasteriser | `vendor/stb/stb_image_write.h`, `stb_truetype.h` |
 
-The UI thread builds one Nuklear window per frame (`nk_begin` → widgets and
-canvas draws → `nk_end`), and `nk_rawfb_render()` turns the resulting command
-buffer into pixels; a background thread owns all network I/O (REST + gateway
-WebSocket) and pushes results into the shared `AppState` under a mutex. No
+The UI thread declares one Clay layout per frame (`Clay_BeginLayout()` →
+elements → `Clay_EndLayout()`), `src/render.c` walks the resulting command list
+and `src/gfx.c` paints it; a background thread owns all network I/O (REST +
+gateway WebSocket) and pushes results into the shared `AppState` under a
+mutex. No
 network call ever runs on the UI thread - token *and* email/password login are
 handed to worker threads - so a slow or unreachable Discord can never freeze
 the window. The model is only reachable through `src/state.h`: collections are
@@ -223,36 +485,104 @@ claycord prints `window teardown is taking too long, exiting anyway` and exits.
   for a TOTP code and posts `/auth/mfa/totp` with the returned ticket.
 - **Channels:** guild list, channel list, message history (`GET /channels/{id}/messages`)
   and sending (`POST /channels/{id}/messages`), plus live `MESSAGE_CREATE` events.
+- **Servers and DMs:** `READY` only carries guild *ids* (names come later with
+  `GUILD_CREATE`) and no longer lists DM channels at all, so after `READY` the
+  client also asks REST for `/users/@me/guilds` and `/users/@me/channels`. New
+  DMs arrive as `CHANNEL_CREATE`. "Direct Messages" sits at the top of the rail.
 
 > Discord's user-account gateway requires the appropriate intents (see
 > `src/config.h`). This project is an experiment and is not affiliated with Discord.
+
+## Text: Arabic and RTL
+
+Text goes through three stages in `src/font.c`:
+
+1. **Bidi** — FriBidi orders the characters of a line the way they are read:
+   an Arabic line runs right to left, a Latin word or a number inside it runs
+   left to right, and punctuation stays with the run it belongs to.
+2. **Shaping** — HarfBuzz turns each directional run into glyph ids and
+   advances, so letters join (`مرحبا` is not four isolated shapes), marks
+   position themselves, and ligatures form.
+3. **Raster** — stb_truetype rasterises each glyph once per (size, glyph) into
+   a shared 8-bit atlas; drawing is then tinted blits.
+
+Both libraries are optional at build time. Without them Claycord still draws
+Latin, but it says `Arabic shaping off` at startup and Arabic appears as
+isolated, left-to-right letters — visibly wrong rather than silently wrong.
+`--self-test` checks the difference: the shaped form of a word must be
+narrower than the sum of its isolated letters. The demo line
+(`CLAYCORD_DEMO=1`) mixes Arabic, Latin and a number so CI can render the case
+where bidi and shaping have to agree, and keeps the PNG as an artifact.
+
+Screenshots are hard to assert on, so `--text-probe STRING` prints the same
+stage outputs as numbers:
+
+```
+$ ./claycord --text-probe "مرحبا Claycord 0.2"
+text-probe: px=16 shaping=on (HarfBuzz + FriBidi)
+text-probe: 18 code points: U+0645 U+0631 ...
+text-probe: base direction RTL
+text-probe: visual order: U+0043 U+006C ... U+FE8E U+FE92 U+FEA3 U+FEAE U+FEE3
+text-probe: shaped width 142.6 px
+text-probe: isolated width 153.4 px (joined)
+```
+
+CI requires `shaping=on`, `(joined)`, `base direction RTL` and the Latin word
+first in the visual order — i.e. the whole pipeline, not just "it compiled".
+
+The release binary is supposed to run on a machine with no HarfBuzz installed,
+so the 64-bit build links both libraries statically. Ubuntu's
+`libharfbuzz-dev` ships no static archive, so CI builds a minimal one (no
+freetype, glib, icu or cairo — the shaper needs none of them) plus a static
+FriBidi into a prefix under `$RUNNER_TEMP`, and points `PKG_CONFIG_PATH` at it
+before running `make STATIC_HB=1`:
+
+```sh
+meson setup build-hb harfbuzz-10.1.0 --default-library=static --libdir=lib \
+  --prefix=/opt/static-text -Dtests=disabled -Ddocs=disabled \
+  -Dutilities=disabled -Dfreetype=disabled -Dglib=disabled -Dicu=disabled \
+  -Dcairo=disabled -Dgraphite2=disabled && ninja -C build-hb && ninja -C build-hb install
+PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig make STATIC_HB=1
+```
+
+`verify` in CI fails if `ldd claycord-linux-64` mentions `libharfbuzz` or
+`libfribidi` at all, so a silent fallback to the shared library cannot ship.
 
 ## Continuous Integration & Releases
 
 `.github/workflows/build.yml` builds **two** Linux targets on every push / PR
 and produces a GitHub Release on version tags (`v*`):
 
-| Target | Runner | Renderer |
-| --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | Nuklear raw framebuffer (CPU only) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | Nuklear raw framebuffer (CPU only) |
+| Target | Runner | Renderer | Text |
+| --- | --- | --- | --- |
+| Linux 64-bit | `ubuntu-latest` | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi, linked statically |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi when the 32-bit packages exist |
 
 Each job:
 
-1. Installs only `libx11-dev` and `libssl-dev` — no GL, GLFW, SDL or raylib.
+1. Installs `libx11-dev`, `libssl-dev`, `libharfbuzz-dev`, `libfribidi-dev`, a
+   TrueType font, a colour emoji font and the GL/GLX headers — no graphics
+   toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
-3. Fails if the binary links `libGL`, `libEGL`, `libSDL`, `libglfw` or a shared
-   `libraylib`, and checks that the software renderer string is compiled in.
-4. Runs the headless render self-test and a windowed `Xvfb` render test,
-   asserting the frame is not blank and uploading the PNGs.
+3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
+   `libglfw`, `libraylib`), and checks that the software renderer string is
+   compiled in.
+4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
+   JSON helpers, emoji decoding, and a UI self-test that drives a real headless
+   surface through clicking, typing, replying and attaching), the headless
+   render self-test, the offline end-to-end test against a mock Discord
+   (`tests/e2e.sh`, which now also checks that a custom emoji is fetched and
+   decoded), and a windowed `Xvfb` render test that asserts the frame is neither
+   blank nor missing a colour channel - and that the OpenGL present path is used
+   when the display offers GLX.
 5. Uploads the binary as a release artifact.
 
-To cut a release, push a tag:
+### A release per merge
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+Every merge to `main` is published automatically as `v0.2.<run number>` with
+`claycord-linux-64` and `claycord-linux-32` attached, so `main` always has a
+downloadable build and old builds stay available. The 64-bit binary links
+HarfBuzz and FriBidi **statically**, so it runs without installing anything.
 
-The workflow then builds both targets and publishes a release with
-`claycord-linux-64` and `claycord-linux-32`.
+Pushing a tag instead (`git tag v0.2.10 && git push origin v0.2.10`) releases
+that exact tag, which is the way to publish a hand-picked build.

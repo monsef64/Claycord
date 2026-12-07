@@ -26,8 +26,24 @@ bool discord_login_credentials(const char *email, const char *password,
 /* Ask the network thread to lazily load a channel's history (idempotent-ish). */
 void discord_fetch_messages(const char *channel_id);
 
+/* Ask the network thread for a guild's channel list (GET /guilds/{id}/channels).
+ * Called when a server is selected, so the sidebar fills in even when
+ * GUILD_CREATE is late or never arrives. */
+void discord_fetch_channels(const char *guild_id);
+
 /* Send a chat message to a channel (via REST; the gateway echoes it back). */
 void discord_send_message(const char *channel_id, const char *content);
+
+/* Same, but as a reply: Discord wants a message_reference object naming the
+ * message being answered. */
+void discord_send_reply(const char *channel_id, const char *content,
+                        const char *reply_to_id);
+
+/* Send with files. `paths` are local files, at most four, 8 MB each; they go
+ * up as a multipart upload together with the text. */
+void discord_send_attachments(const char *channel_id, const char *content,
+                              const char *reply_to_id, const char *const *paths,
+                              int npaths);
 
 /* Tear down the network thread (logout / quit). */
 void discord_shutdown(void);

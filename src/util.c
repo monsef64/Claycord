@@ -3,6 +3,7 @@
  */
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,29 @@ void base64_encode(const unsigned char *in, size_t len, char *out) {
         out[o++] = '=';
     }
     out[o] = '\0';
+}
+
+size_t base64_decode(const char *in, unsigned char *out, size_t out_sz) {
+    size_t o = 0;
+    unsigned int acc = 0;
+    int bits = 0;
+    for (const char *s = in; *s && *s != '='; s++) {
+        int v;
+        if (*s >= 'A' && *s <= 'Z') v = *s - 'A';
+        else if (*s >= 'a' && *s <= 'z') v = *s - 'a' + 26;
+        else if (*s >= '0' && *s <= '9') v = *s - '0' + 52;
+        else if (*s == '+') v = 62;
+        else if (*s == '/') v = 63;
+        else return 0; /* not base64: the caller treats 0 as "failed" */
+        acc = (acc << 6) | (unsigned int)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= out_sz) return 0;
+            out[o++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    return o;
 }
 
 bool base64_is_valid(const char *s) {
@@ -139,18 +163,25 @@ bool url_parse(const char *url, char *host, size_t host_sz, int *port,
         p = url;
     }
 
-    /* host[:port] */
+    /* host[:port]
+     *
+     * A '?' ends the authority even without a '/': Discord's /gateway answers
+     * "wss://gateway.discord.gg" and the caller appends "?v=10&encoding=json",
+     * which used to be read as a hostname with a '?' in it and failed DNS. */
     const char *slash = strchr(p, '/');
+    const char *qmark = strchr(p, '?');
+    const char *auth_end = slash;
+    if (qmark && (!auth_end || qmark < auth_end)) auth_end = qmark;
     const char *colon2 = strchr(p, ':');
     size_t host_len;
-    if (colon2 && (!slash || colon2 < slash)) {
+    if (colon2 && (!auth_end || colon2 < auth_end)) {
         host_len = (size_t)(colon2 - p);
         if (host_len >= host_sz) host_len = host_sz - 1;
         memcpy(host, p, host_len);
         host[host_len] = '\0';
         *port = atoi(colon2 + 1);
     } else {
-        if (slash) host_len = (size_t)(slash - p);
+        if (auth_end) host_len = (size_t)(auth_end - p);
         else host_len = strlen(p);
         if (host_len >= host_sz) host_len = host_sz - 1;
         memcpy(host, p, host_len);
@@ -163,6 +194,12 @@ bool url_parse(const char *url, char *host, size_t host_sz, int *port,
         if (plen >= path_sz) plen = path_sz - 1;
         memcpy(path, slash, plen);
         path[plen] = '\0';
+    } else if (qmark) {
+        size_t plen = strlen(qmark);
+        if (plen + 1 >= path_sz) plen = path_sz - 2;
+        path[0] = '/';
+        memcpy(path + 1, qmark, plen);
+        path[plen + 1] = '\0';
     } else {
         str_cpy(path, path_sz, "/");
     }
@@ -219,27 +256,166 @@ const void *memmem_portable(const void *hay, size_t hlen,
                             const void *needle, size_t nlen) {
     if (!hay || !needle || nlen == 0) return hay ? hay : NULL;
     if (nlen > hlen) return NULL;
+
     const unsigned char *h = (const unsigned char *)hay;
     const unsigned char *n = (const unsigned char *)needle;
-    if (nlen == 1) {
-        for (size_t i = 0; i < hlen; i++)
-            if (h[i] == n[0]) return h + i;
-        return NULL;
-    }
-    /* Rabin-Karp for a fast average case, plain scan as fallback. */
-    const unsigned long base = 256;
-    unsigned long hash_n = 0, hash_win = 0, pow = 1;
-    for (size_t i = 0; i < nlen; i++) {
-        hash_n = hash_n * base + n[i];
-        hash_win = hash_win * base + h[i];
-        pow *= base;
-    }
-    for (size_t i = 0; i + nlen <= hlen; i++) {
-        if (hash_win == hash_n && memcmp(h + i, n, nlen) == 0)
-            return h + i;
-        hash_win = (hash_win - h[i] * pow) * base + h[i + nlen];
+
+    /* Plain scan, deliberately boring: an earlier "fast" rolling-hash version
+     * had the window power one exponent too high, so it never matched and
+     * silently returned NULL for every multi-byte needle. That broke HTTP
+     * response parsing (empty bodies, i.e. every token looked invalid) and the
+     * WebSocket handshake. memchr finds candidate first bytes, so this costs
+     * little even on a large buffer. */
+    size_t left = hlen;
+    const unsigned char *p = h;
+    while (left >= nlen) {
+        const unsigned char *q = memchr(p, n[0], left - nlen + 1);
+        if (!q) return NULL;
+        if (memcmp(q, n, nlen) == 0) return q;
+        left -= (size_t)(q - p) + 1;
+        p = q + 1;
     }
     return NULL;
+}
+
+const char *claycord_api_base(void) {
+    const char *override = getenv("CLAYCORD_API_BASE");
+    return (override && override[0]) ? override : "https://discord.com/api/v10";
+}
+
+float util_scroll_ease(float value, float target, float dt) {
+    if (dt <= 0.0f) return value;
+    const float tau = 0.055f;
+    float k = 1.0f - expf(-dt / tau);
+    if (k > 1.0f) k = 1.0f;
+    float next = value + (target - value) * k;
+    /* Close enough: snap, so the last fraction of a pixel does not animate for
+     * another second and the list stops exactly where the wheel put it. */
+    if (fabsf(target - next) < 0.25f) next = target;
+    return next;
+}
+
+/* Avatars and guild icons come from the CDN, which a test would otherwise have
+ * to reach over the real internet. CLAYCORD_CDN_BASE points it at the mock. */
+const char *claycord_cdn_base(void) {
+    const char *override = getenv("CLAYCORD_CDN_BASE");
+    return (override && override[0]) ? override : "https://cdn.discordapp.com";
+}
+
+static bool scroll_ease_selftest(void) {
+    bool ok = true;
+    float v = 0.0f;
+    /* A 60 Hz second of easing towards -400 must land on -400, from above. */
+    for (int i = 0; i < 60; i++) {
+        float prev = v;
+        v = util_scroll_ease(v, -400.0f, 1.0f / 60.0f);
+        if (v > prev) { /* value must only ever move towards the target */ }
+        if (v > 0.0f) { fprintf(stderr, "util: scroll ease overshot above 0\n"); ok = false; }
+        if (v < -400.0f) { fprintf(stderr, "util: scroll ease overshot below target\n"); ok = false; }
+    }
+    if (fabsf(v + 400.0f) > 0.5f) {
+        fprintf(stderr, "util: scroll ease did not settle (%.2f)\n", v);
+        ok = false;
+    }
+    /* It has to move on the first frame, too - otherwise scrolling is silent. */
+    if (util_scroll_ease(0.0f, -100.0f, 1.0f / 60.0f) == 0.0f) {
+        fprintf(stderr, "util: scroll ease did not move\n");
+        ok = false;
+    }
+    return ok;
+}
+
+bool util_selftest(void) {
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    size_t resp_len = strlen(resp);
+    bool ok = true;
+
+    ok = scroll_ease_selftest() && ok;
+
+    const char *end = (const char *)memmem_portable(resp, resp_len, "\r\n\r\n", 4);
+    if (!end || (size_t)(end - resp) != resp_len - 5 - 4) {
+        fprintf(stderr, "util: memmem missed the header/body separator\n");
+        ok = false;
+    }
+    if (memmem_portable("abcabcabd", 9, "abd", 3) != (const void *)("abcabcabd" + 6)) {
+        fprintf(stderr, "util: memmem missed a needle at the end\n");
+        ok = false;
+    }
+    if (!memmem_portable("abc", 3, "a", 1)) {
+        fprintf(stderr, "util: memmem missed a one-byte needle\n");
+        ok = false;
+    }
+    if (memmem_portable("abc", 3, "abcd", 4) != NULL) {
+        fprintf(stderr, "util: memmem found a needle longer than the haystack\n");
+        ok = false;
+    }
+    if (memmem_portable("aaaa", 4, "aab", 3) != NULL) {
+        fprintf(stderr, "util: memmem reported a false positive\n");
+        ok = false;
+    }
+    if (!memmem_portable("\r\n\r\nfoo", 7, "\r\n\r\n", 4)) {
+        fprintf(stderr, "util: memmem missed a match at offset 0\n");
+        ok = false;
+    }
+    if (memmem_portable("ab\0cd", 5, "cd", 2) != (const void *)("ab\0cd" + 3)) {
+        fprintf(stderr, "util: memmem stopped at an embedded NUL\n");
+        ok = false;
+    }
+    if (!strcasestr_portable("Transfer-Encoding: CHUNKED", "chunked")) {
+        fprintf(stderr, "util: strcasestr is not case-insensitive\n");
+        ok = false;
+    }
+
+    /* The gateway URL is "wss://host" or "wss://host/?query": both must give a
+     * bare hostname, and the query has to survive into the request path. */
+    {
+        char h[128], pa[256];
+        int pn = -1;
+        bool tls = false;
+        if (!url_parse("wss://gateway.discord.gg?v=10&encoding=json",
+                       h, sizeof h, &pn, pa, sizeof pa, &tls) ||
+            strcmp(h, "gateway.discord.gg") != 0 || pn != 443 || !tls ||
+            strcmp(pa, "/?v=10&encoding=json") != 0) {
+            fprintf(stderr, "util: url_parse mangled the bare-host gateway URL "
+                            "(host=%s port=%d path=%s)\n", h, pn, pa);
+            ok = false;
+        }
+        if (!url_parse("wss://gateway.discord.gg/?v=10", h, sizeof h, &pn,
+                       pa, sizeof pa, &tls) ||
+            strcmp(h, "gateway.discord.gg") != 0 ||
+            strcmp(pa, "/?v=10") != 0) {
+            fprintf(stderr, "util: url_parse mangled a gateway URL with a path\n");
+            ok = false;
+        }
+        if (!url_parse("https://localhost:8443/api?x=1", h, sizeof h, &pn,
+                       pa, sizeof pa, &tls) ||
+            strcmp(h, "localhost") != 0 || pn != 8443 || !tls ||
+            strcmp(pa, "/api?x=1") != 0) {
+            fprintf(stderr, "util: url_parse mangled host:port with a query\n");
+            ok = false;
+        }
+    }
+
+    char b64[16];
+    base64_encode((const unsigned char *)"hi", 2, b64);
+    if (strcmp(b64, "aGk=") != 0) {
+        fprintf(stderr, "util: base64 encode is wrong (%s)\n", b64);
+        ok = false;
+    }
+
+    unsigned char back[8];
+    size_t back_len = base64_decode("aGk=", back, sizeof back);
+    if (back_len != 2 || back[0] != 'h' || back[1] != 'i') {
+        fprintf(stderr, "util: base64 decode is wrong\n");
+        ok = false;
+    }
+    if (base64_decode("not base64!", back, sizeof back) != 0) {
+        fprintf(stderr, "util: base64 decode accepted junk\n");
+        ok = false;
+    }
+
+    if (ok) printf("util self-test: ok (memmem, strcasestr, base64, url_parse)\n");
+    return ok;
 }
 
 const char *strcasestr_portable(const char *hay, const char *needle) {

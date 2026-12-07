@@ -15,6 +15,7 @@
 #include "websocket.h"
 #include "json.h"
 #include "state.h"
+#include "emoji.h"
 #include "util.h"
 #include "config.h"
 
@@ -29,6 +30,8 @@
 #include <sys/time.h>
 #include <cJSON.h>
 
+static void add_channels_from_array(const char *guild_id, cJSON *channels);
+
 /* ---- static state -------------------------------------------------------- */
 static bool        g_running = false;
 static bool        g_stop    = false;
@@ -41,13 +44,21 @@ static bool g_super_init = false;
 
 /* Outgoing command queue (UI -> net thread). */
 #define QMAX 64
-typedef struct { int type; char channel_id[32]; char content[CONTENT_MAX]; } NetCmd;
+typedef struct {
+    int type;
+    char channel_id[32];
+    char content[CONTENT_MAX];
+    char reply_to[32];   /* message id being answered, empty when not a reply */
+    int attach_count;
+    char attach[4][512]; /* file paths to upload with this message */
+} NetCmd;
 static NetCmd        g_queue[QMAX];
 static int           g_q_head = 0, g_q_tail = 0;
 static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #define NETCMD_FETCH 1
 #define NETCMD_SEND  2
+#define NETCMD_CHANNELS 3
 
 static const char *SUPER_PROPERTIES =
     "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
@@ -224,7 +235,21 @@ static bool get_gateway_url(char *out, size_t out_sz) {
     if (!rest_get_json(url, &j)) return false;
     const char *u = j_get_str_path(j, "url", NULL);
     if (!u) { cJSON_Delete(j); return false; }
-    snprintf(out, out_sz, "%s?v=10&encoding=json", u);
+    /* Discord answers "wss://gateway.discord.gg" with no path at all. The
+     * query has to be attached to a path ("/?v=10&encoding=json"), otherwise
+     * it becomes part of the hostname and DNS fails. */
+    if (strchr(u, '?')) {
+        snprintf(out, out_sz, "%s&v=10&encoding=json", u);
+    } else {
+        size_t n = strlen(u);
+        bool has_path = false;
+        const char *scheme = strstr(u, "://");
+        if (scheme && strchr(scheme + 3, '/')) has_path = true;
+        if (has_path || (n && u[n - 1] == '/'))
+            snprintf(out, out_sz, "%s?v=10&encoding=json", u);
+        else
+            snprintf(out, out_sz, "%s/?v=10&encoding=json", u);
+    }
     cJSON_Delete(j);
     return true;
 }
@@ -290,6 +315,69 @@ static bool get_me(void) {
     return g_app.user_id[0] != '\0';
 }
 
+/* One place that turns a Discord message object into our Message. Both the
+ * REST history and MESSAGE_CREATE go through it, so a reply and a reaction set
+ * look the same however the message arrived. */
+static void message_from_json(cJSON *m, Message *msg) {
+    if (!m || !msg) return;
+    memset(msg, 0, sizeof *msg);
+    j_copy_str(m, "id", msg->id, sizeof msg->id);
+
+    /* Custom emoji arrive as <:name:id> in the text; rewrite them to private
+     * use code points now so measuring and drawing treat them as one glyph. */
+    const char *content = j_get_str(m, "content");
+    emoji_rewrite(content ? content : "", msg->content, (int)sizeof msg->content);
+    j_copy_str(m, "timestamp", msg->timestamp, sizeof msg->timestamp);
+
+    cJSON *author = cJSON_GetObjectItemCaseSensitive(m, "author");
+    if (author) {
+        j_copy_str(author, "id", msg->author_id, sizeof msg->author_id);
+        j_copy_str(author, "avatar", msg->author_avatar, sizeof msg->author_avatar);
+        const char *an = j_get_str(author, "global_name");
+        j_copy_str(author, an ? "global_name" : "username", msg->author_name,
+                   sizeof msg->author_name);
+        msg->bot = j_get_bool(author, "bot", false);
+    }
+    if (msg->author_id[0] && strcmp(msg->author_id, g_app.user_id) == 0)
+        msg->is_self = true;
+
+    cJSON *ref = cJSON_GetObjectItemCaseSensitive(m, "referenced_message");
+    if (cJSON_IsObject(ref)) {
+        msg->has_reply = true;
+        cJSON *ra = cJSON_GetObjectItemCaseSensitive(ref, "author");
+        const char *rn = ra ? j_get_str(ra, "global_name") : NULL;
+        if (!rn && ra) rn = j_get_str(ra, "username");
+        str_cpy(msg->reply_author, sizeof msg->reply_author, rn ? rn : "");
+        char tmp[CONTENT_MAX];
+        emoji_rewrite(j_get_str(ref, "content") ? j_get_str(ref, "content") : "",
+                      tmp, (int)sizeof tmp);
+        str_cpy(msg->reply_content, sizeof msg->reply_content, tmp);
+    } else {
+        cJSON *reftype = cJSON_GetObjectItemCaseSensitive(m, "type");
+        /* Type 19 is a reply whose parent Discord no longer sends. */
+        if (cJSON_IsNumber(reftype) && reftype->valueint == 19) msg->has_reply = true;
+    }
+
+    cJSON *reactions = cJSON_GetObjectItemCaseSensitive(m, "reactions");
+    if (cJSON_IsArray(reactions)) {
+        int n = cJSON_GetArraySize(reactions);
+        for (int i = 0; i < n && msg->reaction_count < MAX_REACTIONS; i++) {
+            cJSON *r = cJSON_GetArrayItem(reactions, i);
+            if (!cJSON_IsObject(r)) continue;
+            cJSON *e = cJSON_GetObjectItemCaseSensitive(r, "emoji");
+            if (!cJSON_IsObject(e)) continue;
+            Reaction *out = &msg->reactions[msg->reaction_count];
+            memset(out, 0, sizeof *out);
+            j_copy_str(e, "id", out->emoji_id, sizeof out->emoji_id);
+            const char *name = j_get_str(e, "name");
+            if (name) emoji_rewrite(name, out->emoji, (int)sizeof out->emoji);
+            out->count = (int)j_get_int(r, "count", 1);
+            out->me = j_get_bool(r, "me", false);
+            if (out->emoji[0] || out->emoji_id[0]) msg->reaction_count++;
+        }
+    }
+}
+
 static void get_messages(const char *channel_id) {
     if (!channel_id || !channel_id[0]) return;
     char url[640];
@@ -304,46 +392,193 @@ static void get_messages(const char *channel_id) {
         cJSON *m = cJSON_GetArrayItem(j, i);
         if (!cJSON_IsObject(m)) continue;
         Message msg;
-        memset(&msg, 0, sizeof msg);
-        j_copy_str(m, "id", msg.id, sizeof msg.id);
-        j_copy_str(m, "content", msg.content, sizeof msg.content);
-        j_copy_str(m, "timestamp", msg.timestamp, sizeof msg.timestamp);
-        cJSON *author = cJSON_GetObjectItemCaseSensitive(m, "author");
-        if (author) {
-            j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
-            const char *an = j_get_str(author, "global_name");
-            j_copy_str(author, an ? "global_name" : "username", msg.author_name,
-                       sizeof msg.author_name);
-            msg.bot = j_get_bool(author, "bot", false);
-        }
-        if (msg.author_id[0] && strcmp(msg.author_id, g_app.user_id) == 0)
-            msg.is_self = true;
+        message_from_json(m, &msg);
         state_add_message(channel_id, &msg);
     }
     cJSON_Delete(j);
 }
 
-static void send_message(const char *channel_id, const char *content) {
-    if (!channel_id || !channel_id[0] || !content || !content[0]) return;
+/* Only READY's guild list is guaranteed to arrive; GUILD_CREATE carries the
+ * channels but can lag by seconds (or never, for big guilds). Selecting a
+ * server therefore asks REST for its channels, so the sidebar shows names
+ * immediately instead of an empty column. */
+static void fetch_channels(const char *guild_id) {
+    if (!guild_id || !guild_id[0]) return;
+    char url[640];
+    snprintf(url, sizeof url, "%s/guilds/%s/channels", DISCORD_API_BASE, guild_id);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    add_channels_from_array(guild_id, j);
+    cJSON_Delete(j);
+}
+
+/* ---- attachments --------------------------------------------------------- */
+
+typedef struct {
+    unsigned char *data;
+    size_t len, cap;
+} ByteBuf;
+
+static bool buf_add(ByteBuf *b, const void *p, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        unsigned char *nd = realloc(b->data, ncap);
+        if (!nd) return false;
+        b->data = nd;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return true;
+}
+static bool buf_add_str(ByteBuf *b, const char *s) { return buf_add(b, s, strlen(s)); }
+
+static const char *mime_for(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "application/octet-stream";
+    if (!strcasecmp(dot, ".png")) return "image/png";
+    if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) return "image/jpeg";
+    if (!strcasecmp(dot, ".gif")) return "image/gif";
+    if (!strcasecmp(dot, ".webp")) return "image/webp";
+    if (!strcasecmp(dot, ".mp4")) return "video/mp4";
+    if (!strcasecmp(dot, ".txt") || !strcasecmp(dot, ".log")) return "text/plain";
+    if (!strcasecmp(dot, ".pdf")) return "application/pdf";
+    if (!strcasecmp(dot, ".zip")) return "application/zip";
+    if (!strcasecmp(dot, ".json")) return "application/json";
+    return "application/octet-stream";
+}
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+/* Read a file whole, with Discord's 8 MB attachment limit as the ceiling. */
+static unsigned char *read_whole(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n <= 0 || n > 8 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    unsigned char *buf = malloc((size_t)n);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) { free(buf); return NULL; }
+    *out_len = got;
+    return buf;
+}
+
+/* POST one message, with or without files. With files the body is
+ * multipart/form-data: a payload_json part carrying the text (and the reply
+ * reference) and one files[n] part per attachment, which is what Discord
+ * expects. */
+static void post_message(const char *channel_id, const char *content,
+                         const char *reply_to, const NetCmd *cmd) {
+    if (!channel_id || !channel_id[0]) return;
+    if ((!content || !content[0]) && (!cmd || cmd->attach_count == 0)) return;
     char url[640];
     snprintf(url, sizeof url, "%s/channels/%s/messages", DISCORD_API_BASE,
              channel_id);
 
+    int nfiles = cmd ? cmd->attach_count : 0;
+    if (nfiles > 4) nfiles = 4;
+
     cJSON *body = cJSON_CreateObject();
-    cJSON_AddStringToObject(body, "content", content);
+    if (content && content[0]) cJSON_AddStringToObject(body, "content", content);
+    if (reply_to && reply_to[0]) {
+        cJSON *ref = cJSON_CreateObject();
+        cJSON_AddStringToObject(ref, "message_id", reply_to);
+        cJSON_AddBoolToObject(ref, "fail_if_not_exists", 0);
+        cJSON_AddItemToObject(body, "message_reference", ref);
+    }
+    if (nfiles > 0) {
+        cJSON *arr = cJSON_AddArrayToObject(body, "attachments");
+        for (int i = 0; i < nfiles; i++) {
+            cJSON *a = cJSON_CreateObject();
+            char idbuf[8];
+            snprintf(idbuf, sizeof idbuf, "%d", i);
+            cJSON_AddStringToObject(a, "id", idbuf);
+            cJSON_AddStringToObject(a, "filename", base_name(cmd->attach[i]));
+            cJSON_AddItemToArray(arr, a);
+        }
+    }
     char *body_str = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
+    if (!body_str) return;
 
     char *hdrs[8];
     int n = build_headers(hdrs, 8, true);
+    char ctype[128] = "";
     HttpResponse r;
-    http_request("POST", url, body_str, (const char **)hdrs, n, &r);
-    http_response_free(&r);
+
+    if (nfiles == 0) {
+        http_request("POST", url, body_str, (const char **)hdrs, n, &r);
+        http_response_free(&r);
+        free(body_str);
+        return;
+    }
+
+    char boundary[48];
+    snprintf(boundary, sizeof boundary, "----claycord%ld%lx", (long)time(NULL),
+             (unsigned long)(uintptr_t)cmd);
+    snprintf(ctype, sizeof ctype, "multipart/form-data; boundary=%s", boundary);
+
+    ByteBuf mb;
+    memset(&mb, 0, sizeof mb);
+    bool ok = buf_add(&mb, "--", 2) && buf_add_str(&mb, boundary) &&
+              buf_add_str(&mb, "\r\nContent-Disposition: form-data; "
+                                "name=\"payload_json\"\r\n"
+                                "Content-Type: application/json\r\n\r\n") &&
+              buf_add_str(&mb, body_str) && buf_add_str(&mb, "\r\n");
+
+    for (int i = 0; i < nfiles && ok; i++) {
+        size_t len = 0;
+        unsigned char *data = read_whole(cmd->attach[i], &len);
+        if (!data) {
+            fprintf(stderr, "claycord: cannot read attachment '%s', sending "
+                            "the message without it\n", cmd->attach[i]);
+            continue;
+        }
+        char part[640];
+        snprintf(part, sizeof part,
+                 "--%s\r\nContent-Disposition: form-data; name=\"files[%d]\"; "
+                 "filename=\"%s\"\r\nContent-Type: %s\r\n\r\n",
+                 boundary, i, base_name(cmd->attach[i]), mime_for(cmd->attach[i]));
+        ok = buf_add_str(&mb, part) && buf_add(&mb, data, len) &&
+             buf_add_str(&mb, "\r\n");
+        free(data);
+    }
+    if (ok) {
+        char tail[80];
+        snprintf(tail, sizeof tail, "--%s--\r\n", boundary);
+        ok = buf_add_str(&mb, tail);
+    }
+
+    if (ok) {
+        char *mhdrs[9];
+        int mn = 0;
+        for (int i = 0; i < n && mn < 8; i++) mhdrs[mn++] = hdrs[i];
+        char cth[192];
+        snprintf(cth, sizeof cth, "Content-Type: %s", ctype);
+        mhdrs[mn++] = cth;
+        http_request_n("POST", url, mb.data, mb.len, ctype,
+                       (const char **)mhdrs, mn, &r);
+        http_response_free(&r);
+    }
+    free(mb.data);
     free(body_str);
 }
 
 /* ---- queue --------------------------------------------------------------- */
-static void enqueue(int type, const char *channel_id, const char *content) {
+static void enqueue_ex(int type, const char *channel_id, const char *content,
+                       const char *reply_to, const char *const *paths, int npaths) {
     pthread_mutex_lock(&g_q_mutex);
     int next = (g_q_tail + 1) % QMAX;
     if (next == g_q_head) { /* full: drop */ pthread_mutex_unlock(&g_q_mutex); return; }
@@ -352,6 +587,19 @@ static void enqueue(int type, const char *channel_id, const char *content) {
     if (content)
         str_cpy(g_queue[g_q_tail].content, sizeof g_queue[g_q_tail].content, content);
     else g_queue[g_q_tail].content[0] = '\0';
+    if (reply_to)
+        str_cpy(g_queue[g_q_tail].reply_to, sizeof g_queue[g_q_tail].reply_to, reply_to);
+    else g_queue[g_q_tail].reply_to[0] = '\0';
+    int na = 0;
+    if (paths) {
+        for (int i = 0; i < npaths && na < 4; i++) {
+            if (!paths[i] || !paths[i][0]) continue;
+            str_cpy(g_queue[g_q_tail].attach[na], sizeof g_queue[g_q_tail].attach[na],
+                    paths[i]);
+            na++;
+        }
+    }
+    g_queue[g_q_tail].attach_count = na;
     g_queue[g_q_tail].type = type;
     g_q_tail = next;
     pthread_mutex_unlock(&g_q_mutex);
@@ -364,17 +612,33 @@ static void process_queue(void) {
         g_q_head = (g_q_head + 1) % QMAX;
         pthread_mutex_unlock(&g_q_mutex);
         if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id);
-        else if (cmd.type == NETCMD_SEND) send_message(cmd.channel_id, cmd.content);
+        else if (cmd.type == NETCMD_SEND)
+            post_message(cmd.channel_id, cmd.content, cmd.reply_to, &cmd);
+        else if (cmd.type == NETCMD_CHANNELS) fetch_channels(cmd.channel_id);
         pthread_mutex_lock(&g_q_mutex);
     }
     pthread_mutex_unlock(&g_q_mutex);
 }
 
 void discord_fetch_messages(const char *channel_id) {
-    if (g_running) enqueue(NETCMD_FETCH, channel_id, NULL);
+    if (g_running) enqueue_ex(NETCMD_FETCH, channel_id, NULL, NULL, NULL, 0);
+}
+void discord_fetch_channels(const char *guild_id) {
+    if (g_running) enqueue_ex(NETCMD_CHANNELS, guild_id, NULL, NULL, NULL, 0);
 }
 void discord_send_message(const char *channel_id, const char *content) {
-    if (g_running) enqueue(NETCMD_SEND, channel_id, content);
+    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, NULL, NULL, 0);
+}
+
+void discord_send_reply(const char *channel_id, const char *content,
+                        const char *reply_to_id) {
+    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, NULL, 0);
+}
+
+void discord_send_attachments(const char *channel_id, const char *content,
+                              const char *reply_to_id, const char *const *paths,
+                              int npaths) {
+    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, paths, npaths);
 }
 
 /* ---- gateway frame sending ---------------------------------------------- */
@@ -454,6 +718,81 @@ static void add_channels_from_array(const char *guild_id, cJSON *channels) {
     }
 }
 
+/* The rail entry that holds DM and group-DM channels. */
+#define DM_GUILD_ID "__dm__"
+#define DM_GUILD_NAME "Direct Messages"
+
+/* Discord's READY only lists guild *ids* (names arrive with GUILD_CREATE, which
+ * can be seconds later or not at all for unavailable guilds), and it stopped
+ * sending `private_channels` years ago. Both lists are therefore fetched once
+ * over REST so the rail is never empty on a healthy account. */
+static void fetch_guild_list(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me/guilds", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    int n = cJSON_GetArraySize(j), named = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *g = cJSON_GetArrayItem(j, i);
+        char id[32], name[USERNAME_MAX], icon[128];
+        j_copy_str(g, "id", id, sizeof id);
+        j_copy_str(g, "name", name, sizeof name);
+        j_copy_str(g, "icon", icon, sizeof icon);
+        if (!id[0]) continue;
+        state_add_guild(id, name, false);
+        if (icon[0]) state_set_guild_icon(id, icon);
+        if (name[0]) named++;
+    }
+    cJSON_Delete(j);
+    fprintf(stderr, "claycord: /users/@me/guilds -> %d guilds (%d named)\n", n, named);
+}
+
+static void add_dm_channel(cJSON *c) {
+    int type = (int)j_get_int(c, "type", 0);
+    if (type != 1 && type != 3) return; /* 1 = DM, 3 = group DM */
+    char id[32], name[USERNAME_MAX] = "";
+    j_copy_str(c, "id", id, sizeof id);
+    if (!id[0]) return;
+
+    /* A named group DM has a name; otherwise use the other participant. */
+    j_copy_str(c, "name", name, sizeof name);
+    if (!name[0]) {
+        cJSON *recips = cJSON_GetObjectItemCaseSensitive(c, "recipients");
+        if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
+            cJSON *r0 = cJSON_GetArrayItem(recips, 0);
+            const char *rn = j_get_str(r0, "global_name");
+            j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
+        }
+    }
+    if (!name[0]) str_cpy(name, sizeof name, "Direct Message");
+
+    state_add_guild(DM_GUILD_ID, DM_GUILD_NAME, true);
+    state_add_channel(DM_GUILD_ID, id, name, type, "");
+}
+
+static void fetch_dm_list(void) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me/channels", DISCORD_API_BASE);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    int n = cJSON_GetArraySize(j), dms = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *c = cJSON_GetArrayItem(j, i);
+        int type = (int)j_get_int(c, "type", 0);
+        if (type != 1 && type != 3) continue;
+        add_dm_channel(c);
+        dms++;
+    }
+    cJSON_Delete(j);
+    fprintf(stderr, "claycord: /users/@me/channels -> %d DM channels\n", dms);
+}
+
 static void on_ready(cJSON *d, char **session_id) {
     g_app.gateway_ready = true;
     str_cpy(g_app.status_text, sizeof g_app.status_text, "Connected");
@@ -482,24 +821,13 @@ static void on_ready(cJSON *d, char **session_id) {
         }
     }
     /* Direct messages. */
+    /* Older payloads still carry private_channels; newer ones do not, which is
+     * why fetch_dm_list() runs after READY as well. */
     cJSON *pcs = cJSON_GetObjectItemCaseSensitive(d, "private_channels");
-    if (cJSON_IsArray(pcs) && cJSON_GetArraySize(pcs) > 0) {
-        state_add_guild("__dm__", "Direct Messages", true);
+    if (cJSON_IsArray(pcs)) {
         int n = cJSON_GetArraySize(pcs);
-        for (int i = 0; i < n; i++) {
-            cJSON *pc = cJSON_GetArrayItem(pcs, i);
-            char id[32];
-            j_copy_str(pc, "id", id, sizeof id);
-            /* Use the first recipient's name as the DM title. */
-            char name[USERNAME_MAX] = "DM";
-            cJSON *recips = cJSON_GetObjectItemCaseSensitive(pc, "recipients");
-            if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
-                cJSON *r0 = cJSON_GetArrayItem(recips, 0);
-                const char *rn = j_get_str(r0, "global_name");
-                j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
-            }
-            state_add_channel("__dm__", id, name, 1, "");
-        }
+        for (int i = 0; i < n; i++)
+            add_dm_channel(cJSON_GetArrayItem(pcs, i));
     }
 }
 
@@ -509,6 +837,9 @@ static void on_guild_create(cJSON *d) {
     j_copy_str(d, "name", name, sizeof name);
     if (!id[0]) return;
     state_add_guild(id, name, false);
+    char icon[128];
+    j_copy_str(d, "icon", icon, sizeof icon);
+    if (icon[0]) state_set_guild_icon(id, icon);
     cJSON *channels = cJSON_GetObjectItemCaseSensitive(d, "channels");
     add_channels_from_array(id, channels);
     g_app.gateway_ready = true;
@@ -520,21 +851,59 @@ static void on_message_create(cJSON *d) {
     j_copy_str(d, "channel_id", channel_id, sizeof channel_id);
     if (!channel_id[0]) return;
     Message msg;
-    memset(&msg, 0, sizeof msg);
-    j_copy_str(d, "id", msg.id, sizeof msg.id);
-    j_copy_str(d, "content", msg.content, sizeof msg.content);
-    j_copy_str(d, "timestamp", msg.timestamp, sizeof msg.timestamp);
-    cJSON *author = cJSON_GetObjectItemCaseSensitive(d, "author");
-    if (author) {
-        j_copy_str(author, "id", msg.author_id, sizeof msg.author_id);
-        const char *an = j_get_str(author, "global_name");
-        j_copy_str(author, an ? "global_name" : "username", msg.author_name,
-                   sizeof msg.author_name);
-        msg.bot = j_get_bool(author, "bot", false);
-    }
-    if (msg.author_id[0] && strcmp(msg.author_id, g_app.user_id) == 0)
-        msg.is_self = true;
+    message_from_json(d, &msg);
     state_add_message(channel_id, &msg);
+}
+
+/* MESSAGE_REACTION_ADD / _REMOVE. The counts on the message we hold are
+ * adjusted in place; Discord sends one event per user, not the new total. */
+static void on_reaction(cJSON *d, bool add) {
+    if (!d) return;
+    char channel_id[32], message_id[32], emoji_id[32];
+    j_copy_str(d, "channel_id", channel_id, sizeof channel_id);
+    j_copy_str(d, "message_id", message_id, sizeof message_id);
+    cJSON *e = cJSON_GetObjectItemCaseSensitive(d, "emoji");
+    char name[32] = "";
+    if (cJSON_IsObject(e)) {
+        j_copy_str(e, "id", emoji_id, sizeof emoji_id);
+        const char *n = j_get_str(e, "name");
+        if (n) emoji_rewrite(n, name, (int)sizeof name);
+    } else {
+        emoji_id[0] = '\0';
+    }
+    char user_id[32] = "";
+    j_copy_str(d, "user_id", user_id, sizeof user_id);
+    bool me = user_id[0] && g_app.user_id[0] &&
+              strcmp(user_id, g_app.user_id) == 0;
+    if (!channel_id[0] || !message_id[0]) return;
+    state_update_reaction(channel_id, message_id, name, emoji_id, add ? 1 : -1, me);
+}
+
+/* A DM/group DM can appear at any time (someone messages you). */
+static void on_channel_create(cJSON *d) {
+    if (!d) return;
+    int type = (int)j_get_int(d, "type", 0);
+    if (type == 1 || type == 3) {
+        add_dm_channel(d);
+        return;
+    }
+    /* A channel created inside a guild we already know about. */
+    char guild_id[32], id[32], name[USERNAME_MAX], topic[1024];
+    j_copy_str(d, "guild_id", guild_id, sizeof guild_id);
+    j_copy_str(d, "id", id, sizeof id);
+    if (!guild_id[0] || !id[0]) return;
+    const char *nm = j_get_str(d, "name");
+    str_cpy(name, sizeof name, nm ? nm : "");
+    j_copy_str(d, "topic", topic, sizeof topic);
+    state_add_channel(guild_id, id, name, type, topic);
+}
+
+static void on_guild_update(cJSON *d) {
+    if (!d) return;
+    char id[32], name[USERNAME_MAX];
+    j_copy_str(d, "id", id, sizeof id);
+    j_copy_str(d, "name", name, sizeof name);
+    if (id[0] && name[0]) state_add_guild(id, name, false);
 }
 
 static int handle_dispatch(const char *t, cJSON *d, char **session_id) {
@@ -542,6 +911,10 @@ static int handle_dispatch(const char *t, cJSON *d, char **session_id) {
     if (strcmp(t, "READY") == 0)               on_ready(d, session_id);
     else if (strcmp(t, "GUILD_CREATE") == 0)    on_guild_create(d);
     else if (strcmp(t, "MESSAGE_CREATE") == 0)  on_message_create(d);
+    else if (strcmp(t, "CHANNEL_CREATE") == 0)  on_channel_create(d);
+    else if (strcmp(t, "GUILD_UPDATE") == 0)    on_guild_update(d);
+    else if (strcmp(t, "MESSAGE_REACTION_ADD") == 0)    on_reaction(d, true);
+    else if (strcmp(t, "MESSAGE_REACTION_REMOVE") == 0) on_reaction(d, false);
     /* Other events (PRESENCE, TYPING, etc.) are intentionally ignored. */
     return HM_NORMAL;
 }
@@ -619,11 +992,21 @@ static void *net_thread(void *arg) {
     char *session_id = NULL;
     bool resume = false;
     long last_seq = -1;
+    bool lists_synced = false;
     g_running = true;
 
     while (!g_stop) {
         WsConnection *ws = ws_connect(gw_url);
-        if (!ws) { sleep(2); continue; }
+        if (!ws) {
+            /* REST worked (the token got this far), so say that only the
+             * gateway is unreachable instead of leaving an empty window. */
+            if (g_app.error[0] == '\0')
+                str_cpy(g_app.error, sizeof g_app.error,
+                        "Connected to Discord, but not to its gateway: "
+                        "a proxy or firewall is blocking the WebSocket");
+            sleep(2);
+            continue;
+        }
 
         /* Wait for HELLO before identifying. */
         bool hello = false;
@@ -660,6 +1043,15 @@ static void *net_thread(void *arg) {
                 last_seq = seq;
                 free(msg);
                 if (r == HM_RECONNECT) inner_stop = true;
+
+                /* READY gave us user + guild ids; fill in the names and the DM
+                 * list from REST so the rail is populated even when
+                 * GUILD_CREATE is slow or the payload has no DM channels. */
+                if (!lists_synced && g_app.gateway_ready) {
+                    lists_synced = true;
+                    fetch_guild_list();
+                    fetch_dm_list();
+                }
             } else if (st == WS_CLOSED || st == WS_ERROR) {
                 inner_stop = true;
             }

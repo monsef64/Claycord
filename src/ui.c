@@ -1,37 +1,41 @@
 /*
- * ui.c - the Claycord user interface, built on Nuklear.
+ * ui.c - the Claycord user interface, laid out with Clay.
  *
- * Nuklear owns input (mouse, wheel, keys, text) and all drawing: this file
- * paints through nk_fill_rect / nk_fill_circle / nk_stroke_line / nk_draw_text
- * on the window canvas, and the bundled raw framebuffer backend rasterises
- * every command in software. The message composer is a real Nuklear edit
- * widget, so it gets cursor movement, selection, Ctrl+V and Enter-to-send from
- * Nuklear itself.
+ * Clay owns the layout: every pane, row and card below is declared as Clay
+ * elements, and render.c turns the resulting command list into pixels. What
+ * Clay has no concept of is text editing, so the three login fields and the
+ * composer are real single-line editors (src/textfield.c): the element draws
+ * its own background through Clay, and its text, selection, horizontal scroll
+ * and caret are drawn onto the framebuffer afterwards, clipped to the box.
  *
- * Sizing: dimensions are authored for a ~620px-tall window and multiplied by
- * ui_scale(); fonts are baked at each pixel size (see nk_app.c) so text is
- * always drawn 1:1 instead of being scaled.
- *
- * Threading: the model is only touched through the state_* API, and the
- * state_for_each_* callbacks run with the model mutex held - they must not call
- * any other state_* function, so they only record what to do after the lock is
- * released.
+ * Input arrives as a per-frame snapshot from the platform layer, so this file
+ * never sees Xlib.
  */
 #include "ui.h"
 
+#include "clay.h"
+#include "config.h"
+#include "discord.h"
+#include "font.h"
+#include "gfx.h"
+#include "emoji.h"
+#include "imagecache.h"
+#include "render.h"
+#include "state.h"
+#include "profile.h"
+#include "textfield.h"
+#include "theme.h"
+#include "util.h"
+
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
-#include "config.h"
-#include "discord.h"
-#include "state.h"
-#include "util.h"
-
-/* ---- focus targets ------------------------------------------------------- */
-/* The numbers are the ones --debug-input has always printed, so a log from an
- * older build still reads the same way (6 = token field). */
+/* Which input has the keyboard. */
 #define F_NONE     0
 #define F_TOKEN    6
 #define F_EMAIL    7
@@ -40,191 +44,455 @@
 #define F_COMPOSER 10
 
 #define C(...) (__VA_ARGS__)
+/* Dynamic Clay string from a NUL-terminated buffer. */
+#define DSTR(s) ((Clay_String){.chars = (const char *)(s), \
+                               .length = (int32_t)strlen(s), \
+                               .isStaticallyAllocated = false})
 
-static NkApp *g_app_nk;
-static struct nk_context *g_ctx;
-static double g_time;   /* seconds since start, for the blinking caret */
+#define MAX_FIELDS 4
 
-/* ---- UI scale ------------------------------------------------------------ */
-static float g_ui_scale = 1.0f;
-static float g_ui_scale_override = 0.0f;
+static Platform *g_pl;
+static double g_time;
+static float g_scale;
+static float g_scale_override;
 
-void ui_set_scale(float scale) { g_ui_scale_override = (scale > 0.0f) ? scale : 0.0f; }
-
-float ui_scale(void) { return g_ui_scale; }
-
-/* Quarter steps: keeps scaled sizes mostly integral, so glyphs land on whole
- * pixels and dragging a window does not re-bake fonts. */
-static float scale_for_height(int height) {
-    if (g_ui_scale_override > 0.0f) return g_ui_scale_override;
-
-    float s = (float)height / UI_SCALE_BASE_H;
-    if (s < UI_SCALE_MIN) s = UI_SCALE_MIN;
-    if (s > UI_SCALE_MAX) s = UI_SCALE_MAX;
-    return floorf(s * 4.0f + 0.5f) / 4.0f;
-}
-
-static float ui_f(float v) { return v * g_ui_scale; }
-
-/* ---- diagnostics counters (used by the drawing helpers) ------------------ */
-static unsigned g_stat_hovers;
-static unsigned g_stat_clicks;
-static unsigned g_stat_chars;
-static unsigned g_stat_keys;
-
-/* ---- drawing helpers ----------------------------------------------------- */
-
-static struct nk_command_buffer *canvas(void) { return nk_window_get_canvas(g_ctx); }
-
-/* A font as the UI uses it: either a baked TrueType face, or - when this
- * machine has no TTF at all - Nuklear's built-in bitmap font, which is a bare
- * nk_user_font and not an nk_font. Keeping the handle and the height together
- * is what makes both cases safe to draw with. */
-typedef struct {
-    const struct nk_user_font *handle;
-    float height;
-} UiFont;
-
-static UiFont font(float px) {
-    UiFont out = { NULL, 0.0f };
-    struct nk_font *baked = nk_app_font(g_app_nk, px * g_ui_scale);
-    if (baked) {
-        out.handle = &baked->handle;
-        out.height = baked->info.height;
-    } else if (g_ctx && g_ctx->style.font) {
-        out.handle = g_ctx->style.font;
-        out.height = g_ctx->style.font->height;
-    }
-    return out;
-}
-
-static float text_width(UiFont f, const char *s, int len) {
-    if (!f.handle || !s || len <= 0) return 0.0f;
-    return f.handle->width(f.handle->userdata, f.height, s, len);
-}
-
-static float text_width_s(UiFont f, const char *s) {
-    return s ? text_width(f, s, (int)strlen(s)) : 0.0f;
-}
-
-/* One line of text, top-left anchored. rawfb ignores a text command's
- * background colour (it only blits glyphs), so passing the foreground twice
- * leaves the panel underneath untouched. */
-static void draw_text(float x, float y, const char *s, UiFont f,
-                      struct nk_color col) {
-    if (!f.handle || !s || !s[0]) return;
-    int len = (int)strlen(s);
-    struct nk_rect r = nk_rect(x, y, text_width(f, s, len) + 2.0f, f.height);
-    nk_draw_text(canvas(), r, s, len, f.handle, col, col);
-}
-
-static void draw_text_centered(struct nk_rect box, const char *s, UiFont f,
-                               struct nk_color col) {
-    if (!f.handle || !s) return;
-    float tw = text_width_s(f, s);
-    draw_text(box.x + (box.w - tw) * 0.5f, box.y + (box.h - f.height) * 0.5f, s, f, col);
-}
-
-/* Greedy word wrap. Always measures; paints too when `paint` is set, and
- * returns the height consumed either way. */
-static float wrap_text(struct nk_rect box, const char *s, UiFont f,
-                       struct nk_color col, bool paint) {
-    if (!f.handle || !s || !s[0] || box.w <= 1.0f) return 0.0f;
-
-    const float lh = f.height + ui_f(4);
-    const int len = (int)strlen(s);
-    float y = box.y;
-    int start = 0;
-
-    while (start < len) {
-        int line_end = start;
-        int last_break = -1;
-
-        while (line_end < len) {
-            int probe = line_end;
-            while (probe < len && s[probe] != ' ' && s[probe] != '\n') probe++;
-
-            if (s[probe] == '\n') {
-                line_end = probe;
-                break;
-            }
-            if (text_width(f, s + start, probe - start) > box.w) {
-                line_end = (last_break > start) ? last_break : probe;
-                break;
-            }
-            last_break = probe;
-            line_end = probe;
-            if (probe < len) line_end = probe + 1;
-            if (line_end >= len) break;
-        }
-
-        int draw_end = line_end;
-        while (draw_end > start && (s[draw_end - 1] == ' ' || s[draw_end - 1] == '\n')) draw_end--;
-
-        if (paint && draw_end > start) {
-            char tmp[2048];
-            int n = draw_end - start;
-            if (n > (int)sizeof tmp - 1) n = (int)sizeof tmp - 1;
-            memcpy(tmp, s + start, (size_t)n);
-            tmp[n] = '\0';
-            draw_text(box.x, y, tmp, f, col);
-        }
-        y += lh;
-
-        start = line_end;
-        while (start < len && (s[start] == ' ' || s[start] == '\n')) start++;
-        if (start <= line_end && start < len) start = line_end + 1;
-    }
-    return y - box.y;
-}
-
-static bool hovered(struct nk_rect r) {
-    return nk_input_is_mouse_hovering_rect(&g_ctx->input, r) != 0;
-}
-
-static bool clicked(struct nk_rect r) {
-    if (nk_input_mouse_clicked(&g_ctx->input, NK_BUTTON_LEFT, r)) {
-        g_stat_clicks++;
-        return true;
-    }
-    return false;
-}
-
-/* ---- module state -------------------------------------------------------- */
-static int  g_focus = F_NONE;
+static int  g_focus = F_TOKEN;
 static bool g_focus_requested;
-static int  g_login_mode;          /* 0 = token, 1 = email + password */
+static int  g_login_mode; /* 0 = token, 1 = email + password */
 
-static char g_token_input[TOKEN_MAX] = {0};
-static char g_email_input[256] = {0};
-static char g_password_input[256] = {0};
-static char g_mfa_input[32] = {0};
-static char g_composer[CONTENT_MAX] = {0};
+static TextField g_tf_token, g_tf_email, g_tf_pass, g_tf_mfa, g_tf_composer;
 
-static float g_msg_scroll;         /* pixels scrolled down in the chat view */
-static float g_msg_content_h;      /* total height of the message list */
+static char g_token_input[TOKEN_MAX];
+static char g_email_input[256];
+static char g_password_input[256];
+static char g_mfa_input[32];
+static char g_composer[CONTENT_MAX];
 
-/* Requests collected while drawing; acted on after the frame is built. */
 static bool g_submit_requested;
 static bool g_send_requested;
 static int  g_pick_guild = -1;
 static int  g_pick_channel = -1;
 
-static bool     g_saw_text;
-static bool     g_mouse_down;
-static float    g_mouse_x, g_mouse_y;
+/* The channel whose history was last requested, so switching to a channel that
+ * has no messages yet fetches it exactly once (and a guild whose channels only
+ * arrived after the click still gets its messages). */
+static char g_fetched_channel[32];
 
-static const struct nk_color AVATAR_PALETTE[] = {
-    {88, 101, 242, 255}, {235, 69, 90, 255},   {67, 181, 129, 255},
+/* Bounding boxes captured after layout, used by the next frame to place the
+ * caret and to decide which field a click landed in. */
+typedef struct FieldBox {
+    Clay_BoundingBox box;
+    bool found;
+} FieldBox;
+
+static FieldBox g_box_token, g_box_email, g_box_pass, g_box_mfa, g_box_composer;
+
+/* ---- images -------------------------------------------------------------
+ * Avatars and server icons are PNGs from the CDN, decoded on a background
+ * thread (src/imagecache.c). Clay has no concept of a bitmap, so each one is
+ * declared as an ordinary Clay element - which is what gives it a position,
+ * a size and a place inside the scroll containers - and the pixels are blitted
+ * into that box after layout, exactly like the text fields. */
+
+#define IMG_MAX 320
+
+/* Attachment limits: four files, 512-byte paths. The list is shared by the
+ * paperclip, Ctrl+V of a path, and drag-and-drop, and shown above the
+ * composer as chips with a thumbnail when the file is a picture. */
+#define ATTACH_MAX 4
+#define ATTACH_PATH_MAX 512
+
+enum { IMG_CLIP_NONE = 0, IMG_CLIP_SIDEBAR, IMG_CLIP_MESSAGES };
+
+typedef struct {
+    Clay_ElementId id;
+    char url[200];
+    char path[ATTACH_PATH_MAX];  /* local file (attachment previews) */
+    int clip;
+    float radius;   /* < 0 means "circle": radius = half the drawn width */
+} UIImageSlot;
+
+static UIImageSlot g_img[IMG_MAX];
+static int g_img_count;
+
+static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
+
+/* ---- message rows -------------------------------------------------------
+ * Each rendered row gets a stable Clay id and a slot here, so a click can be
+ * turned back into "which message did the pointer land on" after the layout
+ * has run. Clay keeps the bounding boxes, including the scroll offset, which
+ * is what makes the hit test agree with what is on screen. */
+#define MSG_SLOTS 256
+
+typedef struct {
+    Clay_ElementId id;
+    char id_str[32];
+    char author[USERNAME_MAX];
+    char snippet[80];
+} MsgSlot;
+
+static MsgSlot g_msg[MSG_SLOTS];
+static int g_msg_count;
+
+
+/* Up to four local files ride along with the next message; the path list is
+ * what the paperclip, a paste and a drop all write into. */
+static char g_attach[ATTACH_MAX][ATTACH_PATH_MAX];
+static int g_attach_count;
+
+/* What the login form was asked to submit. The self-test fills this instead of
+ * letting a login reach the network (g_login_capture); the app never reads it
+ * for anything else. */
+typedef struct {
+    int mode;            /* 0 = token, 1 = email + password, 2 = 2FA code */
+    char email[USERNAME_MAX];
+    char secret[TOKEN_MAX];
+} LoginSubmission;
+
+static LoginSubmission g_last_login;
+static bool g_login_capture;
+
+/* The picture preview: one path, opened by clicking an attached image and
+ * closed with a click or Escape. */
+static char g_preview[ATTACH_PATH_MAX];
+/* True while a drag hovers the window, so the list can show where it lands. */
+static bool g_drop_hint;
+
+/* Remove a file:// prefix and the percent escapes a file manager leaves in
+ * the URI form, so both spellings point at the same file. */
+static void attach_normalise(const char *in, char *out, size_t cap) {
+    while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+    if (strncmp(in, "file://", 7) == 0) {
+        in += 7;
+        if (strncmp(in, "localhost/", 10) == 0) in += 9;
+    }
+    size_t o = 0;
+    for (; *in && o + 1 < cap; in++) {
+        if (*in == '%' && in[1] && in[2]) {
+            char hex[3] = {in[1], in[2], 0};
+            char *end = NULL;
+            long v = strtol(hex, &end, 16);
+            if (end && *end == 0) {
+                out[o++] = (char)v;
+                in += 2;
+                continue;
+            }
+        }
+        if (*in == '\r' || *in == '\n') break;
+        out[o++] = *in;
+    }
+    while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '\r' || out[o - 1] == '\n'))
+        o--;
+    out[o] = 0;
+}
+
+/* Add one path if it is a readable regular file we do not already hold. */
+static bool attach_add(const char *raw) {
+    if (!raw || !raw[0] || g_attach_count >= ATTACH_MAX) return false;
+    char path[ATTACH_PATH_MAX];
+    attach_normalise(raw, path, sizeof path);
+    if (path[0] != '/') return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    for (int i = 0; i < g_attach_count; i++)
+        if (strcmp(g_attach[i], path) == 0) return true;
+    snprintf(g_attach[g_attach_count], ATTACH_PATH_MAX, "%s", path);
+    g_attach_count++;
+    return true;
+}
+
+static void attach_remove(int idx) {
+    if (idx < 0 || idx >= g_attach_count) return;
+    for (int i = idx; i + 1 < g_attach_count; i++)
+        memcpy(g_attach[i], g_attach[i + 1], ATTACH_PATH_MAX);
+    g_attach_count--;
+}
+
+static void attach_clear(void) {
+    g_attach_count = 0;
+    g_preview[0] = '\0';
+}
+
+static const char *attach_label(int idx) {
+    const char *slash = strrchr(g_attach[idx], '/');
+    return slash ? slash + 1 : g_attach[idx];
+}
+
+/* The message the composer is answering (empty: a plain message). */
+static char g_reply_to[32];
+static char g_reply_author[USERNAME_MAX];
+
+/* Headless testing hook: CLAYCORD_UI_WHEEL=n injects n wheel notches for the
+ * first few frames, so the scroll smoothing can be screenshotted and checked
+ * without a real mouse. */
+static float g_test_wheel;
+static int g_test_wheel_frames;
+static bool g_test_wheel_done;
+
+/* Headless testing hook: CLAYCORD_UI_THEME_SWITCH=name applies that palette on
+ * frame 3, so the cross-fade can be screenshotted and compared. */
+static char g_test_theme[16];
+static int g_test_theme_frame;
+
+/* Settings sheet (light / dark / system). */
+static bool g_settings_open;
+static char g_settings_note[96];
+
+/* Reserve a slot for this frame and start the download. `url` may be empty:
+ * the element is still declared, it just keeps its placeholder. */
+static Clay_ElementId img_slot(const char *url, int clip, float radius) {
+    if (g_img_count >= IMG_MAX)
+        return Clay_GetElementIdWithIndex(CLAY_STRING("ImgOverflow"), 0);
+    int i = g_img_count++;
+    g_img[i].id = Clay_GetElementIdWithIndex(CLAY_STRING("Img"), (uint32_t)i);
+    g_img[i].clip = clip;
+    g_img[i].radius = radius;
+    str_cpy(g_img[i].url, sizeof g_img[i].url, url ? url : "");
+    g_img[i].path[0] = '\0';
+    if (url && url[0]) image_request(url);
+    return g_img[i].id;
+}
+
+/* Same, for a picture on this machine: an attached file. */
+static Clay_ElementId img_slot_file(const char *path, int clip, float radius) {
+    if (g_img_count >= IMG_MAX)
+        return Clay_GetElementIdWithIndex(CLAY_STRING("ImgOverflow"), 0);
+    int i = g_img_count++;
+    g_img[i].id = Clay_GetElementIdWithIndex(CLAY_STRING("Img"), (uint32_t)i);
+    g_img[i].clip = clip;
+    g_img[i].radius = radius;
+    g_img[i].url[0] = '\0';
+    str_cpy(g_img[i].path, sizeof g_img[i].path, path ? path : "");
+    if (path && path[0]) image_load_file(path);
+    return g_img[i].id;
+}
+
+/* Is there a picture behind this attachment? Drives the thumbnail and the
+ * "click to see it" affordance in the composer. */
+static bool attach_is_image(int idx) {
+    if (idx < 0 || idx >= g_attach_count) return false;
+    return image_load_file(g_attach[idx]) > 0;
+}
+
+/* Is this image decoded already? (Used at build time to decide whether to
+ * draw the initial letter as well.) */
+static bool img_ready(const char *url) {
+    return url && url[0] && image_request(url) > 0;
+}
+
+/* ---- smooth scrolling ----------------------------------------------------
+ * Clay jumps straight to the wheel position. Smoothness comes from easing
+ * between two numbers: `target` is where Clay wants the list, `value` is what
+ * is on screen. Clay's own delta is read back every frame (so momentum, drag
+ * scrolling and clamping keep working) and then the drawn offset is eased
+ * towards it. */
+#define SCROLL_SLOTS 4
+
+typedef struct {
+    Clay_ElementId id;
+    float target;
+    float value;
+    bool init;
+} ScrollState;
+
+static ScrollState g_scroll[SCROLL_SLOTS];
+static int g_scroll_count;
+
+static ScrollState *scroll_track(Clay_ElementId id) {
+    if (g_scroll_count >= SCROLL_SLOTS) return NULL;
+    ScrollState *s = &g_scroll[g_scroll_count++];
+    memset(s, 0, sizeof *s);
+    s->id = id;
+    return s;
+}
+
+static bool g_saw_text;
+static bool g_mouse_down_prev;
+
+static void *g_clay_mem;
+
+/* Clay stores Clay_String by reference and only reads the characters when the
+ * layout is finalised, i.e. after the declaring function has returned. Any text
+ * built on the stack (channel names, timestamps, initials) therefore has to be
+ * copied into storage that lives until Clay_EndLayout: this pool, reset once
+ * per frame. */
+static char g_strpool[128 * 1024];
+static size_t g_strpool_used;
+
+static void strpool_reset(void) { g_strpool_used = 0; }
+
+static const char *fs(const char *fmt, ...) {
+    if (g_strpool_used + 512 >= sizeof g_strpool) strpool_reset();
+    char *dst = g_strpool + g_strpool_used;
+    size_t room = sizeof g_strpool - g_strpool_used;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(dst, room, fmt, ap);
+    va_end(ap);
+    if (n < 0) return "";
+    if ((size_t)n >= room) n = (int)room - 1;
+    g_strpool_used += (size_t)n + 1;
+    return dst;
+}
+
+/* ---- helpers ------------------------------------------------------------ */
+
+static float ui_f(float v) { return v * g_scale; }
+
+static float scale_for_height(int height) {
+    /* 800 px tall is the design size. */
+    float s = (float)height / 800.0f;
+    if (s < 0.85f) s = 0.85f;
+    if (s > 1.6f) s = 1.6f;
+    return s;
+}
+
+void ui_set_scale(float scale) { g_scale_override = (scale > 0.0f) ? scale : 0.0f; }
+float ui_scale(void) { return g_scale; }
+
+static Color color(enum ThemeSlot slot) { return theme_color(slot); }
+
+static void clay_error(Clay_ErrorData error) {
+    fprintf(stderr, "clay: %s (line %d)\n", error.errorText.chars,
+            error.errorType);
+}
+
+/* Nearest text field for a click, using last frame's boxes. */
+static int field_at(float x, float y) {
+    const FieldBox *boxes[MAX_FIELDS] = {&g_box_token, &g_box_email, &g_box_pass,
+                                         &g_box_mfa};
+    const int ids[MAX_FIELDS] = {F_TOKEN, F_EMAIL, F_PASS, F_MFA};
+    for (int i = 0; i < MAX_FIELDS; i++) {
+        const FieldBox *b = boxes[i];
+        if (!b->found) continue;
+        if (x >= b->box.x && x <= b->box.x + b->box.width &&
+            y >= b->box.y && y <= b->box.y + b->box.height)
+            return ids[i];
+    }
+    if (g_box_composer.found && x >= g_box_composer.box.x &&
+        x <= g_box_composer.box.x + g_box_composer.box.width &&
+        y >= g_box_composer.box.y &&
+        y <= g_box_composer.box.y + g_box_composer.box.height)
+        return F_COMPOSER;
+    return F_NONE;
+}
+
+static TextField *tf_for(int focus, char **buf) {
+    switch (focus) {
+        case F_TOKEN:    *buf = g_token_input; return &g_tf_token;
+        case F_EMAIL:    *buf = g_email_input; return &g_tf_email;
+        case F_PASS:     *buf = g_password_input; return &g_tf_pass;
+        case F_MFA:      *buf = g_mfa_input; return &g_tf_mfa;
+        case F_COMPOSER: *buf = g_composer; return &g_tf_composer;
+        default: *buf = NULL; return NULL;
+    }
+}
+
+/* Width of the first `n` bytes of `s`, in pixels. */
+static float prefix_width(const char *s, int n, int px) {
+    return font_measure(px, s, n);
+}
+
+/* Caret index (bytes) nearest to x_rel pixels from the start of the text. */
+static int caret_from_x(const TextField *tf, const char *buf, int px, float x_rel) {
+    int n = (int)strlen(buf);
+    int best = 0;
+    float bestd = 1e9f;
+    for (int i = 0; i <= n; i++) {
+        if (i > 0 && i < n && ((unsigned char)buf[i] & 0xC0) == 0x80) continue;
+        float w = prefix_width(buf, i, px) - tf->scroll;
+        float d = fabsf(w - x_rel);
+        if (d < bestd) { bestd = d; best = i; }
+    }
+    return best;
+}
+
+/* ---- smooth scrolling ---------------------------------------------------- */
+
+/* One wheel notch, in pixels, before Clay's own 10x factor. */
+#define WHEEL_PIXELS 9.0f
+
+static void scroll_step(Platform *p, float dt) {
+    /* Clay decides which container the wheel is over, clamps, and runs the
+     * drag momentum; its result is read back as the *target*, and the offset
+     * that actually gets drawn eases towards it. */
+    float before[SCROLL_SLOTS];
+    for (int i = 0; i < g_scroll_count; i++) {
+        ScrollState *s = &g_scroll[i];
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(s->id);
+        if (!d.found || !d.scrollPosition) { s->init = false; before[i] = 0.0f; continue; }
+        before[i] = d.scrollPosition->y;
+        if (!s->init) {
+            /* First frame for this container: no animation, start where it is. */
+            s->value = s->target = before[i];
+            s->init = true;
+        }
+    }
+
+    Clay_Vector2 delta = {0.0f, p->wheel * ui_f(WHEEL_PIXELS)};
+    Clay_UpdateScrollContainers(true, delta, dt);
+
+    for (int i = 0; i < g_scroll_count; i++) {
+        ScrollState *s = &g_scroll[i];
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(s->id);
+        if (!d.found || !d.scrollPosition) { s->init = false; continue; }
+
+        /* Repeated notches accumulate: add Clay's step to the target, not to
+         * the (lagging) drawn offset. */
+        float moved = d.scrollPosition->y - before[i];
+        s->target += moved;
+
+        float min = -(d.contentDimensions.height - d.scrollContainerDimensions.height);
+        if (min > 0.0f) min = 0.0f;
+        if (s->target > 0.0f) s->target = 0.0f;
+        if (s->target < min) s->target = min;
+
+        s->value = util_scroll_ease(s->value, s->target, dt);
+        d.scrollPosition->y = s->value;
+    }
+}
+
+/* The offset currently drawn for a scroll container (0 at the top). */
+static float scroll_value(Clay_ElementId id) {
+    for (int i = 0; i < g_scroll_count; i++)
+        if (g_scroll[i].id.id == id.id && g_scroll[i].init) return g_scroll[i].value;
+    return 0.0f;
+}
+
+/* Put a container straight at its bottom (used when a channel opens). */
+static void scroll_to_bottom(Clay_ElementId id) {
+    for (int i = 0; i < g_scroll_count; i++) {
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(g_scroll[i].id);
+        if (!d.found || !d.scrollPosition) continue;
+        if (id.id != g_scroll[i].id.id) continue;
+        float max = d.contentDimensions.height - d.scrollContainerDimensions.height;
+        float y = max > 0.0f ? -max : 0.0f;
+        d.scrollPosition->y = y;
+        g_scroll[i].value = y;
+        g_scroll[i].target = y;
+        g_scroll[i].init = true;
+        return;
+    }
+}
+
+/* ---- theme-aware clay colours ------------------------------------------- */
+
+static Clay_Color cc(Color c) {
+    return (Clay_Color){(float)c.r, (float)c.g, (float)c.b, (float)c.a};
+}
+
+static Clay_Color slot(enum ThemeSlot s) { return cc(color(s)); }
+
+static const Clay_Color AVATAR_PALETTE[] = {
+    {88, 101, 242, 255}, {235, 69, 90, 255},  {67, 181, 129, 255},
     {250, 166, 26, 255}, {114, 137, 218, 255}, {149, 165, 166, 255},
     {188, 71, 209, 255}, {14, 171, 114, 255},
 };
 
-static struct nk_color avatar_color(const char *s) {
+static Clay_Color avatar_color(const char *s) {
     unsigned h = 0;
-    while (s && *s) h = h * 31 + (unsigned char)*s++;
-
-    return AVATAR_PALETTE[h % (sizeof(AVATAR_PALETTE) / sizeof(AVATAR_PALETTE[0]))];
+    while (*s) h = h * 31 + (unsigned char)*s++;
+    return AVATAR_PALETTE[h % (sizeof AVATAR_PALETTE / sizeof AVATAR_PALETTE[0])];
 }
 
 static void fmt_time(const char *iso, char *out, size_t n) {
@@ -235,558 +503,1294 @@ static void fmt_time(const char *iso, char *out, size_t n) {
     else str_cpy(out, n, iso);
 }
 
-/* ---- login text fields --------------------------------------------------- */
+/* ---- text fields --------------------------------------------------------- */
 
-static char *field_buffer(int field) {
-    switch (field) {
-        case F_TOKEN: return g_token_input;
-        case F_EMAIL: return g_email_input;
-        case F_PASS:  return g_password_input;
-        case F_MFA:   return g_mfa_input;
-        default:      return NULL;
+typedef struct FieldSpec {
+    const char *label;
+    TextField *tf;
+    char *buf;
+    int cap;
+    int focus;
+    bool mask;
+    Clay_ElementId id;
+} FieldSpec;
+
+/* Draw one editor into its Clay box: selection, text and caret, all clipped. */
+static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
+                       Color sel_bg, Color caret_c, int px) {
+    if (!fb->found || !f->buf[0]) {
+        /* Nothing to draw, but a focused empty field still shows a caret. */
+        if (g_focus != f->focus || !fb->found) return;
     }
-}
+    float pad = ui_f(12);
+    float x = fb->box.x + pad;
+    float y = fb->box.y;
+    float w = fb->box.width - pad * 2.0f;
+    float h = fb->box.height;
+    if (w <= 2.0f) return;
 
-static int field_max(int field) {
-    switch (field) {
-        case F_TOKEN: return TOKEN_MAX - 1;
-        case F_MFA:   return (int)sizeof g_mfa_input - 1;
-        case F_EMAIL:
-        case F_PASS:  return (int)sizeof g_email_input - 1;
-        default:      return 0;
-    }
-}
+    float tw = prefix_width(f->buf, (int)strlen(f->buf), px);
+    /* Keep the caret visible: scroll so that it is never outside [0, w]. */
+    float caret_x = prefix_width(f->buf, f->tf->caret, px);
+    if (caret_x - f->tf->scroll > w - 2.0f)
+        f->tf->scroll = caret_x - w + 2.0f;
+    if (caret_x - f->tf->scroll < 0.0f) f->tf->scroll = caret_x;
+    if (f->tf->scroll > tw - w && tw > w) f->tf->scroll = tw - w;
+    if (f->tf->scroll < 0.0f) f->tf->scroll = 0.0f;
 
-/* Apply this frame's typed characters and editing keys to the focused login
- * field (the composer is a Nuklear widget and reads input itself). */
-static void feed_field(void) {
-    if (g_app.logged_in) return;
+    gfx_scissor_push((int)x, (int)y, (int)w, (int)h);
 
-    char *buf = field_buffer(g_focus);
-    if (!buf) return;
-    int maxlen = field_max(g_focus);
+    float baseline = y + (h + font_ascent(px) - font_descent(px)) * 0.5f;
 
-    #define APPEND_CHAR(c)                                                     \
-        do {                                                                   \
-            int len_ = (int)strlen(buf);                                       \
-            if (len_ < maxlen) { buf[len_] = (char)(c); buf[len_ + 1] = '\0'; } \
-        } while (0)
-
-    for (int i = 0; i < g_ctx->input.keyboard.text_len; i++) {
-        unsigned char c = (unsigned char)g_ctx->input.keyboard.text[i];
-        if (c >= 32 && c <= 126) APPEND_CHAR(c);
-    }
-
-    bool ctrl = nk_input_is_key_down(&g_ctx->input, NK_KEY_CTRL) != 0;
-    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_PASTE)) {
-        char clip[8192];
-        if (platform_clipboard_get(&g_app_nk->plat, clip, sizeof clip))
-            for (const char *p = clip; *p; p++)
-                if (*p >= 32 && *p <= 126) APPEND_CHAR(*p);
-    }
-    if (ctrl && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_CUT)) buf[0] = '\0';
-    if (nk_input_is_key_pressed(&g_ctx->input, NK_KEY_BACKSPACE)) {
-        int len = (int)strlen(buf);
-        if (len > 0) buf[len - 1] = '\0';
-    }
-    #undef APPEND_CHAR
-}
-
-/* Label above, box with the value (or asterisks) and a blinking caret. */
-static void login_field(struct nk_rect box, const char *label, int field, bool mask) {
-    UiFont small = font(12);
-    UiFont body = font(15);
-
-    draw_text(box.x, box.y, label, small, C(COLOR_TEXT_MUTED));
-
-    struct nk_rect input = nk_rect(box.x, box.y + ui_f(18), box.w, ui_f(40));
-    bool focused = (g_focus == field);
-    bool over = hovered(input);
-    if (over) g_stat_hovers++;
-
-    if (clicked(input)) {
-        g_focus = field;
-        g_focus_requested = true;
-        focused = true;
+    /* Selection behind the text. */
+    if (f->focus == g_focus && tf_has_selection(f->tf)) {
+        float x0 = prefix_width(f->buf, tf_sel_start(f->tf), px) - f->tf->scroll;
+        float x1 = prefix_width(f->buf, tf_sel_end(f->tf), px) - f->tf->scroll;
+        gfx_rect(NULL, 0, 0, 0, 0, (Color){0, 0, 0, 0}); /* no-op, keeps intent */
+        if (x1 > x0) {
+            Surface s = platform_surface(g_pl);
+            gfx_rect(&s, x + x0, y + ui_f(6), x1 - x0, h - ui_f(12), sel_bg);
+        }
     }
 
-    nk_fill_rect(canvas(), input, ui_f(4),
-                 (over && !focused) ? C(COLOR_BG_HOVER) : C(COLOR_BG_INPUT));
-    if (focused)
-        nk_stroke_rect(canvas(), input, ui_f(4), 2.0f, C(COLOR_ACCENT));
-    else
-        nk_stroke_rect(canvas(), input, ui_f(4), 1.0f, C(COLOR_DIVIDER));
-
-    const char *value = field_buffer(field);
-    char display[TOKEN_MAX + 8];
-    int n = 0;
-    if (mask) {
-        size_t len = strlen(value);
-        if (len > sizeof display - 2) len = sizeof display - 2;
-        for (size_t i = 0; i < len; i++) display[n++] = '*';
+    Surface surf = platform_surface(g_pl);
+    if (f->mask) {
+        /* One '*' per code point, so a password of Arabic characters still
+         * looks like a password. */
+        char stars[512];
+        int k = 0;
+        for (const char *p = f->buf; *p && k < (int)sizeof stars - 1; p++)
+            if (((unsigned char)*p & 0xC0) != 0x80) stars[k++] = '*';
+        stars[k] = '\0';
+        font_draw(&surf, x - f->tf->scroll, baseline, px, fg, stars, k);
     } else {
-        n = (int)strlen(value);
-        if (n > (int)sizeof display - 2) n = (int)sizeof display - 2;
-        memcpy(display, value, (size_t)n);
-    }
-    display[n] = '\0';
-
-    float tx = input.x + ui_f(12);
-    float ty = input.y + (input.h - body.height) * 0.5f;
-
-    if (display[0]) {
-        draw_text(tx, ty, display, body, C(COLOR_TEXT_NORMAL));
-        tx += text_width_s(body, display);
+        font_draw(&surf, x - f->tf->scroll, baseline, px, fg, f->buf, -1);
     }
 
-    /* Blinking caret: the only cue that typing will land in this field. */
-    if (focused && ((int)(g_time * 2.0) % 2) == 0) {
-        nk_fill_rect(canvas(), nk_rect(tx + 1.0f, input.y + ui_f(10), 1.5f,
-                                       input.h - ui_f(20)), 0, C(COLOR_TEXT_BRIGHT));
+    /* Caret: solid for the first half of the blink, gone for the second. */
+    if (f->focus == g_focus && fmod(g_time, 1.06) < 0.62) {
+        float cx = x + caret_x - f->tf->scroll;
+        gfx_rect(&surf, cx, y + ui_f(8), 1.6f, h - ui_f(16), caret_c);
     }
+    gfx_scissor_pop();
 }
+
+/* ---- click routing ------------------------------------------------------- */
+
+#define ACT_NONE          0
+#define ACT_LOGIN         1
+#define ACT_TOGGLE        2
+#define ACT_SETTINGS      3
+#define ACT_CLOSE_SETTINGS 4
+#define ACT_THEME_LIGHT   5
+#define ACT_THEME_DARK    6
+#define ACT_THEME_SYSTEM  7
+/* One id per saved login, and one to forget it: 16..23 and 24..31. */
+#define ACT_PROFILE       16
+#define ACT_PROFILE_FORGET (ACT_PROFILE + PROFILE_MAX)
+/* Clicking an attached picture: 48..51 open it, 52 closes the overlay. */
+#define ACT_ATTACH_PREVIEW 48
+#define ACT_PREVIEW_CLOSE  (ACT_ATTACH_PREVIEW + ATTACH_MAX)
+
+static int g_pending_action;
+
+/* Saved logins, decrypted once at startup (and after any change). */
+static Profile g_profiles[PROFILE_MAX];
+static int g_profiles_count;
+
+static void profiles_reload(void) {
+    g_profiles_count = profile_load_all(g_profiles, PROFILE_MAX);
+}
+
+/* Clay calls this while laying out any element the pointer is over, so a
+ * press is recorded once, in layout order. */
+static void on_hover(Clay_ElementId id, Clay_PointerData pd, void *userData) {
+    (void)id;
+    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME)
+        g_pending_action = (int)(intptr_t)userData;
+}
+
+/* Forward: build_main() lays these out before their bodies in the file. */
+static void build_preview(void);
+static void build_drop_hint(void);
+static bool attach_is_image(int idx);
 
 /* ---- login screen -------------------------------------------------------- */
 
-static void submit_login(void) {
-    if (g_app.needs_mfa) {
-        if (!g_mfa_input[0]) {
-            str_cpy(g_app.error, sizeof g_app.error, "Enter the 2FA code");
-            g_focus = F_MFA;
-            return;
+static void build_field(const char *label, const char *text_hint, bool focused,
+                        bool mask, Clay_ElementId id) {
+    (void)text_hint;
+    (void)mask;
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(16)}}}) {
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(12), .textColor = slot(T_TEXT_MUTED)}));
+    }
+
+    CLAY(id, {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40)},
+                   .padding = CLAY_PADDING_ALL((uint16_t)ui_f(12)),
+                   .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = focused ? slot(T_BG_INPUT) : slot(T_BG_HOVER),
+        .cornerRadius = CLAY_CORNER_RADIUS(4),
+        .border = focused ? (Clay_BorderElementConfig){
+                      .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
+                          : (Clay_BorderElementConfig){0}}) {
+        /* The text is drawn by draw_field() once the box is known. */
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1)}}}) {}
+    }
+}
+
+static void build_login(void) {
+    CLAY(CLAY_ID("Root"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = slot(T_BG_APP)}) {
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(440)),
+                                            CLAY_SIZING_FIT()},
+                                 .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                 .padding = {ui_f(28), ui_f(28), ui_f(28), ui_f(28)},
+                                 .childGap = (uint16_t)ui_f(12)},
+                      .backgroundColor = slot(T_BG_SIDEBAR),
+                      .cornerRadius = CLAY_CORNER_RADIUS(10),
+                      .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            /* Title */
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}}}) {
+                CLAY_TEXT(CLAY_STRING("Claycord"), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(28), .textColor = slot(T_TEXT_BRIGHT)}));
+            }
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}}}) {
+                CLAY_TEXT(CLAY_STRING("Native Discord client - C, Clay and HarfBuzz"),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(13),
+                                            .textColor = slot(T_TEXT_MUTED)}));
+            }
+
+            /* Saved logins: click a name to sign in without retyping anything.
+             * The tokens are decrypted from ~/.config/claycord/profiles; the
+             * file only ever holds AES-256-GCM ciphertext. */
+            if (g_profiles_count > 0) {
+                CLAY(CLAY_ID("SavedProfiles"), {
+                    .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                               .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                               .childGap = (uint16_t)ui_f(4),
+                               .padding = CLAY_PADDING_ALL((uint16_t)ui_f(8))},
+                    .backgroundColor = slot(T_BG_APP),
+                    .cornerRadius = CLAY_CORNER_RADIUS(8)}) {
+                    CLAY_TEXT(CLAY_STRING("Saved profiles"),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
+                                                .textColor = slot(T_TEXT_MUTED)}));
+                    for (int i = 0; i < g_profiles_count; i++) {
+                        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                            CLAY_SIZING_FIXED(32)},
+                                                 .childGap = (uint16_t)ui_f(6),
+                                                 .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                                    CLAY_ALIGN_Y_CENTER}},
+                                      .cornerRadius = CLAY_CORNER_RADIUS(4)}) {
+                            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                                CLAY_SIZING_FIXED(32)},
+                                                     .childGap = (uint16_t)ui_f(8),
+                                                     .padding = {ui_f(8), ui_f(8), 0, 0},
+                                                     .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                                        CLAY_ALIGN_Y_CENTER}},
+                                          .cornerRadius = CLAY_CORNER_RADIUS(4)}) {
+                                Clay_OnHover(on_hover, (void *)(intptr_t)(ACT_PROFILE + i));
+                                CLAY_TEXT(DSTR(g_profiles[i].name), CLAY_TEXT_CONFIG(
+                                    {.fontSize = (uint16_t)ui_f(14),
+                                     .textColor = slot(T_TEXT_BRIGHT)}));
+                                CLAY_TEXT(CLAY_STRING("sign in"), CLAY_TEXT_CONFIG(
+                                    {.fontSize = (uint16_t)ui_f(11),
+                                     .textColor = slot(T_ACCENT_SOFT)}));
+                            }
+                            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(32),
+                                                               CLAY_SIZING_FIXED(32)},
+                                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                                        CLAY_ALIGN_Y_CENTER}},
+                                          .cornerRadius = CLAY_CORNER_RADIUS(4)}) {
+                                Clay_OnHover(on_hover, (void *)(intptr_t)(ACT_PROFILE_FORGET + i));
+                                CLAY_TEXT(CLAY_STRING("x"), CLAY_TEXT_CONFIG(
+                                    {.fontSize = (uint16_t)ui_f(12),
+                                     .textColor = slot(T_TEXT_MUTED)}));
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Mode switch: token <-> email + password */
+            CLAY(CLAY_ID("LoginModeLink"), {
+                                     .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}}}) {
+                Clay_OnHover(on_hover, (void *)(intptr_t)ACT_TOGGLE);
+                CLAY_TEXT(DSTR(g_login_mode == 0 ? "Login with email & password"
+                                                 : "Use a token instead"),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(13),
+                                            .textColor = slot(T_ACCENT_SOFT)}));
+            }
+
+            if (g_app.needs_mfa) {
+                build_field("2FA code", "", g_focus == F_MFA, false,
+                            CLAY_ID("mfa_field"));
+            } else if (g_login_mode == 0) {
+                build_field("Token", "", g_focus == F_TOKEN, false,
+                            CLAY_ID("token_field"));
+            } else {
+                build_field("Email", "", g_focus == F_EMAIL, false,
+                            CLAY_ID("email_field"));
+                build_field("Password", "", g_focus == F_PASS, true,
+                            CLAY_ID("pass_field"));
+            }
+
+            /* Login button */
+            bool can_go = g_app.needs_mfa ? g_mfa_input[0] != '\0'
+                          : (g_login_mode == 0 ? g_token_input[0] != '\0'
+                                               : (g_email_input[0] && g_password_input[0]));
+            CLAY(CLAY_ID("LoginButton"), {
+                          .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(44)},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}},
+                          .backgroundColor = can_go ? slot(T_ACCENT) : slot(T_BG_HOVER),
+                          .cornerRadius = CLAY_CORNER_RADIUS(6)}) {
+                /* This used to be wired to ACT_TOGGLE - the same action as the
+                 * "use a token instead" link above it - so pressing Login just
+                 * switched the form back and forth and never logged in. */
+                Clay_OnHover(on_hover, (void *)(intptr_t)ACT_LOGIN);
+                CLAY_TEXT(DSTR(g_app.connecting ? "Connecting..." : "Login"),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(16),
+                                            .textColor = slot(T_TEXT_BRIGHT)}));
+            }
+
+            if (g_app.error[0]) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()}}}) {
+                    CLAY_TEXT(DSTR(g_app.error), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_RED),
+                         .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+                }
+            } else if (g_app.status_text[0]) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()}}}) {
+                    CLAY_TEXT(DSTR(g_app.status_text), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_GREEN),
+                         .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+                }
+            }
         }
-        discord_login_credentials(g_email_input, g_password_input, g_mfa_input);
-        return;
     }
-    if (g_login_mode == 0) {
-        if (!g_token_input[0]) {
-            str_cpy(g_app.error, sizeof g_app.error,
-                    "Enter your token first, then press Enter");
-            g_focus = F_TOKEN;
-            return;
+}
+
+/* ---- main screen --------------------------------------------------------- */
+
+/* The rail needs the guild list; gather it once per frame into a small array. */
+#define RAIL_MAX 32
+typedef struct RailEntry {
+    char name[USERNAME_MAX];
+    char id[32];
+    char icon[128];
+    bool is_dm;
+} RailEntry;
+
+static RailEntry g_rail[RAIL_MAX];
+static size_t g_rail_count;
+
+static void rail_collect(const Guild *g, size_t index, void *ud) {
+    (void)ud;
+    if (index >= RAIL_MAX) return;
+    str_cpy(g_rail[index].name, USERNAME_MAX, g->name);
+    str_cpy(g_rail[index].id, sizeof g_rail[index].id, g->id);
+    str_cpy(g_rail[index].icon, sizeof g_rail[index].icon, g->icon);
+    g_rail[index].is_dm = g->is_dm;
+    if (index + 1 > g_rail_count) g_rail_count = index + 1;
+}
+
+static void build_guild_rail(void) {
+    g_rail_count = 0;
+    state_for_each_guild(rail_collect, NULL);
+
+    int selected = state_selected_guild();
+    CLAY(CLAY_ID("Rail"), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(72)), CLAY_SIZING_GROW(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                   .padding = CLAY_PADDING_ALL((uint16_t)ui_f(12)),
+                   .childGap = (uint16_t)ui_f(8),
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP}},
+        .backgroundColor = slot(T_BG_RAIL)}) {
+        for (size_t i = 0; i < g_rail_count; i++) {
+            bool sel = (int)i == selected;
+            const char *label = fs("%c", g_rail[i].is_dm
+                                            ? '@'
+                                            : (g_rail[i].name[0] ? g_rail[i].name[0] : '#'));
+
+            /* A guild has an icon *hash*; the pixels are a CDN URL. DMs have
+             * neither, so they keep the @ tile. */
+            char url[320] = "";
+            if (!g_rail[i].is_dm && g_rail[i].icon[0] && g_rail[i].id[0]) {
+                snprintf(url, sizeof url, "%s/icons/%s/%s.png?size=64",
+                         DISCORD_CDN_BASE, g_rail[i].id, g_rail[i].icon);
+            }
+            bool have_px = img_ready(url);
+            Clay_ElementId tile = img_slot(url, IMG_CLIP_NONE, sel ? ui_f(16) : ui_f(24));
+
+            CLAY(tile, {
+                .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
+                           .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = sel ? slot(T_ACCENT) : slot(T_BG_HOVER),
+                .cornerRadius = CLAY_CORNER_RADIUS(sel ? ui_f(16) : ui_f(24))}) {
+                if (!have_px) {
+                    CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(18),
+                         .textColor = slot(sel ? T_ON_ACCENT : T_TEXT_NORMAL)}));
+                }
+            }
         }
-        discord_login_token(g_token_input);
-        return;
     }
-    if (!g_email_input[0] || !g_password_input[0]) {
-        str_cpy(g_app.error, sizeof g_app.error, "Enter your email and password");
-        g_focus = g_email_input[0] ? F_PASS : F_EMAIL;
-        return;
-    }
-    discord_login_credentials(g_email_input, g_password_input, NULL);
 }
 
-static void build_login(float w, float h) {
-    UiFont title = font(34);
-    UiFont sub = font(13);
-    UiFont body = font(15);
-    UiFont hint = font(13);
+static void build_channel_rows(void);
 
-    bool err = g_app.error[0] != '\0';
-    const char *login_hint = g_app.needs_mfa
-        ? "Type the 6-digit 2FA code, then press Enter"
-        : (g_login_mode == 0
-            ? "Paste your token (Ctrl+V) or type it, then press Enter"
-            : "Type your email and password, then press Enter");
-    const char *status = err ? g_app.error
-                             : (g_app.status_text[0] ? g_app.status_text : login_hint);
+/* The user panel: pinned to the bottom of the sidebar, outside the scroll
+ * container, so it stays put while the channel list scrolls under it. */
+static void build_profile_panel(void) {
+    char uname[USERNAME_MAX] = "";
+    str_cpy(uname, sizeof uname, g_app.user_name[0] ? g_app.user_name : "you");
+    const char *status = g_app.gateway_ready ? "Online"
+                         : (g_app.connecting ? "Connecting..." : "Offline");
 
-    const float pad = ui_f(28);
-    const float card_w = ui_f(440);
-    const float inner_w = card_w - pad * 2.0f;
+    char url[320] = "";
+    if (g_app.avatar_url[0]) str_cpy(url, sizeof url, g_app.avatar_url);
+    bool have_px = img_ready(url);
+    Clay_ElementId bubble = img_slot(url, IMG_CLIP_NONE, -1.0f);
 
-    float status_h = wrap_text(nk_rect(0, 0, inner_w, 0), status, hint,
-                               C(COLOR_TEXT_MUTED), false);
-
-    int field_count = g_app.needs_mfa ? 1 : (g_login_mode == 0 ? 1 : 2);
-    float field_block = ui_f(18 + 40 + 10);
-
-    float card_h = pad * 2.0f
-                 + title.height + ui_f(6) + sub.height + ui_f(14)
-                 + ui_f(22) + ui_f(18)
-                 + (float)field_count * field_block
-                 + ui_f(8) + ui_f(44) + ui_f(14)
-                 + status_h;
-
-    struct nk_rect card = nk_rect((w - card_w) * 0.5f, (h - card_h) * 0.5f, card_w, card_h);
-    nk_fill_rect(canvas(), card, ui_f(10), C(COLOR_BG_MODAL));
-
-    float x = card.x + pad;
-    float y = card.y + pad;
-
-    {
-        float tw = text_width_s(title, "Claycord");
-        draw_text(card.x + (card_w - tw) * 0.5f, y, "Claycord", title, C(COLOR_TEXT_BRIGHT));
-        y += title.height + ui_f(6);
-    }
-    {
-        const char *s = "Native Discord client - pure C + Nuklear";
-        float tw = text_width_s(sub, s);
-        draw_text(card.x + (card_w - tw) * 0.5f, y, s, sub, C(COLOR_TEXT_MUTED));
-        y += sub.height + ui_f(14);
-    }
-
-    /* Mode toggle */
-    {
-        const char *label = g_login_mode ? "Use a token instead"
-                                         : "Login with email & password";
-        struct nk_rect tbox = nk_rect(x, y, inner_w, ui_f(22));
-        bool over = hovered(tbox);
-        if (over) g_stat_hovers++;
-        draw_text_centered(tbox, label, hint,
-                           over ? C(COLOR_TEXT_BRIGHT) : C(COLOR_ACCENT_SOFT));
-        if (clicked(tbox)) {
-            g_login_mode = g_login_mode ? 0 : 1;
-            g_focus = g_login_mode ? F_EMAIL : F_TOKEN;
-            g_focus_requested = true;
+    CLAY(CLAY_ID("Profile"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(58))},
+                   .padding = {ui_f(10), ui_f(10), ui_f(8), ui_f(8)},
+                   .childGap = (uint16_t)ui_f(8),
+                   .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = slot(T_BG_RAIL),
+        .border = {.width = {0, 0, 1, 0}, .color = slot(T_DIVIDER)}}) {
+        CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(34)),
+                                            CLAY_SIZING_FIXED(ui_f(34))},
+                                 .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                    CLAY_ALIGN_Y_CENTER}},
+                      .backgroundColor = avatar_color(uname),
+                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(17))}) {
+            if (!have_px) {
+                CLAY_TEXT(DSTR(fs("%c", uname[0])), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_ON_ACCENT)}));
+            }
         }
-        y += ui_f(22) + ui_f(18);
-    }
 
-    if (g_app.needs_mfa) {
-        login_field(nk_rect(x, y, inner_w, ui_f(58)), "2FA Code", F_MFA, false);
-    } else if (g_login_mode == 0) {
-        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Token", F_TOKEN, false);
-    } else {
-        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Email", F_EMAIL, false);
-        y += field_block;
-        login_field(nk_rect(x, y, inner_w, ui_f(58)), "Password", F_PASS, true);
-    }
-    y += field_block + ui_f(8);
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                 .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 1}}) {
+            CLAY_TEXT(DSTR(fs("%s", uname)), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_TEXT_BRIGHT)}));
+            CLAY_TEXT(DSTR(status), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+        }
 
-    /* Login button */
-    {
-        struct nk_rect btn = nk_rect(x, y, inner_w, ui_f(44));
-        bool over = hovered(btn);
-        if (over) g_stat_hovers++;
-        bool down = over && g_mouse_down;
-        nk_fill_rect(canvas(), btn, ui_f(4),
-                     down ? C(COLOR_ACCENT_SOFT)
-                          : (over ? C(COLOR_ACCENT_HOVER) : C(COLOR_ACCENT)));
-        draw_text_centered(btn, g_app.connecting ? "Connecting..." : "Login", body,
-                           C(COLOR_TEXT_BRIGHT));
-        if (clicked(btn)) g_submit_requested = true;
-        y += ui_f(44) + ui_f(14);
-    }
-
-    {
-        struct nk_color col = err ? C(COLOR_RED)
-                                  : (g_app.status_text[0] ? C(COLOR_GREEN)
-                                                          : C(COLOR_TEXT_MUTED));
-        wrap_text(nk_rect(x, y, inner_w, status_h), status, hint, col, true);
+        /* Settings lives here (bottom-left, like Discord) rather than in a menu
+         * bar nobody would find in a borderless window. */
+        CLAY(CLAY_ID("SettingsButton"), {
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(58)), CLAY_SIZING_FIXED(ui_f(24))},
+                       .padding = {ui_f(6), ui_f(6), 0, 0},
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_HOVER),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(5))}) {
+            Clay_OnHover(on_hover, (void *)(intptr_t)ACT_SETTINGS);
+            CLAY_TEXT(CLAY_STRING("Settings"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_NORMAL)}));
+        }
     }
 }
 
-/* ---- main screen: guild rail -------------------------------------------- */
-
-typedef struct {
-    float x, y, w, h;   /* panel */
-    float cursor;
-    int   selected;
-} RailDraw;
-
-static void rail_guild(const Guild *g, size_t index, void *ud) {
-    RailDraw *d = ud;
-    const float size = ui_f(48);
-    if (d->cursor + size > d->y + d->h) return;
-
-    float bx = d->x + (ui_f(72) - size) * 0.5f;
-    struct nk_rect box = nk_rect(bx, d->cursor, size, size);
-    bool sel = ((int)index == d->selected);
-    bool over = hovered(box);
-    if (over) g_stat_hovers++;
-
-    nk_fill_rect(canvas(), box, sel ? ui_f(16) : ui_f(24),
-                 (sel || over) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR));
-
-    char init[2] = { g->name[0] ? g->name[0] : '#', '\0' };
-    draw_text_centered(box, init, font(18), C(COLOR_TEXT_BRIGHT));
-
-    if (clicked(box)) g_pick_guild = (int)index;
-
-    d->cursor += size + ui_f(8);
-}
-
-static void build_rail(float x, float y, float w, float h) {
-    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_RAIL));
-
-    RailDraw d = { x, y + ui_f(12), w, h - ui_f(24), y + ui_f(12),
-                   (int)state_selected_guild() };
-    state_for_each_guild(rail_guild, &d);
-
-    if (state_guild_count() == 0) {
-        const char *msg = "No servers yet";
-        float tw = text_width_s(font(11), msg);
-        draw_text(x + (w - tw) * 0.5f, y + h * 0.5f, msg, font(11), C(COLOR_TEXT_MUTED));
-    }
-}
-
-/* ---- main screen: channel list ------------------------------------------ */
-
-typedef struct {
-    float x, y, w;      /* list area (below the header) */
-    float cursor;
-    int   selected;
-} ChannelDraw;
-
-static void channel_row(const Channel *c, size_t index, void *ud) {
-    ChannelDraw *d = ud;
-    const float row_h = ui_f(34);
-    if (d->cursor + row_h > d->y + ui_f(100000)) return; /* clipped further down */
-
-    struct nk_rect row = nk_rect(d->x, d->cursor, d->w, row_h);
-    bool sel = ((int)index == d->selected);
-    bool over = hovered(row);
-    if (over) g_stat_hovers++;
-
-    if (sel || over)
-        nk_fill_rect(canvas(), row, ui_f(4),
-                     sel ? C(COLOR_BG_ACTIVE) : C(COLOR_BG_HOVER));
-
-    UiFont f = font(15);
-    struct nk_color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
-    float ty = row.y + (row_h - f.height) * 0.5f;
-    char label[USERNAME_MAX + 4];
-    snprintf(label, sizeof label, "# %s", c->name);
-    draw_text(row.x + ui_f(10), ty, label, f, fg);
-
-    if (clicked(row)) g_pick_channel = (int)index;
-
-    d->cursor += row_h + ui_f(2);
-}
-
-static void build_channel_list(float x, float y, float w, float h) {
-    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_SIDEBAR));
-
+static void build_sidebar(void) {
     char gname[USERNAME_MAX] = "";
     state_selected_guild_name(gname, sizeof gname);
-    if (!gname[0]) str_cpy(gname, sizeof gname, "Direct Messages");
+    if (!gname[0]) str_cpy(gname, sizeof gname, "Claycord");
+    const char *gtitle = fs("%s", gname);
 
-    UiFont bf = font(15);
-    draw_text(x + ui_f(16), y + (ui_f(48) - bf.height) * 0.5f, gname, bf,
-              C(COLOR_TEXT_BRIGHT));
-    nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f, C(COLOR_DIVIDER));
-
-    struct nk_rect list = nk_rect(x + ui_f(8), y + ui_f(54), w - ui_f(16), h - ui_f(60));
-    nk_push_scissor(canvas(), list);
-
-    ChannelDraw d = { list.x, list.y, list.w, list.y, (int)state_selected_channel() };
-    state_for_each_channel(channel_row, &d);
-
-    if (state_selected_channel_count() == 0) {
-        draw_text(list.x + ui_f(4), list.y + ui_f(4), "No channels", font(13),
-                  C(COLOR_TEXT_MUTED));
+    /* The selected server's icon, if it has one, sits left of its name. */
+    char gicon_url[320] = "";
+    char gid[32] = "", gicon[128] = "";
+    for (size_t i = 0; i < g_rail_count; i++) {
+        if ((int)i != state_selected_guild()) continue;
+        str_cpy(gid, sizeof gid, g_rail[i].id);
+        str_cpy(gicon, sizeof gicon, g_rail[i].icon);
     }
+    if (gid[0] && gicon[0])
+        snprintf(gicon_url, sizeof gicon_url, "%s/icons/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, gid, gicon);
+    bool have_icon = img_ready(gicon_url);
+    Clay_ElementId header_icon = img_slot(gicon_url, IMG_CLIP_NONE, ui_f(6));
 
-    nk_push_scissor(canvas(), nk_rect(0, 0, (float)g_app_nk->width,
-                                      (float)g_app_nk->height));
+    CLAY(CLAY_ID("Sidebar"), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(240)), CLAY_SIZING_GROW(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM},
+        .backgroundColor = slot(T_BG_SIDEBAR)}) {
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(48)},
+                                 .padding = {ui_f(12), ui_f(16), 0, 0},
+                                 .childGap = (uint16_t)ui_f(8),
+                                 .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                      .border = {.width = {0, 0, 1, 0}, .color = slot(T_DIVIDER)}}) {
+            if (gicon_url[0]) {
+                CLAY(header_icon, {
+                    .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(22)),
+                                          CLAY_SIZING_FIXED(ui_f(22))}},
+                    .backgroundColor = slot(T_BG_HOVER),
+                    .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                    if (!have_icon) {
+                        CLAY_TEXT(DSTR(fs("%c", gname[0])), CLAY_TEXT_CONFIG(
+                            {.fontSize = (uint16_t)ui_f(12),
+                             .textColor = slot(T_TEXT_NORMAL)}));
+                    }
+                }
+            }
+            CLAY_TEXT(DSTR(gtitle), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_TEXT_BRIGHT)}));
+        }
+
+        CLAY(CLAY_ID("ChannelScroll"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .padding = {ui_f(8), ui_f(8), ui_f(8), ui_f(8)},
+                       .childGap = 2},
+            .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
+            build_channel_rows();
+        }
+
+        build_profile_panel();
+    }
 }
 
-/* ---- main screen: messages ---------------------------------------------- */
+/* Channel rows are declared from the state callback, so the array is walked
+ * once and each row declared inline. */
+static int g_channel_index;
+static int g_channel_selected;
 
-typedef struct {
-    float x, y, w;      /* message area */
-    float scroll;       /* pixels scrolled down */
-    float cursor;       /* content y before scrolling */
-    bool  paint;
-} MsgDraw;
+static void channel_row(const Channel *c, size_t index, void *ud) {
+    (void)ud;
+    bool sel = (int)index == g_channel_selected;
+    const char *sigil = (c->type == 1 || c->type == 3) ? "@" : "#";
+    const char *label = fs("%s %s", sigil, c->name);
+    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("Channel"), (uint32_t)index), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(34))},
+                   .padding = {ui_f(8), ui_f(8), ui_f(8), ui_f(8)},
+                   .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = sel ? slot(T_BG_ACTIVE) : slot(T_BG_SIDEBAR),
+        .cornerRadius = CLAY_CORNER_RADIUS(4)}) {
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(15),
+             .textColor = sel ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_MUTED)}));
+    }
+    g_channel_index++;
+}
 
-static float message_row_height(const Message *m, float body_w) {
-    UiFont body = font(15);
-    float header_h = body.height + ui_f(4);
-    float content_h = 0.0f;
-    if (m->content[0])
-        content_h = wrap_text(nk_rect(0, 0, body_w, 0), m->content, body,
-                              C(COLOR_TEXT_NORMAL), false);
-    float text_h = header_h + content_h;
-    float avatar = ui_f(40);
-    return (text_h > avatar ? text_h : avatar) + ui_f(10);
+static void build_channel_rows(void) {
+    g_channel_index = 0;
+    g_channel_selected = state_selected_channel();
+    state_for_each_channel(channel_row, NULL);
+}
+
+/* ---- messages ------------------------------------------------------------ */
+
+/* "👍 3" for a unicode reaction, or the CDN picture's code point followed by
+ * the count for a custom one. Both are ordinary text to the renderer, so a
+ * custom emoji in a chip is drawn by the same code that draws it in a message. */
+static const char *reaction_label(const Reaction *r) {
+    if (r->emoji_id[0]) {
+        char token[80], pic[16];
+        snprintf(token, sizeof token, "<:%s:%s>", r->emoji, r->emoji_id);
+        emoji_rewrite(token, pic, (int)sizeof pic);
+        return fs("%s %d", pic, r->count);
+    }
+    return fs("%s %d", r->emoji[0] ? r->emoji : "?", r->count);
 }
 
 static void message_row(const Message *m, void *ud) {
-    MsgDraw *d = ud;
-    const float avatar = ui_f(40);
-    const float text_x = d->x + avatar + ui_f(12);
-    const float body_w = d->w - avatar - ui_f(12);
-    const float row_h = message_row_height(m, body_w);
-
-    float top = d->cursor - d->scroll;
-    d->cursor += row_h;
-
-    if (!d->paint) return;
-    if (top + row_h < d->y || top > d->y + ui_f(100000)) return;
-
-    UiFont name_f = font(15);
-    UiFont time_f = font(11);
-    UiFont body_f = font(15);
-
-    /* Avatar: a circle with the author's initial. */
-    struct nk_rect av = nk_rect(d->x, top, avatar, avatar);
-    nk_fill_circle(canvas(), av, avatar_color(m->author_name));
-    char init[2] = { m->author_name[0] ? m->author_name[0] : '?', '\0' };
-    draw_text_centered(av, init, font(16), C(COLOR_TEXT_BRIGHT));
-
-    struct nk_color name_col = m->bot ? C(COLOR_GREEN) : C(COLOR_TEXT_BRIGHT);
-    draw_text(text_x, top, m->author_name, name_f, name_col);
-
+    (void)ud;
     char timebuf[16];
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
-    float nx = text_x + text_width_s(name_f, m->author_name) + ui_f(8);
-    draw_text(nx, top + (name_f.height - time_f.height) * 0.5f + ui_f(2),
-              timebuf, time_f, C(COLOR_TEXT_MUTED));
+    const char *when = fs("%s", timebuf);
+    const char *init = fs("%c", m->author_name[0] ? m->author_name[0] : '?');
 
-    if (m->content[0]) {
-        float cy = top + name_f.height + ui_f(4);
-        wrap_text(nk_rect(text_x, cy, body_w, 0), m->content, body_f,
-                  C(COLOR_TEXT_NORMAL), true);
+    char avatar_url[320] = "";
+    if (m->author_avatar[0] && m->author_id[0])
+        snprintf(avatar_url, sizeof avatar_url, "%s/avatars/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, m->author_id, m->author_avatar);
+    bool have_px = img_ready(avatar_url);
+    Clay_ElementId bubble = img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
+
+    Clay_ElementId row_id = Clay_GetElementIdWithIndex(CLAY_STRING("MsgRow"), 0);
+    if (g_msg_count < MSG_SLOTS) {
+        MsgSlot *slot = &g_msg[g_msg_count];
+        slot->id = Clay_GetElementIdWithIndex(CLAY_STRING("MsgRow"),
+                                              (uint32_t)g_msg_count);
+        row_id = slot->id;
+        str_cpy(slot->id_str, sizeof slot->id_str, m->id);
+        str_cpy(slot->author, sizeof slot->author, m->author_name);
+        str_cpy(slot->snippet, sizeof slot->snippet, m->content);
+        g_msg_count++;
+    }
+
+    CLAY(row_id, {.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                             .childGap = (uint16_t)ui_f(12),
+                             .padding = {ui_f(16), ui_f(16), ui_f(4), ui_f(4)},
+                             .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP}}}) {
+        CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
+                                            CLAY_SIZING_FIXED(ui_f(40))},
+                                 .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                    CLAY_ALIGN_Y_CENTER}},
+                      .backgroundColor = avatar_color(m->author_name),
+                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20))}) {
+            if (!have_px) {
+                CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_ON_ACCENT)}));
+            }
+        }
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                 .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                 .childGap = 2}}) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                     .childGap = (uint16_t)ui_f(8),
+                                     .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                        CLAY_ALIGN_Y_CENTER}}}) {
+                CLAY_TEXT(DSTR(m->author_name), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(15),
+                     .textColor = m->bot ? slot(T_GREEN) : slot(T_TEXT_BRIGHT)}));
+                if (timebuf[0]) {
+                    CLAY_TEXT(DSTR(when), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+                }
+            }
+            if (m->has_reply) {
+                /* The answered message as one quiet line: a short rule, the
+                 * author, then as much of their text as fits. The full parent
+                 * is normally a few rows above anyway. */
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                         .childGap = (uint16_t)ui_f(6),
+                                         .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                            CLAY_ALIGN_Y_CENTER}}}) {
+                    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(2)),
+                                                        CLAY_SIZING_FIXED(ui_f(12))}},
+                                  .backgroundColor = slot(T_TEXT_MUTED)}) {
+                    }
+                    CLAY_TEXT(DSTR(fs("%s", m->reply_author[0] ? m->reply_author
+                                                              : "a message")),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                .textColor = slot(T_ACCENT_SOFT)}));
+                    if (m->reply_content[0]) {
+                        CLAY_TEXT(DSTR(fs("%s", m->reply_content)),
+                                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                    .textColor = slot(T_TEXT_MUTED),
+                                                    .wrapMode = CLAY_TEXT_WRAP_NONE}));
+                    }
+                }
+            }
+            if (m->content[0]) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                    CLAY_SIZING_FIT()}}}) {
+                    CLAY_TEXT(DSTR(m->content), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(15),
+                         .textColor = slot(T_TEXT_NORMAL),
+                         .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+                }
+            }
+            if (m->reaction_count > 0) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                         .childGap = (uint16_t)ui_f(4),
+                                         .padding = {0, 0, ui_f(4), 0},
+                                         .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                            CLAY_ALIGN_Y_CENTER}}}) {
+                    for (int r = 0; r < m->reaction_count; r++) {
+                        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(),
+                                                            CLAY_SIZING_FIT()},
+                                                 .padding = {ui_f(7), ui_f(7),
+                                                             ui_f(2), ui_f(2)}},
+                                      .backgroundColor = slot(m->reactions[r].me
+                                                                  ? T_ACCENT_SOFT
+                                                                  : T_BG_INPUT),
+                                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+                                      .border = {.width = {1, 1, 1, 1},
+                                                 .color = slot(T_DIVIDER)}}) {
+                            CLAY_TEXT(DSTR(reaction_label(&m->reactions[r])),
+                                      CLAY_TEXT_CONFIG(
+                                          {.fontSize = (uint16_t)ui_f(13),
+                                           .textColor = slot(T_TEXT_NORMAL)}));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-static void build_chat(float x, float y, float w, float h, float dt) {
-    (void)dt;
-    nk_fill_rect(canvas(), nk_rect(x, y, w, h), 0, C(COLOR_BG_CHAT));
-
+static void build_chat(void) {
     char cname[USERNAME_MAX] = "";
     char ctopic[1024] = "";
     state_selected_channel_info(cname, sizeof cname, ctopic, sizeof ctopic);
-    if (!cname[0]) str_cpy(cname, sizeof cname, "No channel");
+    int ctype = state_selected_channel_type();
+    const char *sigil = (ctype == 1 || ctype == 3) ? "@" : "#";
+    const char *cname_p = fs("%s", cname[0] ? cname : "No channel");
+    const char *ctopic_p = fs("%s", ctopic);
 
-    /* Header */
-    {
-        UiFont bf = font(16);
-        UiFont tf = font(13);
-        float ty = y + (ui_f(48) - bf.height) * 0.5f;
-        draw_text(x + ui_f(16), ty, "#", bf, C(COLOR_TEXT_BRIGHT));
-        float nx = x + ui_f(16) + text_width_s(bf, "# ") + ui_f(4);
-        draw_text(nx, ty, cname, bf, C(COLOR_TEXT_BRIGHT));
-        if (ctopic[0]) {
-            float tx = nx + text_width_s(bf, cname) + ui_f(12);
-            float avail = (x + w) - tx - ui_f(16);
-            if (avail > ui_f(60))
-                wrap_text(nk_rect(tx, y + (ui_f(48) - tf.height) * 0.5f, avail, 0),
-                          ctopic, tf, C(COLOR_TEXT_MUTED), true);
+    CLAY(CLAY_ID("Chat"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM},
+        .backgroundColor = slot(T_BG_CHAT)}) {
+        /* Header */
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(48)},
+                                 .padding = {ui_f(16), ui_f(16), 0, 0},
+                                 .childGap = (uint16_t)ui_f(8),
+                                 .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                      .border = {.width = {0, 0, 1, 0}, .color = slot(T_DIVIDER)}}) {
+            CLAY_TEXT(DSTR(sigil), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(18), .textColor = slot(T_TEXT_MUTED)}));
+            CLAY_TEXT(DSTR(cname_p), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
+            if (ctopic[0]) {
+                CLAY_TEXT(DSTR(ctopic_p), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_MUTED)}));
+            }
         }
-        nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f,
-                       C(COLOR_DIVIDER));
-    }
 
-    const float composer_h = ui_f(56);
-    struct nk_rect area = nk_rect(x + ui_f(16), y + ui_f(58), w - ui_f(32),
-                                  h - ui_f(58) - composer_h);
-
-    /* Measure the list, then clamp the scroll offset against it. */
-    MsgDraw measure = { area.x, area.y, area.w, g_msg_scroll, area.y, false };
-    state_for_each_message(message_row, &measure);
-    g_msg_content_h = measure.cursor - area.y;
-
-    float max_scroll = g_msg_content_h - area.h;
-    if (max_scroll < 0.0f) max_scroll = 0.0f;
-
-    if (state_take_auto_scroll()) g_msg_scroll = max_scroll;
-    if (hovered(area)) {
-        float wheel = g_ctx->input.mouse.scroll_delta.y;
-        if (wheel != 0.0f) g_msg_scroll -= wheel * ui_f(40);
-    }
-    if (g_msg_scroll > max_scroll) g_msg_scroll = max_scroll;
-    if (g_msg_scroll < 0.0f) g_msg_scroll = 0.0f;
-
-    nk_push_scissor(canvas(), area);
-    MsgDraw draw = { area.x, area.y, area.w, g_msg_scroll, area.y, true };
-    state_for_each_message(message_row, &draw);
-    nk_push_scissor(canvas(), nk_rect(0, 0, (float)g_app_nk->width,
-                                      (float)g_app_nk->height));
-
-    if (state_selected_message_count() == 0) {
-        draw_text(area.x, area.y + ui_f(4), "No messages in this channel yet",
-                  font(13), C(COLOR_TEXT_MUTED));
-    }
-
-    /* Composer: a real Nuklear edit widget. */
-    {
-        struct nk_rect box = nk_rect(x + ui_f(16), y + h - composer_h + ui_f(8),
-                                     w - ui_f(32), ui_f(40));
-
-        struct nk_style_edit *edit = &g_ctx->style.edit;
-        edit->normal = nk_style_item_color(C(COLOR_BG_INPUT));
-        edit->hover = nk_style_item_color(C(COLOR_BG_INPUT));
-        edit->active = nk_style_item_color(C(COLOR_BG_INPUT));
-        edit->border_color = C(COLOR_DIVIDER);
-        edit->rounding = ui_f(20);
-        edit->padding = nk_vec2(ui_f(14), ui_f(10));
-        edit->text_normal = C(COLOR_TEXT_NORMAL);
-        edit->text_hover = C(COLOR_TEXT_NORMAL);
-        edit->text_active = C(COLOR_TEXT_NORMAL);
-        edit->selected_normal = C(COLOR_ACCENT);
-        edit->selected_hover = C(COLOR_ACCENT);
-        edit->selected_text_normal = C(COLOR_TEXT_BRIGHT);
-        edit->selected_text_hover = C(COLOR_TEXT_BRIGHT);
-        edit->cursor_normal = C(COLOR_ACCENT);
-        edit->cursor_hover = C(COLOR_ACCENT);
-        edit->cursor_text_normal = C(COLOR_TEXT_BRIGHT);
-        edit->cursor_text_hover = C(COLOR_TEXT_BRIGHT);
-        edit->border = 0.0f;
-
-        /* The edit widget measures and draws with the context's style font, so
-         * select the 15px face before drawing it. */
-        nk_app_use_font(g_app_nk, ui_f(15));
-
-        nk_layout_space_begin(g_ctx, NK_STATIC, h, 1);
-        nk_layout_space_push(g_ctx, box);
-
-        /* Keep the composer ready for typing without a click: there is nothing
-         * else to focus while chatting, and "typing does nothing until you
-         * click the box" reads as a broken window. */
-        if (g_focus == F_COMPOSER) nk_edit_focus(g_ctx, 0);
-
-        char hint_text[USERNAME_MAX + 64];
-        snprintf(hint_text, sizeof hint_text, "Message #%s", cname);
-
-        nk_flags res = nk_edit_string_zero_terminated(g_ctx,
-            NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g_composer, (int)sizeof g_composer,
-            nk_filter_default);
-        nk_layout_space_end(g_ctx);
-
-        if (!g_composer[0]) {
-            /* Placeholder. When the box is focused Nuklear already drew a caret
-             * at the start of the text, so shift the hint past it instead of
-             * painting over it. */
-            UiFont hf = font(15);
-            float hx = box.x + ui_f(14) + ((res & NK_EDIT_ACTIVE) ? ui_f(9) : 0.0f);
-            draw_text(hx, box.y + (box.h - hf.height) * 0.5f, hint_text, hf,
-                      C(COLOR_TEXT_MUTED));
+        /* Messages */
+        CLAY(CLAY_ID("Messages"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       /* Bottom padding is what keeps the newest message off
+                        * the composer when the list is scrolled to the end. */
+                       .padding = {0, 0, ui_f(8), ui_f(22)}},
+            .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
+            if (state_selected_message_count() == 0)
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                         .padding = {ui_f(16), ui_f(16), ui_f(8), ui_f(8)}}}) {
+                    CLAY_TEXT(CLAY_STRING("No messages in this channel yet"),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(14),
+                                                .textColor = slot(T_TEXT_MUTED)}));
+                }
+            state_for_each_message(message_row, NULL);
         }
-        if (res & NK_EDIT_COMMITTED) g_send_requested = true;
+
+        /* Files waiting to be sent, one chip each with its own remove box. */
+        if (g_attach_count > 0) {
+            CLAY(CLAY_ID("AttachStrip"), {
+                .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(30))},
+                           .padding = {ui_f(16), ui_f(12), 0, 0},
+                           .childGap = (uint16_t)ui_f(6),
+                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = slot(T_BG_INPUT)}) {
+                for (int i = 0; i < g_attach_count; i++) {
+                    bool picture = attach_is_image(i);
+                    /* The thumbnail element has to exist in the layout for the
+                     * image pass to find a box for it, so it is reserved here
+                     * even though the pixels are blitted later. */
+                    Clay_ElementId thumb = picture
+                        ? img_slot_file(g_attach[i], IMG_CLIP_NONE, ui_f(4))
+                        : (Clay_ElementId){0};
+                    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("AttachChip"),
+                                                    (uint32_t)i), {
+                        .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                                   .padding = picture ? (Clay_Padding){ui_f(3), ui_f(6), 0, 0}
+                                                      : (Clay_Padding){ui_f(8), ui_f(6),
+                                                                       ui_f(2), ui_f(2)},
+                                   .childGap = (uint16_t)ui_f(6),
+                                   .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                      CLAY_ALIGN_Y_CENTER}},
+                        .backgroundColor = slot(T_BG_CHAT),
+                        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(9)),
+                        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+                        /* A picture gets a thumbnail, and clicking it opens
+                         * the full-size preview - the same gesture as clicking
+                         * an image in the channel. Anything else stays a named
+                         * chip. */
+                        if (picture) {
+                            /* Clicking anywhere on the chip shows the picture. */
+                            Clay_OnHover(on_hover,
+                                         (void *)(intptr_t)(ACT_ATTACH_PREVIEW + i));
+                            CLAY(thumb, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(24)),
+                                                               CLAY_SIZING_FIXED(ui_f(24))}},
+                                         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+                                /* Pixels come from draw_images(). */
+                            }
+                        }
+                        CLAY_TEXT(DSTR(fs("%s", attach_label(i))), CLAY_TEXT_CONFIG(
+                            {.fontSize = (uint16_t)ui_f(12),
+                             .textColor = slot(T_TEXT_NORMAL)}));
+                        CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("AttachRemove"),
+                                                        (uint32_t)i), {
+                            .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                                       .padding = {ui_f(4), ui_f(4), 0, 0}},
+                            .backgroundColor = slot(T_BG_INPUT),
+                            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(7))}) {
+                            CLAY_TEXT(CLAY_STRING("x"), CLAY_TEXT_CONFIG(
+                                {.fontSize = (uint16_t)ui_f(11),
+                                 .textColor = slot(T_TEXT_BRIGHT)}));
+                        }
+                    }
+                }
+            }
+        }
+
+        /* "Replying to ..." sits directly above the input, the way Discord
+         * shows it, and has its own dismiss button. */
+        if (g_reply_to[0]) {
+            CLAY(CLAY_ID("ReplyStrip"), {
+                .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(26))},
+                           .padding = {ui_f(16), ui_f(12), 0, 0},
+                           .childGap = (uint16_t)ui_f(8),
+                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = slot(T_BG_INPUT)}) {
+                CLAY_TEXT(DSTR(fs("Replying to %s",
+                                  g_reply_author[0] ? g_reply_author : "a message")),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                            .textColor = slot(T_TEXT_MUTED)}));
+                CLAY(CLAY_ID("ReplyCancel"), {
+                    .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                               .padding = {ui_f(6), ui_f(6), ui_f(1), ui_f(1)}},
+                    .backgroundColor = slot(T_BG_CHAT),
+                    .cornerRadius = CLAY_CORNER_RADIUS(ui_f(9))}) {
+                    CLAY_TEXT(CLAY_STRING("x"),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                .textColor = slot(T_TEXT_BRIGHT)}));
+                }
+            }
+        }
+
+        /* Composer row: the input box takes the width, the paperclip button
+         * sits to its right. The button is a plain "+" tile rather than a
+         * glyph, because a paperclip needs an emoji font that may not be
+         * installed and a missing glyph would leave an empty box. */
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                            CLAY_SIZING_FIXED(ui_f(52))},
+                                 .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
+                                 .childGap = (uint16_t)ui_f(6),
+                                 .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                    CLAY_ALIGN_Y_CENTER}}}) {
+        CLAY(CLAY_ID("composer_field"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(52))},
+                       .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
+                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER},
+                       .childGap = (uint16_t)ui_f(6)},
+            .backgroundColor = slot(T_BG_INPUT),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
+            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()}}}) {
+                CLAY_TEXT(CLAY_STRING("|"), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_ACCENT_SOFT)}));
+            }
+        }
+        CLAY(CLAY_ID("AttachButton"), {
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(30)),
+                                  CLAY_SIZING_FIXED(ui_f(30))},
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_INPUT),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
+            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(18), .textColor = slot(T_TEXT_MUTED)}));
+        }
+        }
     }
 }
 
-static void build_main(float w, float h) {
-    const float rail_w = ui_f(72);
-    const float chan_w = ui_f(240);
+/* ---- settings sheet ------------------------------------------------------ */
 
-    build_rail(0, 0, rail_w, h);
-    build_channel_list(rail_w, 0, chan_w, h);
-    build_chat(rail_w + chan_w, 0, w - rail_w - chan_w, h, 0.0f);
+/* One row of the appearance picker. Active row: accent border + a checkmark. */
+static void theme_option(const char *label, const char *mode, int action) {
+    bool active = strcasecmp(theme_mode(), mode) == 0;
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(38))},
+                             .padding = {ui_f(12), ui_f(12), 0, 0},
+                             .childGap = (uint16_t)ui_f(8),
+                             .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                  .backgroundColor = active ? slot(T_BG_ACTIVE) : slot(T_BG_HOVER),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6)),
+                  .border = active ? (Clay_BorderElementConfig){
+                                .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
+                            : (Clay_BorderElementConfig){0}}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)action);
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(14),
+             .textColor = active ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_NORMAL)}));
+        if (active) {
+            CLAY_TEXT(CLAY_STRING("\xE2\x9C\x93"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ACCENT)}));
+        }
+    }
 }
 
-/* ---- actions and keys ---------------------------------------------------- */
+/* Full-size view of an attached picture. The scrim swallows the click that
+ * closes it, the picture is centred and scaled to fit with room around it. */
+static void build_preview(void) {
+    if (!g_preview[0]) return;
+    int iw = 0, ih = 0;
+    ImageId id = image_load_file(g_preview);
+    const unsigned char *px = id > 0 ? image_pixels(id, &iw, &ih) : NULL;
+    if (!px || iw <= 0 || ih <= 0) return;
+
+    float avail_w = (float)g_pl->width * 0.82f;
+    float avail_h = (float)g_pl->height * 0.78f;
+    float scale = avail_w / (float)iw;
+    if (avail_h / (float)ih < scale) scale = avail_h / (float)ih;
+    if (scale > 2.0f) scale = 2.0f;   /* a 24 px icon should not fill the screen */
+    float dw = (float)iw * scale;
+    float dh = (float)ih * scale;
+
+    Clay_ElementId pic = img_slot_file(g_preview, IMG_CLIP_NONE, ui_f(6));
+
+    CLAY(CLAY_ID("PreviewOverlay"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
+                   .childGap = (uint16_t)ui_f(10)},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 30},
+        .backgroundColor = {0, 0, 0, 200}}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)ACT_PREVIEW_CLOSE);
+        CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw), CLAY_SIZING_FIXED(dh)}},
+                   .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+            /* Pixels come from draw_images(). */
+        }
+        CLAY_TEXT(DSTR(fs("%dx%d - click anywhere or press Esc to close",
+                          iw, ih)),
+                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                    .textColor = {230, 230, 235, 220}}));
+    }
+}
+
+/* "Drop a file here": a dashed frame over the message list while a drag is
+ * hovering. We cannot see the picture before the drop - XDND only offers the
+ * data on release - so this is the preview the drag can honestly give. */
+static void build_drop_hint(void) {
+    if (!g_drop_hint) return;
+    CLAY(CLAY_ID("DropHint"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 25},
+        .backgroundColor = {0, 0, 0, 0},
+        .border = {.width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}}) {
+        CLAY(CLAY_ID("DropHintLabel"), {
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(300)), CLAY_SIZING_FIXED(ui_f(44))},
+                       .padding = CLAY_PADDING_ALL((uint16_t)ui_f(12)),
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_SIDEBAR),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8))}) {
+            CLAY_TEXT(CLAY_STRING("Drop to attach - pictures preview on click"),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(13),
+                                        .textColor = slot(T_TEXT_BRIGHT)}));
+        }
+    }
+}
+
+static void build_settings_sheet(void) {
+    if (!g_settings_open) return;
+    bool system_mode = strcasecmp(theme_mode(), "system") == 0;
+
+    CLAY(CLAY_ID("SettingsOverlay"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
+                     .offset = {0, 0}, .zIndex = 20},
+        .backgroundColor = {0, 0, 0, 130}}) {
+        CLAY_AUTO_ID({
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(340)), CLAY_SIZING_FIT()},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .padding = CLAY_PADDING_ALL((uint16_t)ui_f(18)),
+                       .childGap = (uint16_t)ui_f(10)},
+            .backgroundColor = slot(T_BG_SIDEBAR),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            CLAY_TEXT(CLAY_STRING("Appearance"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
+            CLAY_TEXT(CLAY_STRING("Light, dark, or whatever the desktop is using."),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                        .textColor = slot(T_TEXT_MUTED),
+                                        .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+
+            theme_option("Light", "light", ACT_THEME_LIGHT);
+            theme_option("Dark", "dark", ACT_THEME_DARK);
+            theme_option("Match the system", "system", ACT_THEME_SYSTEM);
+
+            if (system_mode) {
+                CLAY_TEXT(DSTR(fs("The desktop asked for %s.", theme_name())),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
+                                            .textColor = slot(T_TEXT_MUTED)}));
+            } else if (g_settings_note[0]) {
+                CLAY_TEXT(DSTR(g_settings_note), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+            }
+
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(36))},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}},
+                          .backgroundColor = slot(T_ACCENT),
+                          .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                Clay_OnHover(on_hover, (void *)(intptr_t)ACT_CLOSE_SETTINGS);
+                CLAY_TEXT(CLAY_STRING("Done"), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ON_ACCENT)}));
+            }
+        }
+    }
+}
+
+static void build_main(void) {
+    CLAY(CLAY_ID("Root"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)}},
+        .backgroundColor = slot(T_BG_APP)}) {
+        build_guild_rail();
+        build_sidebar();
+        build_chat();
+    }
+    /* Floating, so they are painted over the panes regardless of layout
+     * order: the drag hint, the picture preview, the settings sheet. */
+    build_drop_hint();
+    build_preview();
+    build_settings_sheet();
+}
+
+/* ---- input --------------------------------------------------------------- */
+
+static void insert_text(TextField *tf, char *buf, int cap, const char *text) {
+    if (!tf || !buf || !text || !text[0]) return;
+    tf_insert(tf, buf, cap, text);
+}
+
+static void handle_shortcuts(void) {
+    Platform *p = g_pl;
+    /* The settings sheet owns the keyboard while it is up. */
+    if (g_settings_open) return;
+    char *buf = NULL;
+    TextField *tf = tf_for(g_focus, &buf);
+    int cap = 0;
+    switch (g_focus) {
+        case F_TOKEN: cap = TOKEN_MAX; break;
+        case F_EMAIL: case F_PASS: cap = 256; break;
+        case F_MFA: cap = 32; break;
+        case F_COMPOSER: cap = CONTENT_MAX; break;
+        default: break;
+    }
+
+    if (tf && p->ctrl) {
+        char clip[4096];
+        if (platform_key_pressed(p, 'a')) tf_select_all(tf);
+        if (platform_key_pressed(p, 'c')) {
+            if (tf_copy(tf, buf, clip, sizeof clip))
+                platform_clipboard_set(p, clip, strlen(clip));
+        }
+        if (platform_key_pressed(p, 'x')) {
+            if (tf_copy(tf, buf, clip, sizeof clip)) {
+                platform_clipboard_set(p, clip, strlen(clip));
+                tf_key(tf, buf, cap, TF_KEY_BACKSPACE, false);
+            }
+        }
+        if (platform_key_pressed(p, 'v')) {
+            char pasted[2048];
+            if (platform_clipboard_get(p, pasted, sizeof pasted)) {
+                /* A copied file arrives as a path or as a file:// URI. Paste
+                 * that as an attachment; anything else is text. */
+                if (attach_add(pasted)) return;
+                /* Keep only printable characters: a token or a message line
+                 * cannot contain newlines from a multi-line copy. */
+                char clean[2048];
+                int k = 0;
+                for (const char *s = pasted; *s && k < (int)sizeof clean - 1; s++)
+                    if ((unsigned char)*s >= 0x20 || *s == '\t') clean[k++] = *s;
+                clean[k] = '\0';
+                insert_text(tf, buf, cap, clean);
+            }
+        }
+    }
+
+    if (!tf) return;
+    if (platform_key_pressed(p, PK_LEFT))
+        tf_key(tf, buf, cap, p->ctrl ? TF_KEY_WORD_LEFT : TF_KEY_LEFT, p->shift);
+    if (platform_key_pressed(p, PK_RIGHT))
+        tf_key(tf, buf, cap, p->ctrl ? TF_KEY_WORD_RIGHT : TF_KEY_RIGHT, p->shift);
+    if (platform_key_pressed(p, PK_HOME)) tf_key(tf, buf, cap, TF_KEY_HOME, p->shift);
+    if (platform_key_pressed(p, PK_END)) tf_key(tf, buf, cap, TF_KEY_END, p->shift);
+    if (platform_key_pressed(p, PK_BACKSPACE))
+        tf_key(tf, buf, cap,
+               p->ctrl ? TF_KEY_WORD_BACKSPACE : TF_KEY_BACKSPACE, false);
+    if (platform_key_pressed(p, PK_DELETE)) tf_key(tf, buf, cap, TF_KEY_DELETE, false);
+
+    if (p->text_len > 0) insert_text(tf, buf, cap, p->text);
+}
+
+static void handle_click(void) {
+    Platform *p = g_pl;
+    if (!p->mouse_pressed) return;
+    g_stat_clicks++;
+
+    /* With the settings sheet up, the only clickable things are its own rows
+     * (handled by Clay's hover callbacks); a click must not also land on the
+     * channel list behind it. */
+    if (g_settings_open) return;
+
+    int field = field_at(p->mouse_x, p->mouse_y);
+    if (field != F_NONE) {
+        char *buf = NULL;
+        TextField *tf = tf_for(field, &buf);
+        const FieldBox *fb = NULL;
+        switch (field) {
+            case F_TOKEN: fb = &g_box_token; break;
+            case F_EMAIL: fb = &g_box_email; break;
+            case F_PASS: fb = &g_box_pass; break;
+            case F_MFA: fb = &g_box_mfa; break;
+            default: fb = &g_box_composer; break;
+        }
+        if (tf && buf && fb) {
+            int px = (int)ui_f(15);
+            float rel = p->mouse_x - (fb->box.x + ui_f(12)) + tf->scroll;
+            tf_set_caret(tf, caret_from_x(tf, buf, px, rel), false);
+            g_focus = field;
+            g_focus_requested = true;
+            return;
+        }
+    }
+
+    /* Rail clicks: the whole 72 px strip is carved into 48 px cells. */
+    if (p->mouse_x < ui_f(72)) {
+        float top = ui_f(12);
+        int idx = (int)floorf((p->mouse_y - top) / ui_f(56));
+        if (idx >= 0 && (size_t)idx < g_rail_count) {
+            g_pick_guild = idx;
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+    /* Sidebar clicks: 48 px header, then 34 px rows with 8 px padding. The
+     * list scrolls, so the click has to be translated into *content* space -
+     * without this, clicking a row near the bottom of a scrolled list selects
+     * whichever row happens to sit at that screen position. */
+    if (p->mouse_x >= ui_f(72) && p->mouse_x < ui_f(72 + 240)) {
+        float rows_top = ui_f(48 + 8);
+        float scrolled = scroll_value(CLAY_ID("ChannelScroll"));
+        float content_y = p->mouse_y - rows_top - scrolled;
+        if (p->mouse_y >= rows_top && content_y >= 0.0f) {
+            int idx = (int)floorf(content_y / ui_f(36));
+            if (idx >= 0 && (size_t)idx < state_selected_channel_count()) {
+                g_pick_channel = idx;
+                g_focus = F_COMPOSER;
+                return;
+            }
+        }
+    }
+
+    /* Paperclip: ask the desktop for a file. */
+    {
+        Clay_ElementData btn = Clay_GetElementData(CLAY_ID("AttachButton"));
+        if (btn.found && p->mouse_x >= btn.boundingBox.x &&
+            p->mouse_x <= btn.boundingBox.x + btn.boundingBox.width &&
+            p->mouse_y >= btn.boundingBox.y &&
+            p->mouse_y <= btn.boundingBox.y + btn.boundingBox.height) {
+            char picked[4][ATTACH_PATH_MAX];
+            int n = platform_pick_files(p, picked, 4);
+            for (int i = 0; i < n; i++) attach_add(picked[i]);
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* A chip's remove box. */
+    for (int i = 0; i < g_attach_count; i++) {
+        Clay_ElementData d =
+            Clay_GetElementData(Clay_GetElementIdWithIndex(CLAY_STRING("AttachRemove"),
+                                                           (uint32_t)i));
+        if (!d.found) continue;
+        if (p->mouse_x >= d.boundingBox.x &&
+            p->mouse_x <= d.boundingBox.x + d.boundingBox.width &&
+            p->mouse_y >= d.boundingBox.y &&
+            p->mouse_y <= d.boundingBox.y + d.boundingBox.height) {
+            attach_remove(i);
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* Reply strip: its dismiss button is a fixed box of its own. */
+    if (g_reply_to[0]) {
+        Clay_ElementData cancel = Clay_GetElementData(CLAY_ID("ReplyCancel"));
+        if (cancel.found && p->mouse_x >= cancel.boundingBox.x &&
+            p->mouse_x <= cancel.boundingBox.x + cancel.boundingBox.width &&
+            p->mouse_y >= cancel.boundingBox.y &&
+            p->mouse_y <= cancel.boundingBox.y + cancel.boundingBox.height) {
+            g_reply_to[0] = '\0';
+            g_reply_author[0] = '\0';
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* A click on a message row answers it. Clay's bounding boxes already have
+     * the scroll offset applied, so this agrees with what is on screen. */
+    for (int i = 0; i < g_msg_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(g_msg[i].id);
+        if (!d.found || !g_msg[i].id_str[0]) continue;
+        if (p->mouse_x < d.boundingBox.x ||
+            p->mouse_x > d.boundingBox.x + d.boundingBox.width ||
+            p->mouse_y < d.boundingBox.y ||
+            p->mouse_y > d.boundingBox.y + d.boundingBox.height)
+            continue;
+        str_cpy(g_reply_to, sizeof g_reply_to, g_msg[i].id_str);
+        str_cpy(g_reply_author, sizeof g_reply_author, g_msg[i].author);
+        g_focus = F_COMPOSER;
+        return;
+    }
+}
+
+static void handle_keys(void) {
+    Platform *p = g_pl;
+
+    if (platform_key_pressed(p, PK_ESCAPE) && g_preview[0]) {
+        g_preview[0] = '\0';
+        return;
+    }
+    if (g_settings_open && platform_key_pressed(p, PK_ESCAPE)) {
+        g_settings_open = false;
+        return;
+    }
+
+    if (platform_key_pressed(p, PK_ENTER)) {
+        if (g_app.logged_in) {
+            if (g_composer[0]) g_send_requested = true;
+        } else {
+            g_submit_requested = true;
+        }
+    }
+
+    if (!g_app.logged_in && platform_key_pressed(p, PK_TAB)) {
+        if (g_app.needs_mfa) g_focus = F_MFA;
+        else if (g_login_mode == 0) g_focus = F_TOKEN;
+        else g_focus = (g_focus == F_EMAIL) ? F_PASS : F_EMAIL;
+        g_focus_requested = true;
+    }
+
+    if (!g_app.logged_in) return;
+
+    /* Navigation is on Alt+arrows while the composer has the caret, so plain
+     * arrows keep moving the caret. */
+    size_t guilds = state_guild_count();
+    size_t channels = state_selected_channel_count();
+    bool nav = p->alt || g_focus != F_COMPOSER;
+    bool changed = false;
+
+    if (nav && guilds > 0 && platform_key_pressed(p, PK_LEFT)) {
+        size_t g = (size_t)state_selected_guild();
+        g_pick_guild = (int)((g == 0) ? guilds - 1 : g - 1);
+        changed = true;
+    }
+    if (nav && guilds > 0 && platform_key_pressed(p, PK_RIGHT)) {
+        size_t g = (size_t)state_selected_guild();
+        g_pick_guild = (int)((g + 1) % guilds);
+        changed = true;
+    }
+    if (nav && channels > 0 && platform_key_pressed(p, PK_DOWN)) {
+        size_t c = (size_t)state_selected_channel();
+        g_pick_channel = (int)((c + 1) % channels);
+        changed = true;
+    }
+    if (nav && channels > 0 && platform_key_pressed(p, PK_UP)) {
+        size_t c = (size_t)state_selected_channel();
+        g_pick_channel = (int)((c == 0) ? channels - 1 : c - 1);
+        changed = true;
+    }
+    (void)changed;
+}
 
 static void apply_actions(void) {
-    if (g_submit_requested) {
-        g_submit_requested = false;
-        submit_login();
+    if (g_pending_action >= ACT_PROFILE_FORGET &&
+        g_pending_action < ACT_PROFILE_FORGET + PROFILE_MAX) {
+        int i = g_pending_action - ACT_PROFILE_FORGET;
+        if (i < g_profiles_count) {
+            fprintf(stderr, "claycord: forgetting the saved login '%s'\n",
+                    g_profiles[i].name);
+            profile_forget(g_profiles[i].name);
+            profiles_reload();
+        }
+        g_pending_action = ACT_NONE;
+        return;
     }
+    if (g_pending_action >= ACT_ATTACH_PREVIEW &&
+        g_pending_action < ACT_ATTACH_PREVIEW + ATTACH_MAX) {
+        int i = g_pending_action - ACT_ATTACH_PREVIEW;
+        if (i < g_attach_count && attach_is_image(i))
+            snprintf(g_preview, sizeof g_preview, "%s", g_attach[i]);
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action == ACT_PREVIEW_CLOSE) {
+        g_preview[0] = '\0';
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action >= ACT_PROFILE &&
+        g_pending_action < ACT_PROFILE + PROFILE_MAX) {
+        int i = g_pending_action - ACT_PROFILE;
+        if (i < g_profiles_count && !g_app.connecting && !g_app.logged_in) {
+            /* The stored token is the whole point: no retyping, no mode
+             * switching, straight to the network thread. */
+            g_last_login.mode = 0;
+            g_last_login.email[0] = '\0';
+            str_cpy(g_last_login.secret, sizeof g_last_login.secret,
+                    g_profiles[i].token);
+            fprintf(stderr, "claycord: signing in as %s from a saved profile\n",
+                    g_profiles[i].name);
+            if (!g_login_capture) discord_login_token(g_profiles[i].token);
+        }
+        g_pending_action = ACT_NONE;
+        return;
+    }
+
+    switch (g_pending_action) {
+        case ACT_LOGIN:
+            g_submit_requested = true;
+            break;
+        case ACT_TOGGLE:
+            if (!g_app.needs_mfa) g_login_mode = g_login_mode ? 0 : 1;
+            break;
+        case ACT_SETTINGS:
+            g_settings_open = !g_settings_open;
+            break;
+        case ACT_CLOSE_SETTINGS:
+            g_settings_open = false;
+            break;
+        case ACT_THEME_LIGHT:
+        case ACT_THEME_DARK:
+        case ACT_THEME_SYSTEM: {
+            const char *mode = g_pending_action == ACT_THEME_LIGHT ? "light"
+                               : g_pending_action == ACT_THEME_DARK ? "dark"
+                                                                    : "system";
+            const char *resolved = theme_set(mode);
+            if (resolved) {
+                theme_save_preference();
+                snprintf(g_settings_note, sizeof g_settings_note, "%s",
+                         strcasecmp(mode, "system") == 0 ? "" : "Saved for next time.");
+                /* The palette fades over ~220 ms; say so in the log so a
+                 * screenshot test knows why the frame is mid-transition. */
+                fprintf(stderr, "claycord: theme -> %s (%s)\n", mode, resolved);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    g_pending_action = ACT_NONE;
 
     if (g_pick_guild >= 0) {
         int want = g_pick_guild;
         g_pick_guild = -1;
         state_select_guild(want);
         if ((int)state_selected_guild() == want) {
+            /* Channel *names* come with GUILD_CREATE, which can be late or
+             * missing; ask REST directly so the sidebar fills in on click. */
+            char gid[32];
+            state_selected_guild_id(gid, sizeof gid);
+            if (gid[0] && strncmp(gid, "__", 2) != 0) discord_fetch_channels(gid);
+
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
             if (cid[0]) discord_fetch_messages(cid);
         }
     }
-
     if (g_pick_channel >= 0) {
         int want = g_pick_channel;
         g_pick_channel = -1;
@@ -797,140 +1801,926 @@ static void apply_actions(void) {
             if (cid[0]) discord_fetch_messages(cid);
         }
     }
-
+    {
+        /* Files dropped on the window since the last frame. */
+        char drop[ATTACH_PATH_MAX];
+        while (platform_take_drop(g_pl, drop, sizeof drop)) attach_add(drop);
+    }
     if (g_send_requested) {
         g_send_requested = false;
-        if (g_composer[0]) {
+        if (g_composer[0] || g_attach_count > 0) {
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
-            if (cid[0]) discord_send_message(cid, g_composer);
+            if (cid[0]) {
+                if (g_attach_count > 0) {
+                    const char *paths[ATTACH_MAX];
+                    for (int i = 0; i < g_attach_count; i++) paths[i] = g_attach[i];
+                    discord_send_attachments(cid, g_composer,
+                                             g_reply_to[0] ? g_reply_to : NULL,
+                                             paths, g_attach_count);
+                } else if (g_reply_to[0]) {
+                    discord_send_reply(cid, g_composer, g_reply_to);
+                } else {
+                    discord_send_message(cid, g_composer);
+                }
+            }
             g_composer[0] = '\0';
+            tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+            g_reply_to[0] = '\0';
+            g_reply_author[0] = '\0';
+            attach_clear();
         }
     }
-}
-
-static void handle_keys(void) {
-    if (nk_input_is_key_pressed(&g_ctx->input, NK_KEY_ENTER)) {
-        if (g_app.logged_in) g_send_requested = g_composer[0] != '\0';
-        else g_submit_requested = true;
-    }
-
-    if (!g_app.logged_in && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_TAB)) {
+    if (g_submit_requested && !g_app.connecting && !g_app.logged_in) {
+        g_submit_requested = false;
+        /* Record what is about to be submitted, and let --self-test stop
+         * there instead of dialling Discord. */
+        g_last_login.mode = g_app.needs_mfa ? 2 : (g_login_mode == 0 ? 0 : 1);
+        str_cpy(g_last_login.email, sizeof g_last_login.email,
+                g_login_mode == 0 ? "" : g_email_input);
+        str_cpy(g_last_login.secret, sizeof g_last_login.secret,
+                g_login_mode == 0 ? g_token_input : g_password_input);
+        if (g_login_capture) return;
         if (g_app.needs_mfa) {
-            g_focus = F_MFA;
+            discord_login_credentials(g_email_input, g_password_input, g_mfa_input);
         } else if (g_login_mode == 0) {
-            g_focus = F_TOKEN;
-        } else {
-            g_focus = (g_focus == F_EMAIL) ? F_PASS : F_EMAIL;
+            if (g_token_input[0]) discord_login_token(g_token_input);
+        } else if (g_email_input[0] && g_password_input[0]) {
+            discord_login_credentials(g_email_input, g_password_input, NULL);
         }
-        g_focus_requested = true;
-    }
-
-    if (!g_app.logged_in) return;
-
-    size_t guilds = state_guild_count();
-    size_t channels = state_selected_channel_count();
-    bool changed = false;
-
-    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_LEFT)) {
-        size_t g = (size_t)state_selected_guild();
-        state_select_guild((int)((g == 0) ? guilds - 1 : g - 1));
-        changed = true;
-    }
-    if (guilds > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_RIGHT)) {
-        size_t g = (size_t)state_selected_guild();
-        state_select_guild((int)((g + 1) % guilds));
-        changed = true;
-    }
-    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_DOWN)) {
-        size_t c = (size_t)state_selected_channel();
-        state_select_channel((int)((c + 1) % channels));
-        changed = true;
-    }
-    if (channels > 0 && nk_input_is_key_pressed(&g_ctx->input, NK_KEY_UP)) {
-        size_t c = (size_t)state_selected_channel();
-        state_select_channel((int)((c == 0) ? channels - 1 : c - 1));
-        changed = true;
-    }
-
-    if (changed && state_selected_message_count() == 0) {
-        char cid[32];
-        state_selected_channel_id(cid, sizeof cid);
-        if (cid[0]) discord_fetch_messages(cid);
     }
 }
 
 /* ---- frame --------------------------------------------------------------- */
 
-void ui_init(NkApp *app) {
-    g_app_nk = app;
-    g_ctx = app->ctx;
-
-    struct nk_style *s = &g_ctx->style;
-    s->window.fixed_background = nk_style_item_color(C(COLOR_BG_APP));
-    s->window.background = C(COLOR_BG_APP);
-    s->window.border = 0;
-    s->window.rounding = 0;
-    s->window.padding = nk_vec2(0, 0);
-    s->window.group_padding = nk_vec2(0, 0);
-
-    /* No OS cursor to mirror in a headless buffer, and the software cursor
-     * would only paint an arrow at the origin in screenshots. */
-    if (app->headless) s->cursor_visible = nk_false;
-
+/* Custom emoji pictures are fetched through the same cache as avatars. The
+ * emoji module only asks; it never owns a socket or a lock of its own. */
+static bool emoji_image_provider(const char *url, EmojiPixels *out) {
+    ImageId id = image_request(url);
+    if (id <= 0) return false;
+    int w = 0, h = 0;
+    const unsigned char *px = image_pixels(id, &w, &h);
+    if (!px || w <= 0 || h <= 0) return false;
+    out->rgba = px;
+    out->w = w;
+    out->h = h;
+    return true;
 }
 
-void ui_frame(NkApp *app, float dt) {
-    g_app_nk = app;
-    g_ctx = app->ctx;
+bool ui_init(Platform *p) {
+    g_pl = p;
+    image_init();
+    emoji_set_image_provider(emoji_image_provider);
+    /* Order matters: the palette from --theme / CLAYCORD_THEME wins, otherwise
+     * the one last picked in the settings sheet is restored. Either way the
+     * first frame is already the right colour - no fade on startup. */
+    theme_set(NULL);
+    if (!theme_is_explicit())
+        theme_load_preference();
+    theme_advance(1.0f);
+
+    profiles_reload();
+    g_scroll_count = 0;
+    scroll_track(CLAY_ID("Messages"));
+    scroll_track(CLAY_ID("ChannelScroll"));
+    g_scale = g_scale_override > 0.0f ? g_scale_override
+                                      : scale_for_height(p->height);
+
+    if (!font_init()) return false;
+
+    uint32_t need = Clay_MinMemorySize();
+    g_clay_mem = malloc(need);
+    if (!g_clay_mem) return false;
+    Clay_Arena arena = Clay_CreateArenaWithCapacityAndMemory(need, g_clay_mem);
+    Clay_Initialize(arena, (Clay_Dimensions){(float)p->width, (float)p->height},
+                    (Clay_ErrorHandler){clay_error});
+    Clay_SetMeasureTextFunction(render_measure_text, NULL);
+
+    /* Testing aid: prefill the token so a long value can be screenshotted. */
+    const char *prefill = getenv("CLAYCORD_PREFILL_TOKEN");
+    if (prefill && prefill[0]) {
+        str_cpy(g_token_input, sizeof g_token_input, prefill);
+        tf_sync(&g_tf_token, g_token_input, TOKEN_MAX);
+    }
+    /* Screenshot/testing hook: open the appearance sheet without a click. */
+    const char *switch_theme = getenv("CLAYCORD_UI_THEME_SWITCH");
+    if (switch_theme && switch_theme[0]) {
+        str_cpy(g_test_theme, sizeof g_test_theme, switch_theme);
+        fprintf(stderr, "claycord: theme switch scheduled -> %s\n", g_test_theme);
+    }
+
+    const char *wheel = getenv("CLAYCORD_UI_WHEEL");
+    if (wheel && wheel[0]) g_test_wheel = (float)atof(wheel);
+
+    const char *sheet = getenv("CLAYCORD_UI_SETTINGS");
+    if (sheet && sheet[0] && sheet[0] != '0') g_settings_open = true;
+
+    /* Screenshot/testing hooks: attach files (colon separated) and open the
+     * picture preview, so the composer's chips and the overlay can be captured
+     * without a mouse. */
+    const char *attach_env = getenv("CLAYCORD_UI_ATTACH");
+    if (attach_env && attach_env[0]) {
+        char list[1024];
+        str_cpy(list, sizeof list, attach_env);
+        char *save = NULL;
+        for (char *one = strtok_r(list, ":", &save); one; one = strtok_r(NULL, ":", &save))
+            attach_add(one);
+        fprintf(stderr, "claycord: %d file(s) attached from CLAYCORD_UI_ATTACH\n",
+                g_attach_count);
+    }
+    const char *preview_env = getenv("CLAYCORD_UI_PREVIEW");
+    if (preview_env && preview_env[0] && preview_env[0] != '0') {
+        if (preview_env[0] == '1') {
+            if (g_attach_count > 0)
+                str_cpy(g_preview, sizeof g_preview, g_attach[0]);
+        } else {
+            str_cpy(g_preview, sizeof g_preview, preview_env);
+        }
+    }
+
+    g_focus = F_TOKEN;
+    return true;
+}
+
+void ui_shutdown(void) {
+    image_shutdown();
+    free(g_clay_mem);
+    g_clay_mem = NULL;
+}
+
+static void cache_boxes(void) {
+    Clay_ElementData d;
+    d = Clay_GetElementData(CLAY_ID("token_field"));
+    g_box_token = (FieldBox){d.boundingBox, d.found};
+    d = Clay_GetElementData(CLAY_ID("email_field"));
+    g_box_email = (FieldBox){d.boundingBox, d.found};
+    d = Clay_GetElementData(CLAY_ID("pass_field"));
+    g_box_pass = (FieldBox){d.boundingBox, d.found};
+    d = Clay_GetElementData(CLAY_ID("mfa_field"));
+    g_box_mfa = (FieldBox){d.boundingBox, d.found};
+    d = Clay_GetElementData(CLAY_ID("composer_field"));
+    g_box_composer = (FieldBox){d.boundingBox, d.found};
+}
+
+static void draw_fields(void) {
+    Surface s = platform_surface(g_pl);
+    int px = (int)ui_f(15);
+    Color fg = color(T_TEXT_NORMAL);
+    Color sel = color(T_ACCENT_SOFT);
+
+    FieldSpec specs[4] = {
+        {"Token", &g_tf_token, g_token_input, TOKEN_MAX, F_TOKEN, false, CLAY_ID("token_field")},
+        {"Email", &g_tf_email, g_email_input, 256, F_EMAIL, false, CLAY_ID("email_field")},
+        {"Password", &g_tf_pass, g_password_input, 256, F_PASS, true, CLAY_ID("pass_field")},
+        {"2FA code", &g_tf_mfa, g_mfa_input, 32, F_MFA, false, CLAY_ID("mfa_field")},
+    };
+    const FieldBox *boxes[4] = {&g_box_token, &g_box_email, &g_box_pass, &g_box_mfa};
+    for (int i = 0; i < 4; i++) {
+        if (!boxes[i]->found) continue;
+        draw_field(&specs[i], boxes[i], fg, sel, color(T_TEXT_BRIGHT), px);
+    }
+    (void)s;
+
+    if (g_box_composer.found) {
+        /* The composer draws its own hint when empty. */
+        FieldSpec spec = {"Message", &g_tf_composer, g_composer, CONTENT_MAX,
+                          F_COMPOSER, false, CLAY_ID("composer_field")};
+        if (!g_composer[0] && g_focus != F_COMPOSER) {
+            Surface surf = platform_surface(g_pl);
+            float pad = ui_f(12);
+            gfx_scissor_push((int)(g_box_composer.box.x + pad),
+                             (int)g_box_composer.box.y,
+                             (int)(g_box_composer.box.width - pad * 2),
+                             (int)g_box_composer.box.height);
+            float baseline = g_box_composer.box.y +
+                             (g_box_composer.box.height + font_ascent(px) -
+                              font_descent(px)) * 0.5f;
+            char hint[USERNAME_MAX + 16];
+            char cname[USERNAME_MAX] = "";
+            state_selected_channel_name(cname, sizeof cname);
+            int ctype = state_selected_channel_type();
+            snprintf(hint, sizeof hint, "Message %s%s",
+                     (ctype == 1 || ctype == 3) ? "@" : "#", cname);
+            font_draw(&surf, g_box_composer.box.x + pad + ui_f(10), baseline, px,
+                      color(T_TEXT_MUTED), hint, -1);
+            gfx_scissor_pop();
+        } else {
+            draw_field(&spec, &g_box_composer, fg, sel, color(T_TEXT_BRIGHT), px);
+        }
+    }
+}
+
+/* Blit the avatars and icons into the boxes Clay laid out for them. Runs after
+ * render_clay(), so an image covers its placeholder; the scroll containers'
+ * boxes are re-used as scissor rectangles so a message avatar cannot paint over
+ * the channel header. */
+static void draw_images(void) {
+    if (g_img_count == 0) return;
+    Surface surf = platform_surface(g_pl);
+
+    Clay_ElementData sidebar = Clay_GetElementData(CLAY_ID("ChannelScroll"));
+    Clay_ElementData messages = Clay_GetElementData(CLAY_ID("Messages"));
+
+    for (int i = 0; i < g_img_count; i++) {
+        if (!g_img[i].url[0] && !g_img[i].path[0]) continue;
+        Clay_ElementData d = Clay_GetElementData(g_img[i].id);
+        if (!d.found) continue;
+
+        ImageId id = g_img[i].path[0] ? image_load_file(g_img[i].path)
+                                      : image_request(g_img[i].url);
+        int w = 0, h = 0;
+        const unsigned char *px = id > 0 ? image_pixels(id, &w, &h) : NULL;
+        if (!px) continue;
+
+        bool clipped = false;
+        if (g_img[i].clip == IMG_CLIP_SIDEBAR && sidebar.found) {
+            gfx_scissor_push((int)floorf(sidebar.boundingBox.x),
+                             (int)floorf(sidebar.boundingBox.y),
+                             (int)ceilf(sidebar.boundingBox.width),
+                             (int)ceilf(sidebar.boundingBox.height));
+            clipped = true;
+        } else if (g_img[i].clip == IMG_CLIP_MESSAGES && messages.found) {
+            gfx_scissor_push((int)floorf(messages.boundingBox.x),
+                             (int)floorf(messages.boundingBox.y),
+                             (int)ceilf(messages.boundingBox.width),
+                             (int)ceilf(messages.boundingBox.height));
+            clipped = true;
+        }
+
+        float radius = g_img[i].radius < 0.0f
+                           ? d.boundingBox.width * 0.5f
+                           : g_img[i].radius;
+        gfx_image(&surf, d.boundingBox.x, d.boundingBox.y, d.boundingBox.width,
+                  d.boundingBox.height, px, w, h, radius);
+        if (clipped) gfx_scissor_pop();
+    }
+}
+
+/* Does this frame have anything to show?
+ *
+ * Drawing is not free: the layout runs, every glyph is composited and the frame
+ * goes across to the GPU. A chat window that is sitting still does none of
+ * that, so the loop asks first. Anything that can change the picture is
+ * covered: input, a palette fade, a scroll that is still easing, a picture that
+ * just arrived, any change to the model, and - as a floor - a redraw twice a
+ * second so the text caret blinks and nothing can stay stale for long. */
+bool ui_need_frame(Platform *p) {
+    static unsigned long last_state, last_images;
+    static float last_x = -1.0f, last_y = -1.0f;
+    static int last_down;
+    static unsigned long frames_since_draw;
+
+    static int last_drop = -1;
+    static int resize_hold;
+    bool first = (last_state == 0 && last_images == 0 && frames_since_draw == 0);
+    int drop = platform_drop_active(p) ? 1 : 0;
+    /* A window that is being dragged larger needs more than one frame: the
+     * server moves the old pixels into the new area (bit gravity) and a second
+     * frame paints over the seam before the resize stream pauses. */
+    if (p->resized) resize_hold = 3;
+    bool resizing = resize_hold > 0;
+    if (resizing) resize_hold--;
+    bool input = resizing || drop != last_drop || p->mouse_pressed || p->mouse_released || p->mouse_down != last_down ||
+                 p->mouse_x != last_x || p->mouse_y != last_y || p->wheel != 0.0f ||
+                 p->text_len > 0 || p->resized || p->quit;
+    for (int k = 0; k < PK_MAX && !input; k++)
+        if (p->key_pressed[k]) input = true;
+
+    last_x = p->mouse_x;
+    last_y = p->mouse_y;
+    last_down = p->mouse_down;
+    last_drop = drop;
+
+    bool animating = theme_transition_active();
+    for (int i = 0; i < g_scroll_count; i++)
+        if (g_scroll[i].value != g_scroll[i].target) animating = true;
+
+    unsigned long st = state_version();
+    unsigned long im = image_generation();
+    bool changed = st != last_state || im != last_images;
+    last_state = st;
+    last_images = im;
+
+    frames_since_draw++;
+    if (first || input || animating || changed || frames_since_draw >= 30) {
+        frames_since_draw = 0;
+        return true;
+    }
+    return false;
+}
+
+void ui_frame(Platform *p, float dt) {
+    g_pl = p;
     g_time += dt;
+    g_scale = g_scale_override > 0.0f ? g_scale_override
+                                      : scale_for_height(p->height);
 
-    float w = (float)app->width;
-    float h = (float)app->height;
-    g_ui_scale = scale_for_height(app->height);
+    if (p->mouse_pressed) g_mouse_down_prev = true;
+    if (!p->mouse_down) g_mouse_down_prev = false;
+    if (p->text_len) { g_saw_text = true; g_stat_chars += (unsigned)p->text_len; }
+    for (int k = 0; k < PK_MAX; k++)
+        if (p->key_pressed[k]) g_stat_keys++;
 
-    /* Mouse snapshot for hover/click tests and diagnostics. */
-    g_mouse_x = g_ctx->input.mouse.pos.x;
-    g_mouse_y = g_ctx->input.mouse.pos.y;
-    g_mouse_down = g_ctx->input.mouse.buttons[NK_BUTTON_LEFT].down != 0;
-
-    /* Diagnostics: characters and key presses that actually reached the UI. */
-    if (g_ctx->input.keyboard.text_len > 0) {
-        g_stat_chars += (unsigned)g_ctx->input.keyboard.text_len;
-        g_saw_text = true;
+    if (g_test_theme[0] && ++g_test_theme_frame == 3) {
+        const char *resolved = theme_set(g_test_theme);
+        fprintf(stderr, "claycord: theme -> %s (%s)\n", g_test_theme,
+                resolved ? resolved : "?");
     }
-    for (int k = 0; k < NK_KEY_MAX; k++)
-        if (g_ctx->input.keyboard.keys[k].clicked) g_stat_keys++;
+    theme_advance(dt);
 
-    /* Focus defaults: the token field at startup, the composer once logged in.
-     * Without this nothing is focused until a click lands, and typing looks
-     * completely dead. */
-    if (g_app.logged_in) {
-        g_focus = F_COMPOSER;
-    } else if (g_focus == F_NONE) {
-        g_focus = g_app.needs_mfa ? F_MFA : (g_login_mode ? F_EMAIL : F_TOKEN);
+    Clay_SetLayoutDimensions((Clay_Dimensions){(float)p->width, (float)p->height});
+
+    /* The wheel only reaches the container under the pointer, so the test hook
+     * parks the pointer over the middle of the window first. */
+    if (g_test_wheel != 0.0f && g_test_wheel_frames < 6) {
+        p->mouse_x = (float)p->width * 0.6f;
+        p->mouse_y = (float)p->height * 0.5f;
+        p->wheel = g_test_wheel;
+        g_test_wheel_frames++;
+        fprintf(stderr, "ui: test wheel %.1f on frame %d\n", g_test_wheel,
+                g_test_wheel_frames);
     }
 
-    feed_field();
+    Clay_SetPointerState((Clay_Vector2){p->mouse_x, p->mouse_y}, p->mouse_down);
+    scroll_step(p, dt);
+
+    if (g_test_wheel != 0.0f && !g_test_wheel_done) {
+        bool settled = true;
+        for (int i = 0; i < g_scroll_count; i++) {
+            Clay_ScrollContainerData d = Clay_GetScrollContainerData(g_scroll[i].id);
+            if (!d.found || !d.scrollPosition) continue;
+            fprintf(stderr, "ui: scroll %s value=%.1f target=%.1f\n",
+                    i ? "sidebar" : "messages", g_scroll[i].value, g_scroll[i].target);
+            if (g_scroll[i].value != g_scroll[i].target) settled = false;
+        }
+        if (settled && g_test_wheel_frames >= 6) {
+            g_test_wheel_done = true;
+            fprintf(stderr, "ui: scroll settled at %.1f\n", g_scroll[0].value);
+        }
+    }
+
+    handle_click();
+    handle_shortcuts();
     handle_keys();
 
-    if (nk_begin(g_ctx, "claycord", nk_rect(0, 0, w, h), NK_WINDOW_NO_SCROLLBAR)) {
-        nk_fill_rect(canvas(), nk_rect(0, 0, w, h), 0, C(COLOR_BG_APP));
-        if (!g_app.logged_in) build_login(w, h);
-        else build_main(w, h);
-    }
-    nk_end(g_ctx);
+    strpool_reset();
+    g_img_count = 0;
+    g_msg_count = 0;
+    Clay_BeginLayout();
+    if (g_app.logged_in) build_main();
+    else build_login();
+    Clay_RenderCommandArray cmds = Clay_EndLayout(dt);
+
+    Surface surf = platform_surface(p);
+    gfx_scissor_reset();
+    gfx_clear(&surf, color(T_BG_APP));
+    render_clay(cmds, &surf);
+
+    cache_boxes();
+    draw_images();
+    draw_fields();
+
+    /* Auto-scroll the message list to the bottom when a channel opens. */
+    if (state_take_auto_scroll()) scroll_to_bottom(CLAY_ID("Messages"));
 
     apply_actions();
+
+    /* Logging in lands on the DMs, like the real client: the first thing a
+     * user wants is the conversation, not a server's channel list. */
+    static bool was_logged_in;
+    if (g_app.logged_in && !was_logged_in) {
+        was_logged_in = true;
+        /* Screenshot hook: CLAYCORD_UI_GUILD=n opens that server instead of
+         * the DMs. */
+        const char *pick = getenv("CLAYCORD_UI_GUILD");
+        if (pick && pick[0]) {
+            state_select_guild(atoi(pick));
+            state_select_channel(0);
+        } else {
+            state_select_dm();
+        }
+        /* Remember this account so the next start is one click. */
+        if (g_app.token[0] && g_app.user_name[0] &&
+            profile_save(g_app.user_name, g_app.token)) {
+            profiles_reload();
+        }
+    } else if (!g_app.logged_in) {
+        was_logged_in = false;
+    }
+
+    /* Lazy history: the moment a channel is on screen with nothing in it, ask
+     * the network thread for its messages. */
+    if (g_app.logged_in) {
+        char cid[32];
+        state_selected_channel_id(cid, sizeof cid);
+        if (cid[0] && strcmp(cid, g_fetched_channel) != 0 &&
+            state_selected_message_count() == 0) {
+            str_cpy(g_fetched_channel, sizeof g_fetched_channel, cid);
+            discord_fetch_messages(cid);
+        }
+    }
+
+    (void)g_channel_index;
+}
+
+bool ui_selftest(void) {
+    /* Keep the saved-login tests out of the real ~/.config/claycord. */
+    char cfg[] = "/tmp/claycord-ui-XXXXXX";
+    bool have_cfg = mkdtemp(cfg) != NULL;
+    if (have_cfg) setenv("CLAYCORD_CONFIG_DIR", cfg, 1);
+
+    Platform p;
+    if (!platform_open(&p, 1000, 700, "claycord selftest")) {
+        fprintf(stderr, "ui: cannot open a headless surface\n");
+        return false;
+    }
+    bool ok = true;
+
+    state_seed_demo();
+    g_app.logged_in = true;
+    str_cpy(g_app.user_name, sizeof g_app.user_name, "you");
+    if (!ui_init(&p)) {
+        platform_shutdown(&p);
+        fprintf(stderr, "ui: init failed\n");
+        return false;
+    }
+
+    const float dt = 1.0f / 60.0f;
+    g_focus = F_NONE;
+
+    /* Two frames: the first lays out, the second gives every box a position. */
+    ui_frame(&p, dt);
+    ui_frame(&p, dt);
+
+    /* 0. The login screen. The Login button used to be wired to the same
+     * action as the "use a token instead" link, so pressing it flipped the
+     * form instead of signing in and email/password could never be used. */
+    {
+        g_app.logged_in = false;
+        g_login_mode = 0;
+        g_login_capture = true;
+        str_cpy(g_token_input, sizeof g_token_input, "tok-selftest");
+        memset(&g_last_login, 0, sizeof g_last_login);
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+
+        Clay_ElementData btn = Clay_GetElementData(CLAY_ID("LoginButton"));
+        if (!btn.found) {
+            fprintf(stderr, "ui: the login button was never laid out\n");
+            ok = false;
+        } else {
+            p.mouse_x = btn.boundingBox.x + btn.boundingBox.width * 0.5f;
+            p.mouse_y = btn.boundingBox.y + btn.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (g_login_mode != 0) {
+                fprintf(stderr, "ui: the login button switched the form instead of "
+                                "logging in\n");
+                ok = false;
+            }
+            if (g_last_login.mode != 0 || strcmp(g_last_login.secret, "tok-selftest") != 0) {
+                fprintf(stderr, "ui: the login button did not submit the token\n");
+                ok = false;
+            }
+        }
+
+        /* The link above it is the thing that switches forms. */
+        Clay_ElementData link = Clay_GetElementData(CLAY_ID("LoginModeLink"));
+        if (link.found) {
+            p.mouse_x = link.boundingBox.x + link.boundingBox.width * 0.5f;
+            p.mouse_y = link.boundingBox.y + link.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (g_login_mode != 1) {
+                fprintf(stderr, "ui: the mode link did not switch to email/password\n");
+                ok = false;
+            }
+        } else {
+            fprintf(stderr, "ui: the mode link was never laid out\n");
+            ok = false;
+        }
+
+        /* Email + password has to reach the credential path, not the token one. */
+        str_cpy(g_email_input, sizeof g_email_input, "me@example.com");
+        str_cpy(g_password_input, sizeof g_password_input, "hunter2");
+        memset(&g_last_login, 0, sizeof g_last_login);
+        ui_frame(&p, dt);
+        g_pending_action = ACT_LOGIN;
+        ui_frame(&p, dt);
+        if (g_last_login.mode != 1 || strcmp(g_last_login.email, "me@example.com") != 0 ||
+            strcmp(g_last_login.secret, "hunter2") != 0) {
+            fprintf(stderr, "ui: email/password was not submitted as credentials\n");
+            ok = false;
+        }
+
+        /* A saved login: one click, no retyping. */
+        if (have_cfg && profile_save("tester", "tok-saved")) {
+            profiles_reload();
+            g_login_mode = 0;
+            memset(&g_last_login, 0, sizeof g_last_login);
+            ui_frame(&p, dt);
+            ui_frame(&p, dt);
+            Clay_ElementData saved = Clay_GetElementData(CLAY_ID("SavedProfiles"));
+            if (!saved.found) {
+                fprintf(stderr, "ui: a saved login was not listed on the login screen\n");
+                ok = false;
+            } else {
+                /* The first row sits just under the "Saved profiles" caption. */
+                p.mouse_x = saved.boundingBox.x + ui_f(40);
+                p.mouse_y = saved.boundingBox.y + ui_f(8) + ui_f(16) + ui_f(16);
+                p.mouse_pressed = true;
+                p.mouse_down = true;
+                ui_frame(&p, dt);
+                p.mouse_pressed = false;
+                p.mouse_down = false;
+                ui_frame(&p, dt);
+                if (strcmp(g_last_login.secret, "tok-saved") != 0) {
+                    fprintf(stderr, "ui: clicking a saved login did not sign in with it\n");
+                    ok = false;
+                }
+            }
+        } else {
+            fprintf(stderr, "ui: the saved-login step could not set up a profile\n");
+            ok = false;
+        }
+
+        /* Back to the signed-in screens the rest of the test expects, and the
+         * landing page after a login is the DMs. */
+        g_login_capture = false;
+        g_app.token[0] = '\0';       /* do not save this fake token */
+        g_app.logged_in = true;
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+        /* The demo has the DM pseudo-guild first; start somewhere else so the
+         * check means something. */
+        if (state_guild_count() > 1) {
+            state_select_guild(1);
+            ui_frame(&p, dt);
+            g_app.logged_in = false;
+            ui_frame(&p, dt);
+            g_app.logged_in = true;
+            ui_frame(&p, dt);
+            if (state_selected_guild() != 0) {
+                fprintf(stderr, "ui: a fresh login landed on guild %d, not the DMs\n",
+                        state_selected_guild());
+                ok = false;
+            }
+        }
+        g_login_mode = 0;
+        g_email_input[0] = '\0';
+        g_password_input[0] = '\0';
+        g_token_input[0] = '\0';
+    }
+
+    /* 1. Clicking the composer must move the caret there. */
+    if (g_box_composer.found) {
+        p.mouse_x = g_box_composer.box.x + g_box_composer.box.width * 0.5f;
+        p.mouse_y = g_box_composer.box.y + g_box_composer.box.height * 0.5f;
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        if (g_focus != F_COMPOSER) {
+            fprintf(stderr, "ui: a click in the composer did not focus it\n");
+            ok = false;
+        }
+    } else {
+        fprintf(stderr, "ui: the composer was never laid out\n");
+        ok = false;
+    }
+
+    /* 2. Typed text has to reach the buffer. */
+    str_cpy(p.text, sizeof p.text, "hi");
+    p.text_len = 2;
+    ui_frame(&p, dt);
+    p.text_len = 0;
+    p.text[0] = '\0';
+    if (strcmp(g_composer, "hi") != 0) {
+        fprintf(stderr, "ui: typed text did not arrive ('%s')\n", g_composer);
+        ok = false;
+    }
+
+    /* 3. ... and Backspace has to remove it. */
+    p.key_pressed[PK_BACKSPACE] = true;
+    ui_frame(&p, dt);
+    p.key_pressed[PK_BACKSPACE] = false;
+    if (strcmp(g_composer, "h") != 0) {
+        fprintf(stderr, "ui: Backspace did not delete ('%s')\n", g_composer);
+        ok = false;
+    }
+
+    /* 4. The settings button opens the sheet, Escape closes it. */
+    Clay_ElementData btn = Clay_GetElementData(CLAY_ID("SettingsButton"));
+    if (btn.found) {
+        p.mouse_x = btn.boundingBox.x + btn.boundingBox.width * 0.5f;
+        p.mouse_y = btn.boundingBox.y + btn.boundingBox.height * 0.5f;
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        ui_frame(&p, dt);
+        if (!g_settings_open) {
+            fprintf(stderr, "ui: the settings button did nothing\n");
+            ok = false;
+        }
+        p.key_pressed[PK_ESCAPE] = true;
+        ui_frame(&p, dt);
+        p.key_pressed[PK_ESCAPE] = false;
+        if (g_settings_open) {
+            fprintf(stderr, "ui: Escape did not close the settings sheet\n");
+            ok = false;
+        }
+    } else {
+        fprintf(stderr, "ui: the settings button was never laid out\n");
+        ok = false;
+    }
+
+    /* 5. Clicking a server in the rail has to select it (and therefore load
+     * its channel names). */
+    if (state_guild_count() > 1) {
+        int want = (state_selected_guild() == 0) ? 1 : 0;
+        p.mouse_x = ui_f(36);
+        p.mouse_y = ui_f(12) + ui_f(56) * (float)want + ui_f(10);
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        ui_frame(&p, dt);
+        if (state_selected_guild() != want) {
+            fprintf(stderr, "ui: clicking the rail selected guild %d, wanted %d\n",
+                    state_selected_guild(), want);
+            ok = false;
+        }
+    }
+
+    /* 6. A click on a message row has to become a reply target, and the
+     * attachment list has to accept a real file, ignore a duplicate and drop
+     * it again. */
+    /* Back to the demo channel: the rail test above may have left the
+     * selection on a server with no messages. */
+    state_select_guild(1);
+    state_select_channel(0);
+    ui_frame(&p, dt);
+    ui_frame(&p, dt);
+
+    if (g_msg_count > 0) {
+        Clay_ElementData row = Clay_GetElementData(g_msg[g_msg_count - 1].id);
+        if (!row.found) {
+            fprintf(stderr, "ui: the last message row has no box\n");
+            ok = false;
+        } else {
+            p.mouse_x = row.boundingBox.x + row.boundingBox.width * 0.5f;
+            p.mouse_y = row.boundingBox.y + row.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (!g_reply_to[0]) {
+                fprintf(stderr, "ui: clicking a message did not set a reply\n");
+                ok = false;
+            }
+            if (g_reply_to[0]) {
+                Clay_ElementData cancel = Clay_GetElementData(CLAY_ID("ReplyCancel"));
+                if (cancel.found) {
+                    p.mouse_x = cancel.boundingBox.x + 2.0f;
+                    p.mouse_y = cancel.boundingBox.y + 2.0f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
+                    if (g_reply_to[0]) {
+                        fprintf(stderr, "ui: the reply strip would not close\n");
+                        ok = false;
+                    }
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "ui: no message rows were laid out\n");
+        ok = false;
+    }
+
+    {
+        const char *tmp = "/tmp/claycord-selftest-attach.txt";
+        FILE *f = fopen(tmp, "w");
+        if (f) {
+            fputs("attachment", f);
+            fclose(f);
+        }
+        if (!attach_add(tmp) || g_attach_count != 1) {
+            fprintf(stderr, "ui: a real file was not attached\n");
+            ok = false;
+        }
+        attach_add(tmp); /* duplicate: must not count twice */
+        if (g_attach_count != 1) {
+            fprintf(stderr, "ui: the same file attached twice (%d)\n", g_attach_count);
+            ok = false;
+        }
+        char uri[600];
+        snprintf(uri, sizeof uri, "file://%s", tmp);
+        attach_add(uri); /* the same file as a URI */
+        if (g_attach_count != 1) {
+            fprintf(stderr, "ui: a file:// URI was not recognised as the same file\n");
+            ok = false;
+        }
+        if (attach_add("/tmp/claycord-selftest-missing.txt")) {
+            fprintf(stderr, "ui: a missing file was attached\n");
+            ok = false;
+        }
+        ui_frame(&p, dt);
+        if (!Clay_GetElementData(CLAY_ID("AttachStrip")).found) {
+            fprintf(stderr, "ui: the attachment strip was not drawn\n");
+            ok = false;
+        }
+        attach_remove(0);
+        if (g_attach_count != 0) {
+            fprintf(stderr, "ui: removing the attachment left %d\n", g_attach_count);
+            ok = false;
+        }
+        remove(tmp);
+
+        /* A picture in the list shows a thumbnail, and clicking it opens the
+         * full-size preview. */
+        const char *png = "/tmp/claycord-selftest-pic.png";
+        bool have_png = image_write_test_png(png);
+        if (have_png) {
+            if (!attach_add(png) || !attach_is_image(0)) {
+                fprintf(stderr, "ui: a PNG attachment was not recognised as a picture\n");
+                ok = false;
+            } else {
+                g_preview[0] = '\0';
+                ui_frame(&p, dt);
+                ui_frame(&p, dt);
+                Clay_ElementData thumb = Clay_GetElementData(
+                    Clay_GetElementIdWithIndex(CLAY_STRING("AttachChip"), 0));
+                if (!thumb.found) {
+                    fprintf(stderr, "ui: the picture chip was not laid out\n");
+                    ok = false;
+                } else {
+                    /* Left edge of the chip: its thumbnail, not the remove box. */
+                    p.mouse_x = thumb.boundingBox.x + ui_f(10);
+                    p.mouse_y = thumb.boundingBox.y + thumb.boundingBox.height * 0.5f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
+                    if (strcmp(g_preview, png) != 0) {
+                        fprintf(stderr, "ui: clicking the thumbnail did not open a preview\n");
+                        ok = false;
+                    }
+                    /* The action is applied after the layout, so the overlay
+                     * itself appears on the following frame. */
+                    ui_frame(&p, dt);
+                    if (!Clay_GetElementData(CLAY_ID("PreviewOverlay")).found) {
+                        fprintf(stderr, "ui: the preview overlay was not drawn\n");
+                        ok = false;
+                    }
+                    p.key_pressed[PK_ESCAPE] = true;
+                    ui_frame(&p, dt);
+                    p.key_pressed[PK_ESCAPE] = false;
+                    ui_frame(&p, dt);
+                    if (g_preview[0]) {
+                        fprintf(stderr, "ui: Escape did not close the preview\n");
+                        ok = false;
+                    }
+                }
+            }
+            attach_clear();
+        } else {
+            fprintf(stderr, "ui: could not write a test picture\n");
+            ok = false;
+        }
+    }
+
+    /* 6b. The newest message must not be clipped at the bottom: with the list
+     * scrolled to the end there has to be air between the last row and the
+     * composer. This is the "last message cut in half" report. */
+    {
+        /* Enough messages that the list really scrolls, otherwise the check
+         * below would pass on a channel that fits. */
+        Message many;
+        for (int i = 0; i < 40; i++) {
+            memset(&many, 0, sizeof many);
+            snprintf(many.id, sizeof many.id, "fill%02d", i);
+            str_cpy(many.author_id, sizeof many.author_id, "ada");
+            str_cpy(many.author_name, sizeof many.author_name, "ada");
+            snprintf(many.timestamp, sizeof many.timestamp,
+                     "2026-12-07T10:%02d:00.000000+00:00", i % 60);
+            snprintf(many.content, sizeof many.content,
+                     "Filler message %d, long enough to take a row of its own.", i);
+            state_add_message("c1", &many);
+        }
+        state_select_guild(1);
+        state_select_channel(0);
+        for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+        scroll_to_bottom(CLAY_ID("Messages"));
+        for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+        if (g_msg_count > 0 && g_box_composer.found) {
+            Clay_ElementData last = Clay_GetElementData(g_msg[g_msg_count - 1].id);
+            if (!last.found) {
+                fprintf(stderr, "ui: the last message row has no box\n");
+                ok = false;
+            } else {
+                float row_bottom = last.boundingBox.y + last.boundingBox.height;
+                float gap = g_box_composer.box.y - row_bottom;
+                if (gap < ui_f(10)) {
+                    fprintf(stderr, "ui: the last message is clipped by the composer "
+                                    "(gap %.1f px)\n", gap);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    /* 7. An idle window must stop redrawing, and any input must wake it up
+     * again. Without this the loop is back to compositing the same frame
+     * sixty times a second. */
+    {
+        ui_frame(&p, dt);
+        (void)ui_need_frame(&p);   /* the first look may see the change above */
+        if (ui_need_frame(&p)) {
+            fprintf(stderr, "ui: an idle frame still asks to be redrawn\n");
+            ok = false;
+        }
+        p.mouse_x += 3.0f;
+        if (!ui_need_frame(&p)) {
+            fprintf(stderr, "ui: moving the mouse did not wake the frame loop\n");
+            ok = false;
+        }
+        (void)ui_need_frame(&p);
+        ui_frame(&p, dt);
+        (void)ui_need_frame(&p);
+        p.key_pressed[PK_BACKSPACE] = true;
+        if (!ui_need_frame(&p)) {
+            fprintf(stderr, "ui: a key press did not wake the frame loop\n");
+            ok = false;
+        }
+        p.key_pressed[PK_BACKSPACE] = false;
+        (void)ui_need_frame(&p);
+        ui_frame(&p, dt);
+    }
+
+    /* 8. A palette switch has to start a fade and finish on the palette. */
+    if (theme_set("light")) {
+        if (!theme_transition_active()) {
+            fprintf(stderr, "ui: switching to light did not start a fade\n");
+            ok = false;
+        }
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+        if (theme_transition_active()) {
+            fprintf(stderr, "ui: the palette fade never finished\n");
+            ok = false;
+        }
+        theme_set("dark");
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+    }
+
+    ui_shutdown();
+    platform_shutdown(&p);
+    state_clear();
+    g_app.logged_in = false;
+    g_focus = F_TOKEN;
+    g_login_capture = false;
+    if (have_cfg) {
+        unsetenv("CLAYCORD_CONFIG_DIR");
+        /* The store, and anything else the test wrote, lives here. */
+        char cmd[160];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", cfg);
+        if (system(cmd) != 0) { /* nothing useful to do */ }
+    }
+
+    if (ok)
+        printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
+               "settings, reply, attach, preview, idle, fade)\n");
+    return ok;
 }
 
 void ui_input_stats(UiInputStats *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
-    out->mouseX = g_mouse_x;
-    out->mouseY = g_mouse_y;
-    out->mouseDown = g_mouse_down;
-    out->windowFocused = g_app_nk ? g_app_nk->plat.focused : false;
+    if (g_pl) {
+        out->mouseX = g_pl->mouse_x;
+        out->mouseY = g_pl->mouse_y;
+        out->mouseDown = g_pl->mouse_down;
+        out->windowFocused = g_pl->focused;
+    }
     out->hovers = g_stat_hovers;
     out->clicks = g_stat_clicks;
     out->chars = g_stat_chars;
