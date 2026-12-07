@@ -21,8 +21,7 @@ jobs:
     # its errors to the PR as a readable comment (raw logs and artifacts are
     # not fetchable from this environment).
     permissions:
-      contents: write
-      issues: write
+      contents: read
     defaults:
       run:
         shell: bash
@@ -64,8 +63,6 @@ jobs:
           fi
 
       - name: Build Claycord
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
           make clean
@@ -73,26 +70,14 @@ jobs:
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            # Raw logs/artifacts are not fetchable from this environment; post
-            # the build errors (plus a gh auth probe) to the PR as a comment
-            # via the API so they are readable.
-            {
-              echo "## Claycord build failed (${{ matrix.label }})"
-              echo '```text'
-              echo "--- gh auth ---"
-              gh auth status 2>&1 || true
-              echo "--- build errors ---"
-              grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
-              echo '```'
-            } > /tmp/comment.md
-            python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
-            curl -sS -w "\nHTTP_CODE:%{http_code}\n" -X POST \
-              "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
-              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/json" \
-              --data-binary @/tmp/comment.json || true
+            # Surface the actual compiler/linker errors in the step log so the
+            # failure is readable directly (raw artifacts/logs are not fetchable
+            # from this environment).
+            echo "===== Build failed (${{ matrix.label }}) — relevant log lines ====="
+            grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error|missing separator" claycord-build.log | head -200
+            echo "===== end ====="
             exit 1
+          fi
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
