@@ -91,13 +91,13 @@ static FieldBox g_box_token, g_box_email, g_box_pass, g_box_mfa, g_box_composer;
  * a size and a place inside the scroll containers - and the pixels are blitted
  * into that box after layout, exactly like the text fields. */
 
-#define IMG_MAX 64
+#define IMG_MAX 320
 
 enum { IMG_CLIP_NONE = 0, IMG_CLIP_SIDEBAR, IMG_CLIP_MESSAGES };
 
 typedef struct {
     Clay_ElementId id;
-    char url[320];
+    char url[200];
     int clip;
     float radius;   /* < 0 means "circle": radius = half the drawn width */
 } UIImageSlot;
@@ -313,6 +313,13 @@ static void scroll_step(Platform *p, float dt) {
         s->value = util_scroll_ease(s->value, s->target, dt);
         d.scrollPosition->y = s->value;
     }
+}
+
+/* The offset currently drawn for a scroll container (0 at the top). */
+static float scroll_value(Clay_ElementId id) {
+    for (int i = 0; i < g_scroll_count; i++)
+        if (g_scroll[i].id.id == id.id && g_scroll[i].init) return g_scroll[i].value;
+    return 0.0f;
 }
 
 /* Put a container straight at its bottom (used when a channel opens). */
@@ -1089,11 +1096,16 @@ static void handle_click(void) {
             return;
         }
     }
-    /* Sidebar clicks: 48 px header, then 34 px rows with 8 px padding. */
+    /* Sidebar clicks: 48 px header, then 34 px rows with 8 px padding. The
+     * list scrolls, so the click has to be translated into *content* space -
+     * without this, clicking a row near the bottom of a scrolled list selects
+     * whichever row happens to sit at that screen position. */
     if (p->mouse_x >= ui_f(72) && p->mouse_x < ui_f(72 + 240)) {
         float rows_top = ui_f(48 + 8);
-        if (p->mouse_y >= rows_top) {
-            int idx = (int)floorf((p->mouse_y - rows_top) / ui_f(36));
+        float scrolled = scroll_value(CLAY_ID("ChannelScroll"));
+        float content_y = p->mouse_y - rows_top - scrolled;
+        if (p->mouse_y >= rows_top && content_y >= 0.0f) {
+            int idx = (int)floorf(content_y / ui_f(36));
             if (idx >= 0 && (size_t)idx < state_selected_channel_count()) {
                 g_pick_channel = idx;
                 g_focus = F_COMPOSER;

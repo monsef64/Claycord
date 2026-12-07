@@ -59,7 +59,7 @@ typedef struct Platform {
     bool mouse_down;
     bool mouse_pressed;    /* went down this frame */
     bool mouse_released;   /* went up this frame */
-    float wheel;           /* +1 per notch down */
+    float wheel;           /* +1 per notch up (towards the start of a list) */
     bool shift, ctrl, alt;
     bool key_down[PK_MAX];
     bool key_pressed[PK_MAX];

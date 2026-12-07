@@ -25,8 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define IMAGE_MAX      96
-#define IMAGE_URL_MAX  320
+#define IMAGE_MAX      192
+#define IMAGE_URL_MAX  200
 #define IMAGE_QUEUE    128
 
 enum { IMG_FREE = 0, IMG_QUEUED, IMG_LOADING, IMG_READY, IMG_FAILED };
@@ -62,7 +62,7 @@ ImageId image_load_png(const unsigned char *data, int len) {
     if (!px) return 0;
     /* A 4K splash image would cost 64 MB and buy nothing: these are 40 px
      * bubbles. Refuse anything unreasonable rather than trust the CDN. */
-    if (w <= 0 || h <= 0 || w > 512 || h > 512) {
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) {
         stbi_image_free(px);
         return 0;
     }

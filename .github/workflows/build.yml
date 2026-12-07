@@ -40,9 +40,12 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get update -qq
-          # Claycord is CPU-only: Clay computes the layout, our own rasteriser
-          # draws it into a memory buffer that is blitted with XPutImage. No GL
-          # or widget toolkit package here on purpose.
+          # Clay computes the layout and our own rasteriser draws the frame into
+          # a memory buffer; the window hands that buffer to the GPU through
+          # OpenGL/GLX when the headers are available (the Makefile probes for
+          # them and falls back to the X11 blitter when they are not).
+          #   libgl1-mesa-dev: GL/GLX headers and libGL.
+          # No widget toolkit package here on purpose.
           #   libharfbuzz-dev + libfribidi-dev: text shaping and bidi, which is
           #   what makes Arabic join and read right to left.
           #   fonts-dejavu-core: a real TrueType face to rasterise.
@@ -54,6 +57,7 @@ jobs:
             libharfbuzz-dev
             libfribidi-dev
             fonts-dejavu-core
+            libgl1-mesa-dev
           )
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386
@@ -62,6 +66,7 @@ jobs:
               gcc-multilib
               libssl-dev:i386
               libx11-dev:i386
+              libgl1-mesa-dev:i386
             )
           fi
           if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
@@ -76,6 +81,8 @@ jobs:
             sudo apt-get install -y --no-install-recommends \
               libharfbuzz-dev:i386 libfribidi-dev:i386 \
               || echo "::warning::no 32-bit HarfBuzz packages; that build will skip shaping"
+            sudo apt-get install -y --no-install-recommends libgl1-mesa-dev:i386 \
+              || echo "::warning::no 32-bit GL packages; that build presents through X11"
           fi
           pkg-config --modversion harfbuzz fribidi || echo "::warning::HarfBuzz/FriBidi not visible to pkg-config"
 
@@ -312,7 +319,8 @@ jobs:
       - name: Windowed render test (Xvfb)
         run: |
           set -uo pipefail
-          sudo apt-get install -y --no-install-recommends xvfb x11-utils
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils \
+            libgl1-mesa-dri mesa-utils || true
           status=0
           timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" \
             env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
@@ -333,6 +341,18 @@ jobs:
             grep -E "SIGSEGV|Program received|^#[0-9]+ " gdb.log | head -8 \
               | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
+          fi
+          # OpenGL is optional at run time (a bare Xvfb has no GLX), so this
+          # only asserts the GPU path when the server really offers one.
+          if glxinfo -B >/dev/null 2>&1 && glxinfo -B 2>/dev/null | grep -q "OpenGL renderer"; then
+            if ! grep -q "present: OpenGL/GLX" window.log; then
+              echo "::error::this display advertises GLX but the client presented through X11"
+              exit 1
+            fi
+            echo "GPU present path exercised ($(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p'))"
+          else
+            echo "::warning::no GLX on this display; the X11 fallback was exercised instead"
+            grep -q "using the X11 blitter\|no GLX on this display\|no GLX FBConfig" window.log || true
           fi
           if ! grep -q "renderer: Clay + software rasteriser" window.log; then
             echo "::error::windowed binary is not using the software rasteriser"

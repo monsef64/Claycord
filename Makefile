@@ -129,7 +129,18 @@ else
   WINDOW_LIBS := -lX11
 endif
 
-WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS)
+# The windowed build presents through OpenGL/GLX when the headers are there.
+# Detected, never required: without them the X11 blitter is used (and a machine
+# without a GL-capable server falls back to it at run time as well).
+# Probe with the real compiler flags and a real link, so a missing 32-bit
+# libGL cannot turn into a link error later.
+GL_PROBE := $(shell printf '\#include <GL/glx.h>\nint main(void){return 0;}\n' | $(CC) $(CFLAGS) -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(GL_PROBE),yes)
+  GL_CFLAGS := -DCLAYCORD_OPENGL
+  GL_LIBS   := -lGL
+endif
+
+WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS) $(GL_LIBS)
 HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm $(HB_LIBS)
 
 .PHONY: all headless smoke e2e clean
@@ -170,7 +181,7 @@ $(BUILD)/obj/%.o: %.c
 
 $(BUILD)/obj-win/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(APP_CPPFLAGS) $(GL_CFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/obj-hl/%.o: %.c
 	@mkdir -p $(dir $@)

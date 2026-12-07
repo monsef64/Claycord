@@ -2,8 +2,13 @@
  * platform_x11.c - the windowed platform: plain Xlib, nothing else.
  *
  * The UI draws into an RGBA buffer this file owns; each finished frame is
- * converted to the server's TrueColor layout and blitted with one XPutImage.
- * No OpenGL, no XRender, no XShm, no SDL/GLFW.
+ * The window presents through OpenGL/GLX when the server has it: the whole
+ * frame is composited on the CPU (that is where the glyph atlas and the text
+ * run) and then handed to the GPU as one texture upload. Without GL - a bare
+ * Xvfb, an old server - it falls back to converting the pixels to the
+ * server's TrueColor layout and pushing them with a single XPutImage, which
+ * costs a full-frame conversion and a megabyte-scale copy through the X
+ * socket every frame. No XRender, no XShm, no SDL/GLFW.
  *
  * Key handling goes through an X input method when one is available, so dead
  * keys, compose sequences and non-US layouts produce the right UTF-8, and
@@ -24,6 +29,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef CLAYCORD_OPENGL
+#include <GL/gl.h>
+#include <GL/glx.h>
+#endif
 
 /* CLAYCORD_TRACE=1 prints one line per startup step and per first frame; used
  * by CI to localise a crash on a machine we cannot debug interactively. */
@@ -50,6 +60,14 @@ typedef struct {
 
     bool have_selection;
     char selection[8192];
+
+#ifdef CLAYCORD_OPENGL
+    GLXContext gl_ctx;
+    GLuint gl_tex;
+    int gl_w, gl_h;
+    bool gl_ok;          /* context current on this window */
+    const char *gl_renderer;
+#endif
 } X11;
 
 static bool visual_is_truecolor(Visual *vis, int depth) {
@@ -70,11 +88,33 @@ static void destroy_image(X11 *x) {
     x->rgba = NULL;
 }
 
+/* The pixel buffer the UI draws into, and the size the Platform reports. */
+static bool alloc_framebuffer(Platform *p, X11 *x, int w, int h) {
+    if (x->rgba && p->width == w && p->height == h) return true;
+    free(x->rgba);
+    x->rgba = calloc((size_t)w * (size_t)h * 4u, 1);
+    if (!x->rgba) {
+        fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
+        return false;
+    }
+    p->pixels = x->rgba;
+    p->width = w;
+    p->height = h;
+    p->pitch = w * 4;
+    return true;
+}
+
 /* (Re)create the framebuffer and the XImage that wraps it. XCreateImage()
  * stores the data pointer it is given and does not copy, so the buffer is
  * allocated here and released here. */
 static bool make_image(Platform *p, X11 *x, int w, int h) {
-    destroy_image(x);
+    if (x->img) {
+        x->img->data = NULL;
+        XDestroyImage(x->img);
+        x->img = NULL;
+    }
+    free(x->img_mem);
+    x->img_mem = NULL;
 
     Visual *vis = DefaultVisual(x->dpy, x->screen);
     int depth = DefaultDepth(x->dpy, x->screen);
@@ -96,11 +136,12 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
     int pitch = ((w * bits_pp + 31) / 32) * 4;
 
     unsigned char *mem = calloc((size_t)pitch * (size_t)h, 1);
-    unsigned char *rgba = calloc((size_t)w * (size_t)h * 4u, 1);
-    if (!mem || !rgba) {
+    if (!mem) {
         fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
+        return false;
+    }
+    if (!alloc_framebuffer(p, x, w, h)) {
         free(mem);
-        free(rgba);
         return false;
     }
 
@@ -108,21 +149,14 @@ static bool make_image(Platform *p, X11 *x, int w, int h) {
                           (unsigned)w, (unsigned)h, 32, pitch);
     if (!x->img) {
         free(mem);
-        free(rgba);
         return false;
     }
 
     trace("framebuffer allocated");
     x->img_mem = mem;
-    x->rgba = rgba;
     x->bytes_pp = bytes_pp;
     pixfmt_pl_from_masks(&x->pl, vis->red_mask, vis->green_mask, vis->blue_mask,
                          (unsigned)bytes_pp);
-
-    p->pixels = rgba;
-    p->width = w;
-    p->height = h;
-    p->pitch = w * 4;
     return true;
 }
 
@@ -374,13 +408,29 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     p->headless = false;
     p->focused = true;
 
-    if (!make_image(p, x, width, height)) {
+    bool gl = false;
+#ifdef CLAYCORD_OPENGL
+    /* The window has to exist before a GLX context can be made current on it,
+     * so this happens here rather than before XCreateWindow. */
+    gl = gl_start(p, x);
+    if (!gl) trace("OpenGL unavailable");
+#else
+    trace("built without OpenGL");
+#endif
+
+    if (gl) {
+        if (!alloc_framebuffer(p, x, width, height)) {
+            platform_shutdown(p);
+            return false;
+        }
+        trace("OpenGL framebuffer allocated");
+    } else if (!make_image(p, x, width, height)) {
         fprintf(stderr, "claycord: could not create the framebuffer image\n");
         platform_shutdown(p);
         return false;
     }
 
-    trace("framebuffer image created");
+    trace("framebuffer ready");
     XMapWindow(x->dpy, x->win);
     XFlush(x->dpy);
     trace("window mapped");
@@ -418,7 +468,10 @@ bool platform_poll(Platform *p) {
                 int nw = ev.xconfigure.width;
                 int nh = ev.xconfigure.height;
                 if (nw != p->width || nh != p->height) {
-                    if (make_image(p, x, nw, nh)) p->resized = true;
+                    bool ok_resize = false;
+                    if (x->gl_ok) ok_resize = alloc_framebuffer(p, x, nw, nh);
+                    else ok_resize = make_image(p, x, nw, nh);
+                    if (ok_resize) p->resized = true;
                 }
             } break;
 
@@ -438,9 +491,13 @@ bool platform_poll(Platform *p) {
                     p->mouse_down = true;
                     p->mouse_pressed = true;
                 } else if (ev.xbutton.button == Button4) {
-                    p->wheel -= 1.0f;
-                } else if (ev.xbutton.button == Button5) {
+                    /* Wheel up. Clay's scroll offset is 0 at the top and
+                     * negative further down, so "up" is a positive delta;
+                     * getting this backwards makes every list scroll the wrong
+                     * way. */
                     p->wheel += 1.0f;
+                } else if (ev.xbutton.button == Button5) {
+                    p->wheel -= 1.0f;
                 }
                 break;
 
@@ -484,9 +541,144 @@ bool platform_poll(Platform *p) {
     return !p->quit;
 }
 
+#ifdef CLAYCORD_OPENGL
+/* Pick an FBConfig whose X visual is the one the window was created with;
+ * anything else needs a second window with a different visual. */
+static GLXFBConfig pick_fbconfig(Display *dpy, int screen, Visual *want) {
+    int attribs[] = {GLX_X_RENDERABLE,  True,
+                     GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
+                     GLX_RENDER_TYPE,   GLX_RGBA_BIT,
+                     GLX_DOUBLEBUFFER,  True,
+                     GLX_RED_SIZE,      8,
+                     GLX_GREEN_SIZE,    8,
+                     GLX_BLUE_SIZE,     8,
+                     GLX_ALPHA_SIZE,    8,
+                     None};
+    int n = 0;
+    GLXFBConfig *cfgs = glXChooseFBConfig(dpy, screen, attribs, &n);
+    if (!cfgs) return NULL;
+
+    GLXFBConfig chosen = NULL;
+    for (int i = 0; i < n && !chosen; i++) {
+        XVisualInfo *vi = glXGetVisualFromFBConfig(dpy, cfgs[i]);
+        if (!vi) continue;
+        if (vi->visualid == XVisualIDFromVisual(want)) chosen = cfgs[i];
+        XFree(vi);
+    }
+    XFree(cfgs);
+    return chosen;
+}
+
+static bool gl_start(Platform *p, X11 *x) {
+    (void)p;
+    int major = 0, minor = 0;
+    if (!glXQueryVersion(x->dpy, &major, &minor)) {
+        fprintf(stderr, "claycord: no GLX on this display, using the X11 blitter\n");
+        return false;
+    }
+
+    GLXFBConfig cfg = pick_fbconfig(x->dpy, x->screen,
+                                    DefaultVisual(x->dpy, x->screen));
+    if (!cfg) {
+        fprintf(stderr, "claycord: no GLX FBConfig for the window visual, "
+                        "using the X11 blitter\n");
+        return false;
+    }
+
+    x->gl_ctx = glXCreateNewContext(x->dpy, cfg, GLX_RGBA_TYPE, NULL, True);
+    if (!x->gl_ctx) {
+        fprintf(stderr, "claycord: glXCreateNewContext failed, "
+                        "using the X11 blitter\n");
+        return false;
+    }
+    if (!glXMakeCurrent(x->dpy, x->win, x->gl_ctx)) {
+        fprintf(stderr, "claycord: glXMakeCurrent failed, "
+                        "using the X11 blitter\n");
+        glXDestroyContext(x->dpy, x->gl_ctx);
+        x->gl_ctx = NULL;
+        return false;
+    }
+
+    x->gl_renderer = (const char *)glGetString(GL_RENDERER);
+    if (!x->gl_renderer) x->gl_renderer = "unknown";
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glGenTextures(1, &x->gl_tex);
+    glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    x->gl_ok = true;
+    fprintf(stderr, "claycord: present: OpenGL/GLX (%s)\n", x->gl_renderer);
+    return true;
+}
+
+static void gl_stop(X11 *x) {
+    if (!x->gl_ctx) return;
+    if (x->gl_ok && x->gl_tex) glDeleteTextures(1, &x->gl_tex);
+    x->gl_tex = 0;
+    glXMakeCurrent(x->dpy, None, NULL);
+    glXDestroyContext(x->dpy, x->gl_ctx);
+    x->gl_ctx = NULL;
+    x->gl_ok = false;
+}
+
+/* One texture upload and one quad: no per-pixel conversion, no XPutImage. */
+static bool gl_present(Platform *p, X11 *x) {
+    if (!x->gl_ok || !x->rgba) return false;
+
+    if (x->gl_w != p->width || x->gl_h != p->height) {
+        glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->width, p->height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        x->gl_w = p->width;
+        x->gl_h = p->height;
+    }
+
+    glViewport(0, 0, p->width, p->height);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, (double)p->width, (double)p->height, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, x->gl_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, p->width, p->height, GL_RGBA,
+                    GL_UNSIGNED_BYTE, x->rgba);
+
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f); glVertex2f(0.0f, 0.0f);
+    glTexCoord2f(1.0f, 0.0f); glVertex2f((float)p->width, 0.0f);
+    glTexCoord2f(1.0f, 1.0f); glVertex2f((float)p->width, (float)p->height);
+    glTexCoord2f(0.0f, 1.0f); glVertex2f(0.0f, (float)p->height);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+
+    glXSwapBuffers(x->dpy, x->win);
+    return true;
+}
+#endif /* CLAYCORD_OPENGL */
+
 void platform_present(Platform *p) {
     X11 *x = p->impl;
-    if (!x || !x->img || !x->rgba) return;
+    if (!x) return;
+#ifdef CLAYCORD_OPENGL
+    if (x->gl_ok) {
+        gl_present(p, x);
+        return;
+    }
+#endif
+    if (!x->img || !x->rgba) return;
 
     /* RGBA -> the server's TrueColor layout. 24/32-bit BGR(X) servers, which is
      * every normal desktop, get the fast path. */
@@ -529,6 +721,9 @@ void platform_present(Platform *p) {
 
 void platform_shutdown(Platform *p) {
     if (!p) return;
+#ifdef CLAYCORD_OPENGL
+    if (p->impl) gl_stop((X11 *)p->impl);
+#endif
     X11 *x = p->impl;
     if (!x) return;
 
