@@ -104,6 +104,17 @@ jobs:
             RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
+      - name: Verify raylib is statically linked
+        run: |
+          set -euo pipefail
+          echo "Dynamic dependencies of claycord:"
+          ldd "claycord-${{ matrix.label }}${{ matrix.ext }}"
+          if ldd "claycord-${{ matrix.label }}${{ matrix.ext }}" | grep -qi raylib; then
+            echo "::error::claycord dynamically links a raylib shared library; raylib must be static"
+            exit 1
+          fi
+          echo "OK: raylib is statically linked (no libraylib.* in ldd output)"
+
       - name: Upload build log (Linux)
         if: failure()
         uses: actions/upload-artifact@v4

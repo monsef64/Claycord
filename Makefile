@@ -39,7 +39,12 @@ RAYLIB_PREFIX ?=
 ifneq ($(RAYLIB_PREFIX),)
   CPPFLAGS += -I$(RAYLIB_PREFIX)/include
   LDFLAGS  += -L$(RAYLIB_PREFIX)/lib
-  LDLIBS   += -lraylib
+  # raylib is linked as a *static* archive (libraylib.a). -Wl,-Bstatic forces
+  # the linker to pick the .a and never a shared libraylib.so, so the final
+  # binary carries raylib (and its bundled GLFW) in-process with no runtime
+  # dependency on it. -Wl,-Bdynamic restores normal (dynamic) resolution for
+  # the system libraries that follow.
+  LDLIBS   += -Wl,-Bstatic -lraylib -Wl,-Bdynamic
 else
   RAYLIB_CFLAGS := $(shell pkg-config --cflags raylib 2>/dev/null)
   RAYLIB_LIBS   := $(shell pkg-config --libs   raylib 2>/dev/null)
