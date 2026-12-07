@@ -2092,7 +2092,35 @@ bool ui_selftest(void) {
         remove(tmp);
     }
 
-    /* 7. A palette switch has to start a fade and finish on the palette. */
+    /* 7. An idle window must stop redrawing, and any input must wake it up
+     * again. Without this the loop is back to compositing the same frame
+     * sixty times a second. */
+    {
+        ui_frame(&p, dt);
+        (void)ui_need_frame(&p);   /* the first look may see the change above */
+        if (ui_need_frame(&p)) {
+            fprintf(stderr, "ui: an idle frame still asks to be redrawn\n");
+            ok = false;
+        }
+        p.mouse_x += 3.0f;
+        if (!ui_need_frame(&p)) {
+            fprintf(stderr, "ui: moving the mouse did not wake the frame loop\n");
+            ok = false;
+        }
+        (void)ui_need_frame(&p);
+        ui_frame(&p, dt);
+        (void)ui_need_frame(&p);
+        p.key_pressed[PK_BACKSPACE] = true;
+        if (!ui_need_frame(&p)) {
+            fprintf(stderr, "ui: a key press did not wake the frame loop\n");
+            ok = false;
+        }
+        p.key_pressed[PK_BACKSPACE] = false;
+        (void)ui_need_frame(&p);
+        ui_frame(&p, dt);
+    }
+
+    /* 8. A palette switch has to start a fade and finish on the palette. */
     if (theme_set("light")) {
         if (!theme_transition_active()) {
             fprintf(stderr, "ui: switching to light did not start a fade\n");
@@ -2115,7 +2143,7 @@ bool ui_selftest(void) {
 
     if (ok)
         printf("ui self-test: ok (click, type, backspace, rail, settings, reply, "
-               "attach, fade)\n");
+               "attach, idle, fade)\n");
     return ok;
 }
 
