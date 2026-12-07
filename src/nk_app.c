@@ -52,6 +52,8 @@ static const char *find_font(void) {
             fclose(f);
             return FONT_CANDIDATES[i];
         }
+        if (getenv("CLAYCORD_TRACE"))
+            fprintf(stderr, "trace: no font at %s\n", FONT_CANDIDATES[i]);
     }
     return NULL;
 }
