@@ -260,6 +260,13 @@ CLAYCORD_API_BASE=https://localhost:8443/api/v10 CLAYCORD_INSECURE=1 ./claycord
 `CLAYCORD_INSECURE=1` disables certificate verification (self-signed test
 certificates only).
 
+`--self-test` includes a UI check that is worth knowing about: it drives the
+real interface through a headless surface - click the composer, type,
+Backspace, click a server in the rail, click Settings, Escape, switch palette
+and let the fade finish - because a screenshot cannot see whether the input
+handlers are still wired up. (They were silently dropped once during a
+refactor; the window kept rendering perfectly.)
+
 `CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
 screen, which is how the main window is screenshotted without an account:
 

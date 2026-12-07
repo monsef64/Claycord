@@ -1579,7 +1579,26 @@ bool ui_selftest(void) {
         ok = false;
     }
 
-    /* 5. A palette switch has to start a fade and finish on the palette. */
+    /* 5. Clicking a server in the rail has to select it (and therefore load
+     * its channel names). */
+    if (state_guild_count() > 1) {
+        int want = (state_selected_guild() == 0) ? 1 : 0;
+        p.mouse_x = ui_f(36);
+        p.mouse_y = ui_f(12) + ui_f(56) * (float)want + ui_f(10);
+        p.mouse_pressed = true;
+        p.mouse_down = true;
+        ui_frame(&p, dt);
+        p.mouse_pressed = false;
+        p.mouse_down = false;
+        ui_frame(&p, dt);
+        if (state_selected_guild() != want) {
+            fprintf(stderr, "ui: clicking the rail selected guild %d, wanted %d\n",
+                    state_selected_guild(), want);
+            ok = false;
+        }
+    }
+
+    /* 6. A palette switch has to start a fade and finish on the palette. */
     if (theme_set("light")) {
         if (!theme_transition_active()) {
             fprintf(stderr, "ui: switching to light did not start a fade\n");
@@ -1600,7 +1619,8 @@ bool ui_selftest(void) {
     g_app.logged_in = false;
     g_focus = F_TOKEN;
 
-    if (ok) printf("ui self-test: ok (click, type, backspace, settings, theme fade)\n");
+    if (ok)
+        printf("ui self-test: ok (click, type, backspace, rail, settings, fade)\n");
     return ok;
 }
 
