@@ -72,7 +72,14 @@ ifneq ($(strip $(HB_LIBS)),)
 endif
 ifeq ($(STATIC_HB),1)
   # Release binaries: no libharfbuzz.so.0 / libfribidi.so.0 at run time.
-  HB_LIBS := $(HB_LIBDIR)/libharfbuzz.a $(FB_LIBDIR)/libfribidi.a
+  # The two libraries are pulled from their static archives; whatever they
+  # themselves need (freetype, glib, ...) stays dynamic, because those are
+  # present on every desktop that has a font stack at all, and bundling a
+  # full glib too would be a different project.
+  HB_STATIC_DEPS := $(shell pkg-config --libs --static harfbuzz fribidi 2>/dev/null \
+                      | tr ' ' '\n' | grep -v -e '^-lharfbuzz$$' -e '^-lfribidi$$' \
+                      | tr '\n' ' ')
+  HB_LIBS := -Wl,-Bstatic -lharfbuzz -lfribidi -Wl,-Bdynamic $(HB_STATIC_DEPS) -lm
 endif
 
 # Application include paths. -Isrc must come first so our config.h wins over any
@@ -152,7 +159,14 @@ e2e: $(BIN_HL)
 	@sh tests/e2e.sh
 
 # ------------------------------------------------------------------- objects
-$(BUILD)/obj/%.o $(BUILD)/obj-win/%.o: %.c
+# Separate rules on purpose: one pattern rule with two peer targets makes make
+# warn that the recipe "did not update peer target", and a -j build can then
+# build the same object twice.
+$(BUILD)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/obj-win/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 

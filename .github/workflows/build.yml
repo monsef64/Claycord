@@ -86,9 +86,13 @@ jobs:
           MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
           if pkg-config --exists harfbuzz fribidi; then
             MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=1"
-            if [ "${{ matrix.bits }}" = "64" ]; then
+            libdir=$(pkg-config --variable=libdir harfbuzz)
+            if [ "${{ matrix.bits }}" = "64" ] && [ -f "$libdir/libharfbuzz.a" ]; then
               # Release binary: no libharfbuzz.so.0 at run time.
               MAKE_FLAGS="$MAKE_FLAGS STATIC_HB=1"
+              echo "linking HarfBuzz/FriBidi statically from $libdir"
+            else
+              echo "::warning::no static HarfBuzz archive; linking it dynamically"
             fi
           else
             MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=0"
@@ -114,14 +118,19 @@ jobs:
       - name: Verify software renderer and dependencies
         run: |
           set -euo pipefail
-          ldd claycord || true
+          ldd_out=$(ldd claycord 2>&1 || true)
+          printf '%s\n' "$ldd_out"
           # The whole UI stack is compiled into the binary; linking any of these
-          # would mean the "CPU only" promise is broken.
-          if ldd claycord | grep -Eiq 'libraylib|libGL|libEGL|libSDL|libglfw'; then
+          # would mean the "CPU only" promise is broken. Match on the library
+          # name at the start of an ldd line so that e.g. "linux-vdso" or a path
+          # that merely contains "libGL" cannot trip it.
+          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*(libraylib|libGL|libEGL|libSDL2?|libglfw)[^[:alnum:]]'; then
+            printf '%s\n' "$ldd_out" | grep -E '^[[:space:]]*(libraylib|libGL|libEGL|libSDL2?|libglfw)' \
+              | while IFS= read -r line; do echo "::error::graphics library linked: $line"; done
             echo "::error::claycord links a graphics library; it must stay CPU-only"
             exit 1
           fi
-          if ! ldd claycord | grep -q 'libX11'; then
+          if ! printf '%s\n' "$ldd_out" | grep -q 'libX11'; then
             echo "::error::claycord does not link libX11 - did platform_x11.c get dropped?"
             exit 1
           fi
