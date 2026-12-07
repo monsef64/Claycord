@@ -17,6 +17,13 @@ jobs:
   build-linux:
     name: Build (${{ matrix.label }})
     runs-on: ubuntu-latest
+    # contents: read for checkout; issues/pull_request write so a failed
+    # build can post its errors to the PR as a readable comment (raw logs
+    # and artifacts are not fetchable from this environment).
+    permissions:
+      contents: read
+      issues: write
+      pull_request: write
     defaults:
       run:
         shell: bash
