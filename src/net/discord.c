@@ -25,11 +25,11 @@
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <sys/time.h>
 #include <cJSON.h>
 
 /* ---- static state -------------------------------------------------------- */
-static pthread_t   g_thread;
 static bool        g_running = false;
 static bool        g_stop    = false;
 
@@ -300,8 +300,10 @@ static void send_heartbeat(WsConnection *ws, long last_seq) {
 /* ---- gateway event handling --------------------------------------------- */
 enum { HM_NORMAL = 0, HM_HELLO = 1, HM_RECONNECT = 2 };
 
-static void add_channels_from_array(Guild *g, cJSON *channels) {
-    if (!channels || !cJSON_IsArray(channels)) return;
+/* `guild_id` (not a Guild*): the model can realloc() its guild array between
+ * calls, so the lookup happens inside state_add_channel(). */
+static void add_channels_from_array(const char *guild_id, cJSON *channels) {
+    if (!guild_id || !channels || !cJSON_IsArray(channels)) return;
     int n = cJSON_GetArraySize(channels);
     for (int i = 0; i < n; i++) {
         cJSON *c = cJSON_GetArrayItem(channels, i);
@@ -314,7 +316,7 @@ static void add_channels_from_array(Guild *g, cJSON *channels) {
         const char *nm = j_get_str(c, "name");
         str_cpy(name, sizeof name, nm ? nm : "(unnamed)");
         j_copy_str(c, "topic", topic, sizeof topic);
-        state_add_channel(g, id, name, type, topic);
+        state_add_channel(guild_id, id, name, type, topic);
     }
 }
 
@@ -348,7 +350,7 @@ static void on_ready(cJSON *d, char **session_id) {
     /* Direct messages. */
     cJSON *pcs = cJSON_GetObjectItemCaseSensitive(d, "private_channels");
     if (cJSON_IsArray(pcs) && cJSON_GetArraySize(pcs) > 0) {
-        Guild *dm = state_add_guild("__dm__", "Direct Messages", true);
+        state_add_guild("__dm__", "Direct Messages", true);
         int n = cJSON_GetArraySize(pcs);
         for (int i = 0; i < n; i++) {
             cJSON *pc = cJSON_GetArrayItem(pcs, i);
@@ -362,7 +364,7 @@ static void on_ready(cJSON *d, char **session_id) {
                 const char *rn = j_get_str(r0, "global_name");
                 j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
             }
-            state_add_channel(dm, id, name, 1, "");
+            state_add_channel("__dm__", id, name, 1, "");
         }
     }
 }
@@ -372,9 +374,9 @@ static void on_guild_create(cJSON *d) {
     j_copy_str(d, "id", id, sizeof id);
     j_copy_str(d, "name", name, sizeof name);
     if (!id[0]) return;
-    Guild *g = state_add_guild(id, name, false);
+    state_add_guild(id, name, false);
     cJSON *channels = cJSON_GetObjectItemCaseSensitive(d, "channels");
-    add_channels_from_array(g, channels);
+    add_channels_from_array(id, channels);
     g_app.gateway_ready = true;
 }
 
@@ -455,6 +457,20 @@ static void *net_thread(void *arg) {
     (void)arg;
     http_global_init();
     init_super();
+
+    /* Authenticate on this thread, not on the UI thread: get_me() is a
+     * blocking HTTPS round trip (seconds on a slow link) and doing it inside
+     * the click handler froze the window - the "not responding" symptom. */
+    if (!get_me()) {
+        if (!g_app.error[0])
+            str_cpy(g_app.error, sizeof g_app.error, "Invalid or expired token");
+        g_app.logged_in = false;
+        g_app.connecting = false;
+        g_running = false;
+        return NULL;
+    }
+    g_app.logged_in = true;
+    str_cpy(g_app.status_text, sizeof g_app.status_text, "Authenticated");
     fetch_fingerprint();
 
     char gw_url[640];
@@ -528,45 +544,60 @@ static void *net_thread(void *arg) {
 }
 
 /* ---- public API ---------------------------------------------------------- */
-bool discord_login_token(const char *token) {
-    if (!token || !token[0]) return false;
-    g_app.error[0] = '\0';
+
+/* Start the network thread for an already-obtained token. The thread
+ * authenticates, then runs the gateway loop; the UI keeps painting meanwhile. */
+static bool start_session(const char *token) {
     init_super();
     set_auth(token);
     state_clear();
-    g_app.connecting = true;
+
+    g_app.error[0] = '\0';
     g_app.logged_in = false;
+    g_app.connecting = true;
     str_cpy(g_app.status_text, sizeof g_app.status_text, "Authenticating...");
-    if (!get_me()) {
-        str_cpy(g_app.error, sizeof g_app.error, "Invalid token");
-        g_app.connecting = false;
-        return false;
-    }
-    g_app.logged_in = true;
     g_stop = false;
-    if (pthread_create(&g_thread, NULL, net_thread, NULL) != 0) {
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, net_thread, NULL) != 0) {
         str_cpy(g_app.error, sizeof g_app.error, "Failed to start network thread");
         g_app.connecting = false;
         return false;
     }
+    /* Detached: a failed login can be retried without leaking the old thread. */
+    pthread_detach(thread);
     return true;
 }
 
-bool discord_login_credentials(const char *email, const char *password,
-                              const char *mfa_code) {
-    g_app.error[0] = '\0';
+bool discord_login_token(const char *token) {
+    if (!token || !token[0]) return false;
+    if (g_app.connecting || g_app.logged_in) return true; /* already busy */
+    return start_session(token);
+}
+
+typedef struct {
+    char email[256];
+    char password[256];
+    char mfa[32];
+} CredentialJob;
+
+/* Email/password login runs on its own thread too: it is a blocking POST. */
+static void *credential_thread(void *arg) {
+    CredentialJob *job = (CredentialJob *)arg;
+
     init_super();
     char url[512];
+    bool use_mfa = job->mfa[0] != '\0';
     snprintf(url, sizeof url, "%s/auth/%s", DISCORD_API_BASE,
-             mfa_code ? "mfa/totp" : "login");
+             use_mfa ? "mfa/totp" : "login");
 
     cJSON *body = cJSON_CreateObject();
-    if (mfa_code) {
-        cJSON_AddStringToObject(body, "code", mfa_code);
+    if (use_mfa) {
+        cJSON_AddStringToObject(body, "code", job->mfa);
         cJSON_AddStringToObject(body, "ticket", g_app.mfa_ticket);
     } else {
-        cJSON_AddStringToObject(body, "email", email);
-        cJSON_AddStringToObject(body, "password", password);
+        cJSON_AddStringToObject(body, "email", job->email);
+        cJSON_AddStringToObject(body, "password", job->password);
     }
     char *body_str = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
@@ -580,37 +611,73 @@ bool discord_login_credentials(const char *email, const char *password,
     bool ok = http_request("POST", url, body_str, (const char **)hdrs, n, &r);
     free(body_str);
 
-    bool success = false;
+    bool started = false;
     if (ok && r.body) {
         cJSON *j = cJSON_Parse(r.body);
         if (j) {
             const char *tok = j_get_str(j, "token");
             if (tok) {
-                success = discord_login_token(tok);
+                char token[TOKEN_MAX];
+                str_cpy(token, sizeof token, tok);
+                g_app.needs_mfa = false;
+                started = start_session(token);
             } else if (j_get_str(j, "ticket")) {
                 j_copy_str(j, "ticket", g_app.mfa_ticket, sizeof g_app.mfa_ticket);
                 g_app.needs_mfa = true;
+                g_app.connecting = false;
                 str_cpy(g_app.error, sizeof g_app.error,
                         "Two-factor authentication required");
-            } else if (j_get_str(j, "captcha_key")) {
-                str_cpy(g_app.error, sizeof g_app.error,
-                        "Captcha required - please use a token instead");
             } else {
+                g_app.connecting = false;
                 str_cpy(g_app.error, sizeof g_app.error,
-                        "Login failed (check email/password)");
+                        j_get_str(j, "captcha_key")
+                            ? "Captcha required - please use a token instead"
+                            : "Login failed (check email/password)");
             }
             cJSON_Delete(j);
         }
-    } else {
+    }
+    if (!ok) {
+        g_app.connecting = false;
         str_cpy(g_app.error, sizeof g_app.error, "Login request failed");
     }
     http_response_free(&r);
-    return success;
+
+    free(job);
+    return (void *)(intptr_t)started;
+}
+
+bool discord_login_credentials(const char *email, const char *password,
+                              const char *mfa_code) {
+    if (!email || !email[0] || !password) return false;
+    if (g_app.connecting || g_app.logged_in) return true; /* already busy */
+
+    CredentialJob *job = calloc(1, sizeof *job);
+    if (!job) return false;
+    str_cpy(job->email, sizeof job->email, email);
+    str_cpy(job->password, sizeof job->password, password);
+    str_cpy(job->mfa, sizeof job->mfa, mfa_code ? mfa_code : "");
+
+    g_app.error[0] = '\0';
+    g_app.connecting = true;
+    str_cpy(g_app.status_text, sizeof g_app.status_text, "Signing in...");
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, credential_thread, job) != 0) {
+        str_cpy(g_app.error, sizeof g_app.error, "Failed to start login thread");
+        g_app.connecting = false;
+        free(job);
+        return false;
+    }
+    pthread_detach(thread);
+    return true;
 }
 
 void discord_shutdown(void) {
     g_stop = true;
-    /* Give the thread a moment; we do not strictly need to join at exit. */
+    /* The network thread is detached and owns its own resources; give it a
+     * moment to notice the flag, then return. It is not joined on purpose: a
+     * blocked HTTPS request could otherwise delay quitting for seconds. */
     struct timespec ts = {0, 50000000};
     nanosleep(&ts, NULL);
     g_running = false;

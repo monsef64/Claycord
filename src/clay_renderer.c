@@ -7,6 +7,7 @@
  * than a hard exit so the client keeps running if Clay adds new commands.
  */
 #include "clay_renderer.h"
+#include "config.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,77 @@
 #define CLAY_COLOR_TO_RAYLIB_COLOR(color) ClayRaylib_ToColor(color)
 
 static char g_text_buf[8192]; /* reused scratch buffer for text rendering */
+
+/* ---- font cache ---------------------------------------------------------
+ * One atlas per pixel size, so DrawTextEx() always runs at scale 1.0 and every
+ * glyph is blitted 1:1 from the atlas: that is what makes the text sharp.
+ * Before, a single 32px atlas was scaled to the requested size by the CPU
+ * rasteriser and small text looked blurry and uneven.
+ */
+static Font g_fonts[CLAYCORD_MAX_FONT_SIZES];
+static int  g_font_px[CLAYCORD_MAX_FONT_SIZES];
+static int  g_font_count;
+static char g_font_path[512];
+
+void ClayRaylib_InitFonts(void) {
+    static const char *candidates[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        NULL,
+    };
+
+    for (int i = 0; i < CLAYCORD_MAX_FONT_SIZES; i++) {
+        g_fonts[i] = (Font){0};
+        g_font_px[i] = 0;
+    }
+    g_font_count = 0;
+    g_font_path[0] = '\0';
+
+    for (int i = 0; candidates[i]; i++) {
+        if (FileExists(candidates[i])) {
+            strncpy(g_font_path, candidates[i], sizeof(g_font_path) - 1);
+            g_font_path[sizeof(g_font_path) - 1] = '\0';
+            break;
+        }
+    }
+}
+
+uint16_t ClayRaylib_FontForSize(int px) {
+    if (px < UI_FONT_MIN_PX) px = UI_FONT_MIN_PX;
+    if (px > UI_FONT_MAX_PX) px = UI_FONT_MAX_PX;
+
+    for (int i = 0; i < g_font_count; i++)
+        if (g_font_px[i] == px) return (uint16_t)i;
+
+    if (g_font_count < CLAYCORD_MAX_FONT_SIZES) {
+        Font f = (Font){0};
+        if (g_font_path[0]) f = LoadFontEx(g_font_path, px, NULL, 0);
+        if (!f.glyphs) f = GetFontDefault();
+        int id = g_font_count++;
+        g_fonts[id] = f;
+        g_font_px[id] = px;
+        return (uint16_t)id;
+    }
+
+    /* Cache full (the user resized the window a lot): reuse the closest size
+     * rather than dropping text; only that text is scaled. */
+    int best = 0, best_delta = 1 << 30;
+    for (int i = 0; i < g_font_count; i++) {
+        int delta = g_font_px[i] - px;
+        if (delta < 0) delta = -delta;
+        if (delta < best_delta) { best_delta = delta; best = i; }
+    }
+    return (uint16_t)best;
+}
+
+Font *ClayRaylib_Fonts(void) { return g_fonts; }
 
 Color ClayRaylib_ToColor(Clay_Color color) {
     return (Color){ .r = (unsigned char)roundf(color.r),
@@ -82,8 +154,12 @@ void ClayRaylib_Render(Clay_RenderCommandArray renderCommands, Font *fonts) {
                 if (len > 0 && t->stringContents.chars)
                     memcpy(g_text_buf, t->stringContents.chars, (size_t)len);
                 g_text_buf[len] = '\0';
+                /* Snap the glyph origin to whole pixels: fractional positions
+                 * make the rasteriser land glyph pixels on different columns
+                 * from glyph to glyph, which reads as "fuzzy" text. */
                 DrawTextEx(font, g_text_buf,
-                           (Vector2){bb.x, bb.y}, (float)t->fontSize,
+                           (Vector2){roundf(bb.x), roundf(bb.y)},
+                           (float)t->fontSize,
                            (float)t->letterSpacing,
                            CLAY_COLOR_TO_RAYLIB_COLOR(t->textColor));
                 break;
@@ -117,8 +193,9 @@ void ClayRaylib_Render(Clay_RenderCommandArray renderCommands, Font *fonts) {
                         (Rectangle){bb.x, bb.y, bb.width, bb.height}, radius, 8,
                         CLAY_COLOR_TO_RAYLIB_COLOR(r->backgroundColor));
                 } else {
-                    DrawRectangle((int)bb.x, (int)bb.y, (int)bb.width, (int)bb.height,
-                                 CLAY_COLOR_TO_RAYLIB_COLOR(r->backgroundColor));
+                    DrawRectangle((int)roundf(bb.x), (int)roundf(bb.y),
+                                  (int)roundf(bb.width), (int)roundf(bb.height),
+                                  CLAY_COLOR_TO_RAYLIB_COLOR(r->backgroundColor));
                 }
                 break;
             }

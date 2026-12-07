@@ -3,9 +3,19 @@
  *
  * Two screens are built every frame: a login card (token / email+password /
  * 2FA) and, once connected, a three-pane Discord layout (guild rail, channel
- * list, message view + composer). Clay produces the layout; the raylib renderer
- * draws it. Mouse/keyboard input is fed into Clay, and element clicks are
- * captured via Clay_OnHover callbacks that set a pending action.
+ * list, message view + composer). Clay produces the layout; the raylib
+ * renderer draws it. Mouse/keyboard input is fed into Clay, and element clicks
+ * are captured via Clay_OnHover callbacks that set a pending action.
+ *
+ * Sizing: every dimension below is authored for a ~620px-tall window and
+ * multiplied by ui_scale(), which grows the whole UI (text included) on taller
+ * windows. Font sizes are always whole pixels and each pixel size gets its own
+ * rasterised atlas (see ClayRaylib_FontForSize), so glyphs are drawn 1:1
+ * instead of being scaled up/down from a single 32px atlas.
+ *
+ * Threading: the model is only touched through the state_* API. The for_each
+ * helpers run their callback with the model mutex held, so the builder
+ * callbacks must not call any other state_* function.
  */
 #include "ui.h"
 #include "clay_renderer.h"
@@ -14,6 +24,7 @@
 #include "config.h"
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,12 +85,56 @@ static Clay_String frame_string(const char *s) {
 /* Build a Clay_String from a NUL-terminated runtime buffer. */
 #define CSTR(s) frame_string(s)
 
-/* ---- module state -------------------------------------------------------- */
-Font g_fonts[2];
+/* ---- UI scale ------------------------------------------------------------ */
+static float g_ui_scale = 1.0f;
+static float g_ui_scale_override = 0.0f;
 
+void ui_set_scale(float scale) {
+    g_ui_scale_override = (scale > 0.0f) ? scale : 0.0f;
+}
+
+float ui_scale(void) { return g_ui_scale; }
+
+/* Snap to quarter steps so scaled sizes stay integral often enough for crisp
+ * glyphs, and so a window drag does not re-rasterise slightly different atlases
+ * on every event. */
+static float ui_scale_for_height(int height) {
+    if (g_ui_scale_override > 0.0f) return g_ui_scale_override;
+
+    float s = (float)height / UI_SCALE_BASE_H;
+    if (s < UI_SCALE_MIN) s = UI_SCALE_MIN;
+    if (s > UI_SCALE_MAX) s = UI_SCALE_MAX;
+    return floorf(s * 4.0f + 0.5f) / 4.0f;
+}
+
+static float ui_f(float v) { return v * g_ui_scale; }
+
+static uint16_t ui_px(float v) {
+    float px = v * g_ui_scale;
+    if (px < (float)UI_FONT_MIN_PX) px = (float)UI_FONT_MIN_PX;
+    if (px > (float)UI_FONT_MAX_PX) px = (float)UI_FONT_MAX_PX;
+    return (uint16_t)(px + 0.5f);
+}
+
+/* Font id whose atlas is rasterised exactly `v` logical pixels tall. */
+#define FS(v) ((uint16_t)ClayRaylib_FontForSize((int)ui_px(v)))
+
+#define TXT(v, col)                                                            \
+    CLAY_TEXT_CONFIG({ .fontId = FS(v), .fontSize = ui_px(v), .textColor = (col) })
+
+#define TXT_WRAP(v, col)                                                       \
+    CLAY_TEXT_CONFIG({ .fontId = FS(v), .fontSize = ui_px(v), .textColor = (col), \
+                       .wrapMode = CLAY_TEXT_WRAP_WORDS })
+
+/* ---- module state -------------------------------------------------------- */
 static int   g_pending_click = 0;     /* (action << 16) | index */
 static int   g_focused_field = 0;    /* one of the ACT_FOCUS_* */
 static int   g_login_mode = 0;       /* 0 = token, 1 = credentials */
+
+/* Selection snapshot for the frame: read once under the lock so the building
+ * callbacks (which run with the lock held) can compare against it. */
+static int   g_sel_guild = 0;
+static int   g_sel_channel = 0;
 
 static char g_token_input[TOKEN_MAX] = {0};
 static char g_email_input[256] = {0};
@@ -96,6 +151,7 @@ static const Clay_Color AVATAR_PALETTE[] = {
 static Clay_Color avatar_color(const char *s) {
     unsigned h = 0;
     while (*s) h = h * 31 + (unsigned char)*s++;
+
     return AVATAR_PALETTE[h % (sizeof(AVATAR_PALETTE) / sizeof(AVATAR_PALETTE[0]))];
 }
 
@@ -121,10 +177,9 @@ static void ui_click(Clay_ElementId id, Clay_PointerData pd, void *userData) {
 /* ---- login screen -------------------------------------------------------- */
 static void input_field(const char *label, const char *buf,
                         int focus_action, bool mask) {
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(16)},
+    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(16))},
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
-        CLAY_TEXT(CSTR(label),
-                  CLAY_TEXT_CONFIG({ .fontSize = 12, .textColor = C(COLOR_TEXT_MUTED) }));
+        CLAY_TEXT(CSTR(label), TXT(12, C(COLOR_TEXT_MUTED)));
     }
 
     char disp[1024];
@@ -143,19 +198,14 @@ static void input_field(const char *label, const char *buf,
         ? (Clay_BorderElementConfig){ .width = {2, 2, 2, 2}, .color = C(COLOR_ACCENT) }
         : (Clay_BorderElementConfig){0};
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40)},
-                       .padding = CLAY_PADDING_ALL(10),
+    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
+                       .padding = CLAY_PADDING_ALL(ui_f(10)),
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
           .backgroundColor = bg,
-          .cornerRadius = CLAY_CORNER_RADIUS(4),
+          .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)),
           .border = border }) {
         Clay_OnHover(ui_click, (void *)(intptr_t)focus_action);
-        if (disp[0])
-            CLAY_TEXT(CSTR(disp),
-                      CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_NORMAL) }));
-        else
-            CLAY_TEXT(CLAY_STRING(""),
-                      CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_MUTED) }));
+        CLAY_TEXT(disp[0] ? CSTR(disp) : CLAY_STRING(""), TXT(15, C(COLOR_TEXT_NORMAL)));
     }
 }
 
@@ -164,27 +214,29 @@ static void build_login_screen(void) {
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
                        .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
           .backgroundColor = C(COLOR_BG_APP) }) {
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(420), CLAY_SIZING_FIXED(560)},
+        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(420)),
+                                              CLAY_SIZING_FIXED(ui_f(520))},
                            .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(28),
-                           .childGap = 14,
+                           .padding = CLAY_PADDING_ALL(ui_f(28)),
+                           .childGap = ui_f(14),
                            .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP} },
               .backgroundColor = C(COLOR_BG_MODAL),
-              .cornerRadius = CLAY_CORNER_RADIUS(10) }) {
+              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)) }) {
             CLAY_TEXT(CLAY_STRING("Claycord"),
-                      CLAY_TEXT_CONFIG({ .fontSize = 34, .textColor = C(COLOR_TEXT_BRIGHT),
-                                         .letterSpacing = 1 }));
+                      CLAY_TEXT_CONFIG({ .fontId = FS(34), .fontSize = ui_px(34),
+                                         .letterSpacing = 1,
+                                         .textColor = C(COLOR_TEXT_BRIGHT) }));
             CLAY_TEXT(CLAY_STRING("Native Discord client - pure C + Clay + raylib"),
-                      CLAY_TEXT_CONFIG({ .fontSize = 13, .textColor = C(COLOR_TEXT_MUTED) }));
+                      TXT(13, C(COLOR_TEXT_MUTED)));
 
             /* Mode toggle */
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(22)},
+            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(22))},
                                .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-                  .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)ACT_TOGGLE_MODE);
                 CLAY_TEXT(CSTR(g_login_mode ? "Use a token instead"
                                                   : "Login with email & password"),
-                          CLAY_TEXT_CONFIG({ .fontSize = 12, .textColor = C(COLOR_ACCENT_SOFT) }));
+                          TXT(12, C(COLOR_ACCENT_SOFT)));
             }
 
             if (g_app.needs_mfa) {
@@ -199,23 +251,22 @@ static void build_login_screen(void) {
             /* Login button */
             int login_action = g_app.needs_mfa ? ACT_LOGIN_CREDS
                                : (g_login_mode == 0 ? ACT_LOGIN_TOKEN : ACT_LOGIN_CREDS);
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(44)},
+            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(44))},
                                .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
                   .backgroundColor = C(COLOR_ACCENT),
-                  .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)(login_action << 16));
                 CLAY_TEXT(CSTR(g_app.connecting ? "Connecting..." : "Login"),
-                          CLAY_TEXT_CONFIG({ .fontSize = 16, .textColor = C(COLOR_TEXT_BRIGHT) }));
+                          TXT(16, C(COLOR_TEXT_BRIGHT)));
             }
 
             /* Status / error */
             if (g_app.error[0] || g_app.status_text[0]) {
                 bool err = g_app.error[0] != '\0';
                 CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                                   .padding = CLAY_PADDING_ALL(4) } }) {
+                                   .padding = CLAY_PADDING_ALL(ui_f(4)) } }) {
                     CLAY_TEXT(CSTR(err ? g_app.error : g_app.status_text),
-                              CLAY_TEXT_CONFIG({ .fontSize = 13,
-                                                 .textColor = err ? C(COLOR_RED) : C(COLOR_GREEN) }));
+                              TXT(13, err ? C(COLOR_RED) : C(COLOR_GREEN)));
                 }
             }
         }
@@ -223,86 +274,81 @@ static void build_login_screen(void) {
 }
 
 /* ---- main UI ------------------------------------------------------------- */
+
+/* One guild button. Called by state_for_each_guild() with the model lock held. */
+static void build_guild_button(const Guild *g, size_t i, void *userdata) {
+    (void)userdata;
+    bool sel = ((int)i == g_sel_guild);
+    int code = (ACT_SEL_GUILD << 16) | (int)i;
+    char init[2] = { g->name[0] ? g->name[0] : '#', '\0' };
+    /* Clay_PointerOver() reads the previous frame's layout, so the button can
+     * colour itself based on hover before it is declared. */
+    Clay_ElementId gid = CLAY_IDI("GuildButton", (int)i);
+    bool hovered = Clay_PointerOver(gid);
+    Clay_Color bg = (sel || hovered) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR);
+
+    CLAY(gid, { .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(48)), CLAY_SIZING_FIXED(ui_f(48))},
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
+           .backgroundColor = bg,
+           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(sel ? 16 : 24)) }) {
+        Clay_OnHover(ui_click, (void *)(intptr_t)code);
+        CLAY_TEXT(CSTR(init), TXT(18, C(COLOR_TEXT_BRIGHT)));
+    }
+}
+
 static void build_guild_rail(void) {
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(72), CLAY_SIZING_GROW()},
+    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(72)), CLAY_SIZING_GROW()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                       .padding = CLAY_PADDING_ALL(12), .childGap = 8 },
+                       .padding = CLAY_PADDING_ALL(ui_f(12)), .childGap = ui_f(8) },
           .backgroundColor = C(COLOR_BG_RAIL) }) {
-        state_lock();
-        for (size_t i = 0; i < g_app.guild_count; i++) {
-            Guild *g = &g_app.guilds[i];
-            bool sel = (int)i == g_app.selected_guild;
-            int code = (ACT_SEL_GUILD << 16) | (int)i;
-            char init[2] = { g->name[0] ? g->name[0] : '#', '\0' };
-            /* Clay_PointerOver() reads the previous frame's layout, so the
-             * button can colour itself based on hover before it is declared. */
-            Clay_ElementId gid = CLAY_IDI("GuildButton", (int)i);
-            bool hovered = Clay_PointerOver(gid);
-            Clay_Color bg = (sel || hovered) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR);
-            CLAY(gid, { .layout = { .sizing = {CLAY_SIZING_FIXED(48), CLAY_SIZING_FIXED(48)},
-                               .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
-                   .backgroundColor = bg,
-                   .cornerRadius = CLAY_CORNER_RADIUS(sel ? 16 : 24) }) {
-                Clay_OnHover(ui_click, (void *)(intptr_t)code);
-                CLAY_TEXT(CSTR(init),
-                          CLAY_TEXT_CONFIG({ .fontSize = 18, .textColor = C(COLOR_TEXT_BRIGHT) }));
-            }
-        }
-        state_unlock();
+        state_for_each_guild(build_guild_button, NULL);
+    }
+}
+
+/* One channel row. Called by state_for_each_channel() with the lock held. */
+static void build_channel_row(const Channel *c, size_t j, void *userdata) {
+    (void)userdata;
+    bool sel = ((int)j == g_sel_channel);
+    int code = (ACT_SEL_CHANNEL << 16) | (int)j;
+    Clay_ElementId cid = CLAY_IDI("ChannelButton", (int)j);
+    bool hovered = Clay_PointerOver(cid);
+    Clay_Color bg = sel ? C(COLOR_BG_ACTIVE)
+                       : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_SIDEBAR));
+    Clay_Color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
+
+    CLAY(cid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(34))},
+                       .padding = CLAY_PADDING_ALL(ui_f(8)),
+                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
+           .backgroundColor = bg,
+           .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4)) }) {
+        Clay_OnHover(ui_click, (void *)(intptr_t)code);
+        CLAY_TEXT(CLAY_STRING("# "), TXT(15, fg));
+        CLAY_TEXT(CSTR(c->name), TXT(15, fg));
     }
 }
 
 static void build_channel_list(void) {
     char gname[USERNAME_MAX] = "Direct Messages";
-    state_lock();
-    if (g_app.selected_guild >= 0 && (size_t)g_app.selected_guild < g_app.guild_count)
-        str_cpy(gname, sizeof gname, g_app.guilds[g_app.selected_guild].name);
-    state_unlock();
+    state_selected_guild_name(gname, sizeof gname);
+    if (!gname[0]) str_cpy(gname, sizeof gname, "Direct Messages");
 
-    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(240), CLAY_SIZING_GROW()},
+    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(240)), CLAY_SIZING_GROW()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM },
           .backgroundColor = C(COLOR_BG_SIDEBAR) }) {
         /* Header */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(48)},
-                           .padding = CLAY_PADDING_ALL(16),
+        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(48))},
+                           .padding = CLAY_PADDING_ALL(ui_f(16)),
                            .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
               .border = { .width = {0, 0, 1, 0}, .color = C(COLOR_DIVIDER) } }) {
-            CLAY_TEXT(CSTR(gname),
-                      CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_BRIGHT) }));
+            CLAY_TEXT(CSTR(gname), TXT(15, C(COLOR_TEXT_BRIGHT)));
         }
         /* Channels (scrollable) */
         CLAY(CLAY_ID("ChannelsScroll"), {
                .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
                            .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(8), .childGap = 2 },
+                           .padding = CLAY_PADDING_ALL(ui_f(8)), .childGap = ui_f(2) },
                .clip = { .vertical = true, .horizontal = false } }) {
-            state_lock();
-            if (g_app.selected_guild >= 0 &&
-                (size_t)g_app.selected_guild < g_app.guild_count) {
-                Guild *g = &g_app.guilds[g_app.selected_guild];
-                for (size_t j = 0; j < g->channels.count; j++) {
-                    Channel *c = &g->channels.items[j];
-                    bool sel = (int)j == g_app.selected_channel;
-                    int code = (ACT_SEL_CHANNEL << 16) | (int)j;
-                    Clay_ElementId cid = CLAY_IDI("ChannelButton", (int)j);
-                    bool hovered = Clay_PointerOver(cid);
-                    Clay_Color bg = sel ? C(COLOR_BG_ACTIVE)
-                                       : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_SIDEBAR));
-                    Clay_Color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
-                    CLAY(cid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(34)},
-                                       .padding = CLAY_PADDING_ALL(8),
-                                       .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
-                           .backgroundColor = bg,
-                           .cornerRadius = CLAY_CORNER_RADIUS(4) }) {
-                        Clay_OnHover(ui_click, (void *)(intptr_t)code);
-                        CLAY_TEXT(CLAY_STRING("# "),
-                                  CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = fg }));
-                        CLAY_TEXT(CSTR(c->name),
-                                  CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = fg }));
-                    }
-                }
-            }
-            state_unlock();
+            state_for_each_channel(build_channel_row, NULL);
         }
     }
 }
@@ -313,113 +359,93 @@ static void build_message_row(const Message *m) {
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
 
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                       .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 12,
+                       .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(12),
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP} } }) {
         /* Avatar */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(40), CLAY_SIZING_FIXED(40)},
+        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(ui_f(40)),
+                                              CLAY_SIZING_FIXED(ui_f(40))},
                            .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
               .backgroundColor = avatar_color(m->author_name),
-              .cornerRadius = CLAY_CORNER_RADIUS(20) }) {
-            CLAY_TEXT(CSTR(init),
-                      CLAY_TEXT_CONFIG({ .fontSize = 16, .textColor = C(COLOR_TEXT_BRIGHT) }));
+              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20)) }) {
+            CLAY_TEXT(CSTR(init), TXT(16, C(COLOR_TEXT_BRIGHT)));
         }
         /* Body */
         CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                           .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = 4 } }) {
+                           .layoutDirection = CLAY_TOP_TO_BOTTOM, .childGap = ui_f(4) } }) {
             /* Header line */
             CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
-                               .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 8,
+                               .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(8),
                                .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
                 Clay_Color nameColor = m->is_self ? C(COLOR_TEXT_BRIGHT)
                                                   : (m->bot ? C(COLOR_GREEN) : C(COLOR_TEXT_BRIGHT));
-                CLAY_TEXT(CSTR(m->author_name),
-                          CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = nameColor }));
+                CLAY_TEXT(CSTR(m->author_name), TXT(15, nameColor));
                 if (timebuf[0])
-                    CLAY_TEXT(CSTR(timebuf),
-                              CLAY_TEXT_CONFIG({ .fontSize = 11, .textColor = C(COLOR_TEXT_MUTED) }));
+                    CLAY_TEXT(CSTR(timebuf), TXT(11, C(COLOR_TEXT_MUTED)));
             }
             /* Content (wrapped) */
             if (m->content[0]) {
                 CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()} } }) {
-                    CLAY_TEXT(CSTR(m->content),
-                              CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_NORMAL),
-                                                 .wrapMode = CLAY_TEXT_WRAP_WORDS }));
+                    CLAY_TEXT(CSTR(m->content), TXT_WRAP(15, C(COLOR_TEXT_NORMAL)));
                 }
             }
         }
     }
 }
 
+/* One message row. Called by state_for_each_message() with the lock held. */
+static void build_message_row_cb(const Message *m, void *userdata) {
+    (void)userdata;
+    build_message_row(m);
+}
+
 static void build_chat(void) {
     char cname[USERNAME_MAX] = "No channel";
     char ctopic[1024] = "";
-    state_lock();
-    if (g_app.selected_guild >= 0 &&
-        (size_t)g_app.selected_guild < g_app.guild_count) {
-        Guild *g = &g_app.guilds[g_app.selected_guild];
-        if (g_app.selected_channel >= 0 &&
-            (size_t)g_app.selected_channel < g->channels.count) {
-            str_cpy(cname, sizeof cname, g->channels.items[g_app.selected_channel].name);
-            str_cpy(ctopic, sizeof ctopic, g->channels.items[g_app.selected_channel].topic);
-        }
-    }
-    state_unlock();
+
+    char tmp[USERNAME_MAX] = "";
+    state_selected_channel_info(tmp, sizeof tmp, ctopic, sizeof ctopic);
+    if (tmp[0]) str_cpy(cname, sizeof cname, tmp);
+    else str_cpy(cname, sizeof cname, "No channel");
 
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM },
           .backgroundColor = C(COLOR_BG_CHAT) }) {
         /* Top bar */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(48)},
-                           .padding = CLAY_PADDING_ALL(16),
-                           .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = 10,
+        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(48))},
+                           .padding = CLAY_PADDING_ALL(ui_f(16)),
+                           .layoutDirection = CLAY_LEFT_TO_RIGHT, .childGap = ui_f(10),
                            .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
               .border = { .width = {0, 0, 1, 0}, .color = C(COLOR_DIVIDER) } }) {
-            CLAY_TEXT(CLAY_STRING("# "),
-                      CLAY_TEXT_CONFIG({ .fontSize = 16, .textColor = C(COLOR_TEXT_BRIGHT) }));
-            CLAY_TEXT(CSTR(cname),
-                      CLAY_TEXT_CONFIG({ .fontSize = 16, .textColor = C(COLOR_TEXT_BRIGHT) }));
+            CLAY_TEXT(CLAY_STRING("# "), TXT(16, C(COLOR_TEXT_BRIGHT)));
+            CLAY_TEXT(CSTR(cname), TXT(16, C(COLOR_TEXT_BRIGHT)));
             if (ctopic[0])
-                CLAY_TEXT(CSTR(ctopic),
-                          CLAY_TEXT_CONFIG({ .fontSize = 13, .textColor = C(COLOR_TEXT_MUTED) }));
+                CLAY_TEXT(CSTR(ctopic), TXT(13, C(COLOR_TEXT_MUTED)));
         }
 
         /* Messages (scrollable) */
         CLAY(CLAY_ID("MessagesScroll"), {
                .layout = { .sizing = {CLAY_SIZING_GROW(), CLAY_SIZING_GROW()},
                            .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                           .padding = CLAY_PADDING_ALL(16), .childGap = 10 },
+                           .padding = CLAY_PADDING_ALL(ui_f(16)), .childGap = ui_f(10) },
                .clip = { .vertical = true, .horizontal = false } }) {
-            state_lock();
-            if (g_app.selected_guild >= 0 &&
-                (size_t)g_app.selected_guild < g_app.guild_count) {
-                Guild *g = &g_app.guilds[g_app.selected_guild];
-                if (g_app.selected_channel >= 0 &&
-                    (size_t)g_app.selected_channel < g->channels.count) {
-                    Channel *c = &g->channels.items[g_app.selected_channel];
-                    for (size_t k = 0; k < c->messages.count; k++)
-                        build_message_row(&c->messages.items[k]);
-                }
-            }
-            state_unlock();
+            state_for_each_message(build_message_row_cb, NULL);
         }
 
         /* Composer */
-        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(56)},
-                           .padding = CLAY_PADDING_ALL(16),
+        CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(56))},
+                           .padding = CLAY_PADDING_ALL(ui_f(16)),
                            .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
               .backgroundColor = C(COLOR_BG_CHAT) }) {
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(40)},
-                               .padding = CLAY_PADDING_ALL(12), .childGap = 8,
+            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(40))},
+                               .padding = CLAY_PADDING_ALL(ui_f(12)), .childGap = ui_f(8),
                                .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
                   .backgroundColor = C(COLOR_BG_INPUT),
-                  .cornerRadius = CLAY_CORNER_RADIUS(20) }) {
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20)) }) {
                 Clay_OnHover(ui_click, (void *)(intptr_t)ACT_FOCUS_COMPOSER);
                 if (g_composer[0])
-                    CLAY_TEXT(CSTR(g_composer),
-                              CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_NORMAL) }));
+                    CLAY_TEXT(CSTR(g_composer), TXT(15, C(COLOR_TEXT_NORMAL)));
                 else
-                    CLAY_TEXT(CSTR(cname),
-                              CLAY_TEXT_CONFIG({ .fontSize = 15, .textColor = C(COLOR_TEXT_MUTED) }));
+                    CLAY_TEXT(CSTR(cname), TXT(15, C(COLOR_TEXT_MUTED)));
             }
         }
     }
@@ -455,46 +481,21 @@ static void handle_click(void) {
             g_login_mode = g_login_mode ? 0 : 1;
             break;
         case ACT_SEL_GUILD: {
-            state_lock();
-            if (index >= 0 && (size_t)index < g_app.guild_count) {
-                g_app.selected_guild = index;
-                g_app.selected_channel = 0;
-                g_app.auto_scroll = true;
-                Guild *g = &g_app.guilds[index];
-                if (g->channels.count > 0) {
-                    char cid[32];
-                    str_cpy(cid, sizeof cid, g->channels.items[0].id);
-                    state_unlock();
-                    discord_fetch_messages(cid);
-                } else {
-                    state_unlock();
-                }
-            } else {
-                state_unlock();
+            state_select_guild(index);
+            if ((int)state_selected_guild() == index) {
+                char cid[32];
+                state_selected_channel_id(cid, sizeof cid);
+                if (cid[0]) discord_fetch_messages(cid);
             }
             break;
         }
         case ACT_SEL_CHANNEL: {
-            state_lock();
-            if (g_app.selected_guild >= 0 &&
-                (size_t)g_app.selected_guild < g_app.guild_count) {
-                Guild *g = &g_app.guilds[g_app.selected_guild];
-                if (index >= 0 && (size_t)index < g->channels.count) {
-                    g_app.selected_channel = index;
-                    g_app.auto_scroll = true;
-                    if (g->channels.items[index].messages.count == 0) {
-                        char cid[32];
-                        str_cpy(cid, sizeof cid, g->channels.items[index].id);
-                        state_unlock();
-                        discord_fetch_messages(cid);
-                    } else {
-                        state_unlock();
-                    }
-                } else {
-                    state_unlock();
-                }
-            } else {
-                state_unlock();
+            state_select_channel(index);
+            if ((int)state_selected_channel() == index &&
+                state_selected_message_count() == 0) {
+                char cid[32];
+                state_selected_channel_id(cid, sizeof cid);
+                if (cid[0]) discord_fetch_messages(cid);
             }
             break;
         }
@@ -553,9 +554,12 @@ static void handle_text_input(void) {
 /* ---- frame --------------------------------------------------------------- */
 void ui_frame(float dt) {
     frame_strings_reset();
-    if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
 
     int w = GetScreenWidth(), h = GetScreenHeight();
+    g_ui_scale = ui_scale_for_height(h);
+
+    if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
+
     Vector2 mouse = GetMousePosition();
     float wheel = GetMouseWheelMove();
 
@@ -565,6 +569,8 @@ void ui_frame(float dt) {
     Clay_UpdateScrollContainers(true, (Clay_Vector2){0, wheel}, dt);
 
     g_pending_click = 0;
+    g_sel_guild = state_selected_guild();
+    g_sel_channel = state_selected_channel();
 
     Clay_BeginLayout();
     if (!g_app.logged_in)
@@ -574,37 +580,29 @@ void ui_frame(float dt) {
     Clay_RenderCommandArray cmds = Clay_EndLayout(dt);
 
     /* Auto-scroll the message view to the bottom when new content arrives. */
-    if (g_app.auto_scroll) {
+    if (state_take_auto_scroll()) {
         Clay_ScrollContainerData sd = Clay_GetScrollContainerData(CLAY_ID("MessagesScroll"));
         if (sd.found && sd.contentDimensions.height > sd.scrollContainerDimensions.height) {
             *sd.scrollPosition =
                 (Clay_Vector2){0, sd.contentDimensions.height - sd.scrollContainerDimensions.height};
         }
-        g_app.auto_scroll = false;
     }
 
-    ClayRaylib_Render(cmds, g_fonts);
+    ClayRaylib_Render(cmds, ClayRaylib_Fonts());
 
     handle_text_input();
     handle_click();
 }
 
 void ui_load_fonts(void) {
-    static const char *candidates[] = {
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        NULL,
-    };
-    g_fonts[0] = GetFontDefault();
-    g_fonts[1] = g_fonts[0];
-    for (int i = 0; candidates[i]; i++) {
-        if (FileExists(candidates[i])) {
-            Font f = LoadFont(candidates[i]);
-            if (f.glyphs) { g_fonts[0] = f; g_fonts[1] = f; break; }
-        }
-    }
+    ClayRaylib_InitFonts();
+
+    /* Adopt the scale for the window we are about to draw into, then warm the
+     * atlases for the sizes the layout uses so the first frames do not pay for
+     * glyph rasterisation. */
+    g_ui_scale = ui_scale_for_height(GetScreenHeight());
+
+    static const int sizes[] = { 11, 12, 13, 15, 16, 18, 34 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        ClayRaylib_FontForSize((int)ui_px((float)sizes[i]));
 }
