@@ -12,6 +12,7 @@
 #include "stb_image.h"
 
 #include "imagecache.h"
+#include "stb_image_write.h"  /* declarations only; the body lives in stb_impl.c */
 
 #include "config.h"
 #include "http.h"
@@ -57,18 +58,8 @@ static unsigned long g_clock;
 
 /* ---- PNG decode ---------------------------------------------------------- */
 
-ImageId image_load_png(const unsigned char *data, int len) {
-    if (!data || len <= 0) return 0;
-    int w = 0, h = 0, n = 0;
-    unsigned char *px = stbi_load_from_memory(data, len, &w, &h, &n, 4);
-    if (!px) return 0;
-    /* A 4K splash image would cost 64 MB and buy nothing: these are 40 px
-     * bubbles. Refuse anything unreasonable rather than trust the CDN. */
-    if (w <= 0 || h <= 0 || w > 256 || h > 256) {
-        stbi_image_free(px);
-        return 0;
-    }
-
+/* Take a decoded bitmap and park it in a free (or recycled) slot. */
+static ImageId adopt(unsigned char *px, int w, int h) {
     ImageId id = -1;
     pthread_mutex_lock(&g_mu);
     for (int i = 1; i < IMAGE_MAX; i++) {
@@ -93,8 +84,74 @@ ImageId image_load_png(const unsigned char *data, int len) {
         g_generation++;
     }
     pthread_mutex_unlock(&g_mu);
+    return id;
+}
 
+/* Decode PNG bytes, refusing anything with a side over `maxdim` - a 4K splash
+ * image would cost 64 MB and buy nothing. */
+static ImageId decode_png(const unsigned char *data, int len, int maxdim) {
+    if (!data || len <= 0) return 0;
+    int w = 0, h = 0, n = 0;
+    unsigned char *px = stbi_load_from_memory(data, len, &w, &h, &n, 4);
+    if (!px) return 0;
+    if (w <= 0 || h <= 0 || w > maxdim || h > maxdim) {
+        stbi_image_free(px);
+        return 0;
+    }
+    ImageId id = adopt(px, w, h);
     if (id <= 0) stbi_image_free(px);
+    return id;
+}
+
+ImageId image_load_png(const unsigned char *data, int len) {
+    /* 40 px avatar bubbles; keep the old 256 px ceiling for the network path. */
+    return decode_png(data, len, 256);
+}
+
+/* Local files attached to a message: read, decode, remember. The cache is by
+ * path so the composer can ask every frame without decoding every frame; a
+ * failed decode is remembered as 0 too, for the same reason. */
+typedef struct {
+    char path[512];
+    ImageId id;   /* 0 = tried and failed */
+} FileEntry;
+
+static FileEntry g_files[32];
+static int g_file_count;
+
+ImageId image_load_file(const char *path) {
+    if (!path || !path[0]) return 0;
+
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_file_count; i++) {
+        if (strcmp(g_files[i].path, path) == 0) {
+            ImageId id = g_files[i].id;
+            pthread_mutex_unlock(&g_mu);
+            return id;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    if (g_file_count >= (int)(sizeof g_files / sizeof g_files[0])) g_file_count = 0;
+
+    FILE *f = fopen(path, "rb");
+    ImageId id = 0;
+    if (f) {
+        /* Attachments are capped at 8 MB by the composer; anything past this
+         * is not a chat picture. */
+        static unsigned char buf[8 * 1024 * 1024];
+        size_t len = fread(buf, 1, sizeof buf, f);
+        fclose(f);
+        /* Screenshots and pasted pictures are the common case, and the decoder
+         * is the PNG-only build: a JPEG simply does not preview. */
+        id = decode_png(buf, (int)len, 1024);
+    }
+
+    pthread_mutex_lock(&g_mu);
+    FileEntry *e = &g_files[g_file_count++];
+    str_cpy(e->path, sizeof e->path, path);
+    e->id = id;
+    pthread_mutex_unlock(&g_mu);
     return id;
 }
 
@@ -284,6 +341,21 @@ const unsigned char *image_pixels(ImageId id, int *w, int *h) {
     }
     pthread_mutex_unlock(&g_mu);
     return px;
+}
+
+bool image_write_test_png(const char *path) {
+    if (!path || !path[0]) return false;
+    unsigned char px[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            unsigned char *q = px + (y * 4 + x) * 4;
+            q[0] = (unsigned char)(x * 60 + 20);
+            q[1] = (unsigned char)(y * 60 + 10);
+            q[2] = 90;
+            q[3] = 255;
+        }
+    }
+    return stbi_write_png(path, 4, 4, 4, px, 4 * 4) != 0;
 }
 
 /* ---- self test ----------------------------------------------------------- */

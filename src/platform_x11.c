@@ -65,9 +65,10 @@ typedef struct {
      * files it handed over, waiting for the UI to pick them up. */
     Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop,
          xdnd_finished, xdnd_selection, xdnd_type_list, xdnd_action_copy,
-         xdnd_drop_prop;
+         xdnd_drop_prop, xdnd_leave;
     Window xdnd_source;
     Window drop_owner;
+    bool drop_active;   /* a drag is over the window right now */
     char drops[8][512];
     int drop_head, drop_tail;
 
@@ -109,12 +110,26 @@ static void destroy_image(X11 *x) {
 /* The pixel buffer the UI draws into, and the size the Platform reports. */
 static bool alloc_framebuffer(Platform *p, X11 *x, int w, int h) {
     if (x->rgba && p->width == w && p->height == h) return true;
-    free(x->rgba);
-    x->rgba = calloc((size_t)w * (size_t)h * 4u, 1);
-    if (!x->rgba) {
+
+    /* A resize must not flash black. The new buffer starts as a copy of the
+     * old picture (clipped to the overlap, the rest filled with the app
+     * background), so even the frame between the resize and the next paint
+     * shows a plausible window instead of a void. */
+    unsigned char *fresh = calloc((size_t)w * (size_t)h * 4u, 1);
+    if (!fresh) {
         fprintf(stderr, "claycord: out of memory for a %dx%d framebuffer\n", w, h);
         return false;
     }
+    if (x->rgba && p->width > 0 && p->height > 0) {
+        int cw = p->width < w ? p->width : w;
+        int ch = p->height < h ? p->height : h;
+        for (int y = 0; y < ch; y++)
+            memcpy(fresh + (size_t)y * (size_t)w * 4u,
+                   x->rgba + (size_t)y * (size_t)p->width * 4u,
+                   (size_t)cw * 4u);
+    }
+    free(x->rgba);
+    x->rgba = fresh;
     p->pixels = x->rgba;
     p->width = w;
     p->height = h;
@@ -387,6 +402,12 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof swa);
     swa.background_pixel = BlackPixel(x->dpy, x->screen);
+    /* NorthWest gravity: on resize the server moves the pixels that are
+     * already in the window instead of clearing the whole thing to the
+     * background. Without this every resize frame is black until our next
+     * paint arrives, which is exactly the flicker you see while dragging a
+     * window edge. */
+    swa.bit_gravity = NorthWestGravity;
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask |
                      KeyReleaseMask | ButtonPressMask | ButtonReleaseMask |
                      PointerMotionMask | EnterWindowMask | LeaveWindowMask |
@@ -394,7 +415,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
 
     x->win = XCreateWindow(x->dpy, root, 0, 0, (unsigned)width, (unsigned)height, 0,
                            (int)depth, InputOutput, vis,
-                           CWBackPixel | CWEventMask, &swa);
+                           CWBackPixel | CWBitGravity | CWEventMask, &swa);
     if (!x->win) {
         fprintf(stderr, "claycord: XCreateWindow failed\n");
         XCloseDisplay(x->dpy);
@@ -421,6 +442,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     x->xdnd_type_list = intern(x->dpy, "text/uri-list");
     x->xdnd_action_copy = intern(x->dpy, "XdndActionCopy");
     x->xdnd_drop_prop = intern(x->dpy, "CLAYCORD_DROP");
+    x->xdnd_leave = intern(x->dpy, "XdndLeave");
     {
         Atom version = 5;
         XChangeProperty(x->dpy, x->win, x->xdnd_aware, XA_ATOM, 32,
@@ -561,15 +583,22 @@ static void drop_push(X11 *x, const char *uri_list) {
 static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
     if (ev->message_type == x->xdnd_enter) {
         x->xdnd_source = (Window)ev->data.l[0];
+        x->drop_active = true;
         /* data.l[1] is the version in the high byte; only version 3+ sends
          * the list in l[2..4], which we do not need - we ask for the URI list
          * directly on drop. */
     } else if (ev->message_type == x->xdnd_position) {
         Window source = (Window)ev->data.l[0];
+        x->drop_active = true;
         xdnd_status(x, source, true);
+    } else if (ev->message_type == x->xdnd_leave) {
+        /* The pointer left (or the drag was cancelled): withdraw the hint. */
+        x->drop_active = false;
+        x->xdnd_source = 0;
     } else if (ev->message_type == x->xdnd_drop) {
         Window source = (Window)ev->data.l[0];
         x->drop_owner = source;
+        x->drop_active = false;
         XConvertSelection(x->dpy, x->xdnd_selection, x->xdnd_type_list,
                           x->xdnd_drop_prop, x->win, CurrentTime);
     } else if (ev->message_type == x->xdnd_finished) {
@@ -598,6 +627,11 @@ static void xdnd_selection_notify(X11 *x, XSelectionEvent *ev) {
 }
 
 /* ---- file dialog --------------------------------------------------------- */
+
+bool platform_drop_active(Platform *p) {
+    X11 *x = p ? p->impl : NULL;
+    return x && x->drop_active;
+}
 
 int platform_pick_files(Platform *p, char (*out)[512], int max) {
     X11 *x = p ? p->impl : NULL;

@@ -13,6 +13,14 @@
  */
 void base64_encode(const unsigned char *in, size_t len, char *out);
 
+/*
+ * Decode base64 written by base64_encode. Returns the number of bytes written,
+ * or 0 when the input is not valid base64 or does not fit in `out`. A caller
+ * that can legitimately expect an empty result should therefore check its
+ * input first; the profile store always writes at least a 12-byte nonce.
+ */
+size_t base64_decode(const char *in, unsigned char *out, size_t out_sz);
+
 /* Return true if `c` is a base64 alphabet character (used for validation). */
 bool base64_is_valid(const char *s);
 

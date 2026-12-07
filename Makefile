@@ -103,6 +103,7 @@ COMMON_SRC := \
     src/stb_impl.c \
     src/util.c \
     src/state.c \
+    src/profile.c \
     src/net/http.c \
     src/net/websocket.c \
     src/net/json.c \

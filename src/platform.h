@@ -95,6 +95,10 @@ void platform_sleep_ms(int ms);
 int platform_pick_files(Platform *p, char (*out)[512], int max);
 bool platform_take_drop(Platform *p, char *out, size_t out_sz);
 
+/* True while a drag-and-drop is hovering the window (XdndEnter/Position seen,
+ * no drop or leave yet). The UI uses it to show where the file will land. */
+bool platform_drop_active(Platform *p);
+
 /* Clipboard text (Ctrl+C/V). */
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz);
 bool platform_clipboard_set(Platform *p, const char *text, size_t len);

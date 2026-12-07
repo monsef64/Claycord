@@ -45,6 +45,14 @@ unsigned long image_generation(void);
  * worker internally). Returns a new id, or 0 on failure. */
 ImageId image_load_png(const unsigned char *data, int len);
 
+/* Decode a PNG from the local disk, for attachment previews. Cached by path,
+ * including failures (0). Images larger than 1024 px on a side are refused. */
+ImageId image_load_file(const char *path);
+
+/* Write a tiny PNG the self-test can attach; used by --self-test to exercise
+ * the local preview path (file -> image_load_file -> thumbnail). */
+bool image_write_test_png(const char *path);
+
 /* Round-trip test: encode a small bitmap with stb_image_write, decode it back
  * through the cache and compare the pixels. Run by --self-test. */
 bool image_selftest(void);

@@ -389,6 +389,22 @@ void state_select_channel(int index) {
     state_unlock();
 }
 
+bool state_select_dm(void) {
+    state_lock();
+    for (size_t i = 0; i < g_app.guild_count; i++) {
+        if (!g_app.guilds[i].is_dm) continue;
+        if (g_app.guilds[i].channels.count == 0) continue;
+        g_app.selected_guild = (int)i;
+        g_app.selected_channel = 0;
+        g_app.auto_scroll = true;
+        g_version++;
+        state_unlock();
+        return true;
+    }
+    state_unlock();
+    return false;
+}
+
 bool state_take_auto_scroll(void) {
     state_lock();
     bool v = g_app.auto_scroll;

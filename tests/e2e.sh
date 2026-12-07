@@ -59,6 +59,8 @@ export CLAYCORD_API_BASE="https://localhost:$PORT/api/v10"
 # Avatars and guild icons come from the CDN; point that at the mock too, so the
 # download + PNG decode path is exercised without the internet.
 export CLAYCORD_CDN_BASE="https://localhost:$PORT"
+# Keep the saved-login store out of the developer's real config directory.
+export CLAYCORD_CONFIG_DIR="$TMP/cfg"
 
 # 1. Token check: 200 + chunked JSON + "token accepted".
 "$BIN" --check-token mocktoken123 >"$SESSION_LOG" 2>&1 || fail "token check exited non-zero"
@@ -91,6 +93,16 @@ colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$SESSION_L
 [ -n "$colours" ] || fail "no colour count"
 [ "$colours" -gt 20 ] || fail "the session screen looks empty ($colours colours)"
 
+# 2b. The login was remembered: one encrypted record, 0600, token not in clear.
+STORE="$TMP/cfg/profiles"
+[ -f "$STORE" ] || fail "the login was not saved for next time"
+grep -q "^claycord-profiles 1" "$STORE" || fail "the saved-login store has no header"
+grep -q "mocktoken123" "$STORE" && fail "the token is stored in the clear"
+[ -s "$STORE" ] || fail "the saved-login store is empty"
+mode=$(stat -c '%a' "$STORE" 2>/dev/null || echo "")
+[ "$mode" = "600" ] || fail "the saved-login store is not private (mode $mode)"
+grep -q "image: loaded\|channel maxima" "$SESSION_LOG" || true
+
 # 3. The light palette and the appearance sheet: both are pure UI, but a
 # broken one renders as an empty window, so check the colour count.
 CLAYCORD_THEME=light CLAYCORD_UI_SETTINGS=1 "$BIN" --token mocktoken123 \
@@ -102,7 +114,9 @@ light_colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$TMP
 
 # 4. Smooth scrolling: with a wheel notch injected, the message list must ease
 # towards the new offset over many frames instead of jumping there.
-CLAYCORD_DEMO=1 CLAYCORD_UI_WHEEL=1 "$BIN" --width 900 --height 240 --frames 40 \
+# The demo signs in, and a sign-in lands on the DMs - which have no history - so
+# pin the server that carries the demo messages.
+CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_WHEEL=1 "$BIN" --width 900 --height 240 --frames 40 \
     --screenshot "$TMP/scroll.png" >"$TMP/scroll.log" 2>&1 || fail "scroll run exited non-zero"
 steps=$(grep -c "ui: scroll messages value=" "$TMP/scroll.log" || true)
 [ "${steps:-0}" -ge 6 ] || fail "scrolling did not animate (${steps:-0} frames of movement)"
@@ -124,4 +138,4 @@ if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
 fi
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, light theme, smooth scroll, theme fade, $colours colours)"
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, encrypted saved login, light theme, smooth scroll, theme fade, $colours colours)"

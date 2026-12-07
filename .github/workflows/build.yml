@@ -250,7 +250,12 @@ jobs:
           grep -q "pixfmt self-test: ok" selftest.log
           grep -q "gfx self-test: ok" selftest.log
           grep -q "image self-test: ok" selftest.log
-          grep -q "ui self-test: ok" selftest.log
+          grep -q "profile self-test: ok" selftest.log
+          # The login screen is part of the UI check: the Login button submits
+          # the token (it once flipped the form instead), email/password goes
+          # to the credentials path, a saved profile signs in with one click,
+          # and a sign-in lands on the DMs.
+          grep -q "ui self-test: ok (login, profiles" selftest.log
           grep -q "font self-test: ok" selftest.log
           # Colour emoji need a CBDT font; the package above provides one. If a
           # runner image ever stops shipping it, that is a warning (the client
@@ -274,15 +279,19 @@ jobs:
 
           # The demo screen, in both palettes, plus the appearance sheet: these
           # are the screenshots a human looks at when a colour or a pane breaks.
-          CLAYCORD_DEMO=1 ./build/claycord-headless --frames 6 \
+          # CLAYCORD_UI_GUILD=1: a sign-in lands on the DMs, which have no demo
+          # history; pin the server that does so the screenshots show a chat.
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 ./build/claycord-headless --frames 6 \
             --screenshot build/demo-dark.png | tee demo-dark.log
-          CLAYCORD_DEMO=1 ./build/claycord-headless --theme light --frames 6 \
-            --screenshot build/demo-light.png | tee demo-light.log
-          CLAYCORD_DEMO=1 CLAYCORD_UI_SETTINGS=1 ./build/claycord-headless \
-            --frames 6 --screenshot build/settings.png | tee settings.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 ./build/claycord-headless --theme light \
+            --frames 6 --screenshot build/demo-light.png | tee demo-light.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_SETTINGS=1 \
+            ./build/claycord-headless --frames 6 --screenshot build/settings.png \
+            | tee settings.log
           # 2>&1: the theme log lines go to stderr.
-          CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light ./build/claycord-headless \
-            --frames 4 --screenshot build/fade-mid.png >fade.log 2>&1
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_THEME_SWITCH=light \
+            ./build/claycord-headless --frames 4 --screenshot build/fade-mid.png \
+            >fade.log 2>&1
           grep -q "theme -> light (light)" fade.log ||
             { echo "::error::the palette switch never ran"; exit 1; }
           ./build/claycord-headless --theme list | tee themes.log

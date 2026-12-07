@@ -177,6 +177,11 @@ void state_selected_channel_id(char *out, size_t out_sz);
 
 /* Selection changes (called by the UI on click). */
 void state_select_guild(int index);
+
+/* Select the direct-messages pseudo-guild if there is one, so the client opens
+ * on DMs after login instead of on the first server. Returns false when the
+ * user has no DMs (the current selection is then left alone). */
+bool state_select_dm(void);
 void state_select_channel(int index);
 
 /* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).

@@ -2,9 +2,10 @@
  * main.c - entry point: open a framebuffer, log in, run the frame loop.
  *
  * The rendering stack is Clay (layout) over our own software rasteriser
- * (src/gfx.c), blitted to a plain Xlib window with XPutImage in the windowed
- * build. Every pixel is computed on the CPU: no OpenGL, no GPU driver, no
- * graphics toolkit.
+ * (src/gfx.c). Every pixel is computed on the CPU; a windowed build with GLX
+ * uploads the finished frame as one texture (platform_x11.c, CLAYCORD_OPENGL)
+ * and falls back to XPutImage when there is no usable GL, so the GPU is never
+ * required and never draws anything itself.
  *
  * The headless build links platform_headless.c instead of platform_x11.c and
  * draws into the same memory buffer, which is what makes `make smoke`, the
@@ -29,6 +30,7 @@
 #include "json.h"
 #include "textfield.h"
 #include "state.h"
+#include "profile.h"
 #include "stb_image_write.h"  /* implementation lives in stb_impl.c */
 #include "util.h"
 #include "platform.h"
@@ -104,18 +106,28 @@ static void start_exit_guard(void) {
 
 static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-    printf("UI: Clay layout, rasterised in software - CPU only, no GPU\n");
+    printf("UI: Clay layout, software rasteriser%s\n",
+#ifdef CLAYCORD_OPENGL
+           " + OpenGL presenter"
+#else
+           " (XPutImage)"
+#endif
+    );
     printf("Text: stb_truetype%s\n\n",
            font_shaping_available() ? " + HarfBuzz shaping + FriBidi" : " (no shaping)");
     printf("Usage: claycord [options]\n\n");
     printf("  --token TOKEN        log in with an access token\n");
+    printf("                       (a successful login is saved, encrypted, in\n");
+    printf("                       ~/.config/claycord/profiles and offered on the\n");
+    printf("                       login screen next time)\n");
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
     printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
     printf("                       JSON, the text editor, the rasteriser, fonts,\n");
-    printf("                       PNG decoding, scroll easing)\n");
+    printf("                       PNG decoding, the saved-login store, the login\n");
+    printf("                       screen, attachments, scroll easing)\n");
     printf("  --theme NAME         appearance: dark (default), light, system;\n");
     printf("                       also graphite, mono, midnight;\n");
     printf("                       `--theme list` prints them\n");
@@ -258,6 +270,7 @@ int main(int argc, char **argv) {
         ok = tf_selftest() && ok;
         ok = gfx_selftest() && ok;
         ok = image_selftest() && ok;
+        ok = profile_selftest() && ok;
 #ifdef CLAYCORD_HEADLESS
         /* Needs a window; only the headless build can conjure one anywhere. */
         ok = ui_selftest() && ok;

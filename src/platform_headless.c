@@ -86,6 +86,11 @@ bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
     return false;
 }
 
+bool platform_drop_active(Platform *p) {
+    (void)p;
+    return false;
+}
+
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
     (void)p;
     if (out && out_sz) out[0] = '\0';

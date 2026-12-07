@@ -41,6 +41,29 @@ void base64_encode(const unsigned char *in, size_t len, char *out) {
     out[o] = '\0';
 }
 
+size_t base64_decode(const char *in, unsigned char *out, size_t out_sz) {
+    size_t o = 0;
+    unsigned int acc = 0;
+    int bits = 0;
+    for (const char *s = in; *s && *s != '='; s++) {
+        int v;
+        if (*s >= 'A' && *s <= 'Z') v = *s - 'A';
+        else if (*s >= 'a' && *s <= 'z') v = *s - 'a' + 26;
+        else if (*s >= '0' && *s <= '9') v = *s - '0' + 52;
+        else if (*s == '+') v = 62;
+        else if (*s == '/') v = 63;
+        else return 0; /* not base64: the caller treats 0 as "failed" */
+        acc = (acc << 6) | (unsigned int)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= out_sz) return 0;
+            out[o++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    return o;
+}
+
 bool base64_is_valid(const char *s) {
     if (!s) return false;
     size_t len = strlen(s);
@@ -377,6 +400,17 @@ bool util_selftest(void) {
     base64_encode((const unsigned char *)"hi", 2, b64);
     if (strcmp(b64, "aGk=") != 0) {
         fprintf(stderr, "util: base64 encode is wrong (%s)\n", b64);
+        ok = false;
+    }
+
+    unsigned char back[8];
+    size_t back_len = base64_decode("aGk=", back, sizeof back);
+    if (back_len != 2 || back[0] != 'h' || back[1] != 'i') {
+        fprintf(stderr, "util: base64 decode is wrong\n");
+        ok = false;
+    }
+    if (base64_decode("not base64!", back, sizeof back) != 0) {
+        fprintf(stderr, "util: base64 decode accepted junk\n");
         ok = false;
     }
 

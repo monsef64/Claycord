@@ -110,6 +110,47 @@ make M32=1      # 32-bit build
 ./claycord --help
 ```
 
+### Signing in
+
+The login screen offers both ways in, and the **Login** button logs in - it
+used to be wired to the same action as the "use a token instead" link, which
+made it flip between the two forms instead of submitting anything. Choose:
+
+* **a token** (`Login with a token`, the default) - pasted into the field;
+* **email and password** - press the link above the button; Discord may then
+  answer with a 2FA ticket, and the 2FA field replaces the password field.
+
+Enter submits, Tab moves between the fields, and nothing blocks: validation
+runs on the network thread, so the window keeps painting while the request is
+in flight. If Discord wants a captcha, the client says so rather than
+pretending the password was wrong.
+
+**A successful login lands on your DMs**, not on the first server - the same
+place the real client opens.
+
+### Saved logins
+
+After a successful login the account is remembered: the display name and the
+token go into `~/.config/claycord/profiles`, and the login screen lists it
+under *Saved profiles* so the next start is one click (and one `x` to forget).
+`CLAYCORD_CONFIG_DIR` moves the store for tests.
+
+The file is `0600`, and every record is sealed with **AES-256-GCM** under a key
+derived from the machine name, the user id, and `CLAYCORD_PROFILE_KEY` if you
+set one. That means:
+
+| Copy the file to another machine | Cannot be decrypted |
+| Copy it to another user account | Cannot be decrypted |
+| `grep` it for your token | Nothing readable |
+| Code running as **you** | Can derive the key - so can your own client |
+
+So it keeps the token off casual eyes and off a stolen disk image, and it is
+not a substitute for protecting your account. Set `CLAYCORD_PROFILE_KEY` to
+something you keep in your head or your keyring if you want a secret that is
+not on the disk at all. Deleting the file simply forgets every saved login;
+`--self-test` round-trips the store in a temporary directory and fails if the
+token is readable on disk.
+
 ### Appearance: light, dark, or the desktop
 
 Pick it in the app: the button at the bottom-left of the sidebar opens the
@@ -295,6 +336,18 @@ screen, which is how the main window is screenshotted without an account:
 CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
 ```
 
+## Resizing
+
+Dragging the window edge must not flash black. Three things keep the picture on
+screen: the window is created with `NorthWestGravity` bit gravity, so the X
+server *moves* the pixels already in the window into the new area instead of
+clearing it; a resize copies the previous framebuffer into the new one (clipped
+to the overlap) rather than starting from zeroed memory; and the idle gate
+forces the next three frames to repaint after a `ConfigureNotify` so the seam
+is covered before the resize stream pauses. The GPU path reallocates the
+texture on the first frame at the new size and still uploads the frame it just
+drew, so it cannot present a stale or undefined buffer.
+
 ## Avatars, icons and scrolling
 
 Discord sends avatars and server icons as *hashes*, not pixels; the images live
@@ -356,7 +409,20 @@ Three ways in, one list out:
 * **Ctrl+V** - if the clipboard holds a path or a `file://` URI instead of text,
   it becomes an attachment instead of being typed into the message.
 
-Files show as chips above the input with their own remove button. Send posts
+Files show as chips above the input with their own remove button. While a drag
+hovers the window it marks the window with a "drop to attach" frame and a
+label - the data only arrives on release, so that is as much preview as XDND
+allows before the drop.
+
+A file that is a picture (PNG, the decoder the client ships with) gets a
+thumbnail in its chip instead of a bare name, and clicking the chip opens the
+full-size preview on a scrim - click anywhere or press Escape to close. Local
+pictures are decoded through `image_load_file()` in `imagecache.c`, cached by
+path, and never touch the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
+attaches files at startup and `CLAYCORD_UI_PREVIEW=1` opens the preview, which
+is how the screenshots and CI cover the two.
+
+Send posts
 them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
 8 MB per file, four files), with `src/net/http.c` writing a length-delimited body
 so binary parts survive. A file that cannot be read is reported and dropped
@@ -376,6 +442,8 @@ rather than failing the whole message.
 | Window/event platform (X11) | `src/platform_x11.c` |
 | Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
+| Saved logins, AES-256-GCM store | `src/profile.c`, `src/profile.h` |
+| Avatars/icons/local picture decode | `src/imagecache.c` |
 | HTTPS client (OpenSSL) | `src/net/http.c` |
 | WebSocket client | `src/net/websocket.c` |
 | cJSON helpers | `src/net/json.c` |
