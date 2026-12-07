@@ -77,6 +77,11 @@ jobs:
             # Upload the build log to a dedicated debug branch via the API so
             # it is readable (a non-tag/non-PR branch does not retrigger this
             # workflow, so there is no run loop).
+            SHA=${{ github.sha }}
+            # Create the debug branch from the current commit (ignore if it
+            # already exists).
+            gh api -X POST "repos/${{ github.repository }}/git/refs" \
+              -f "ref=refs/heads/debug-build-log" -f "sha=$SHA" 2>/dev/null || true
             B64=$(base64 -w0 claycord-build.log)
             gh api -X PUT "repos/${{ github.repository }}/contents/claycord-build.log" \
               -f "message=debug: build log for ${{ matrix.label }}" \
