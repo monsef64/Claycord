@@ -17,14 +17,12 @@ jobs:
   build-linux:
     name: Build (${{ matrix.label }})
     runs-on: ubuntu-latest
-    # contents: read for checkout; issues/pull_request write so a failed
-    # build can post its errors to the PR as a readable comment (raw logs
-    # and artifacts are not fetchable from this environment).
+    # contents: read for checkout; issues: write so a failed build can post
+    # its errors to the PR as a readable comment (raw logs and artifacts are
+    # not fetchable from this environment).
     permissions:
       contents: read
       issues: write
-      pull_request: write
-      gist: write
     defaults:
       run:
         shell: bash
@@ -66,8 +64,6 @@ jobs:
           fi
 
       - name: Build Claycord
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
           make clean
@@ -75,11 +71,22 @@ jobs:
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            # Raw logs are not fetchable from this environment; publish the
-            # build log to a public gist so it is readable via the API.
-            gh gist create --public \
-              --desc "claycord-build-log-${{ matrix.label }}" \
-              claycord-build.log >/tmp/gist_url 2>/tmp/gist_err || true
+            # Raw logs are not fetchable from this environment; post the build
+            # errors to the PR as a comment via the API so they are readable.
+            if [ -n "${{ github.event.pull_request.number }}" ]; then
+              {
+                echo "## Claycord build failed (${{ matrix.label }})"
+                echo '```log'
+                grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -120
+                echo '```'
+              } > /tmp/comment.md
+              python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
+              curl -sS -X POST \
+                "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                -H "Accept: application/vnd.github+json" \
+                --data-binary @/tmp/comment.json || true
+            fi
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
