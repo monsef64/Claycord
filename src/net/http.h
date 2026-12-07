@@ -34,4 +34,9 @@ bool http_request(const char *method, const char *url, const char *body,
 
 void http_response_free(HttpResponse *r);
 
+/* Checks the response-body machinery (header lookup, chunked framing,
+ * Content-Length truncation) against synthetic responses. Run by
+ * `claycord --self-test`; returns false after printing the failing case. */
+bool http_selftest(void);
+
 #endif /* CLAYCORD_HTTP_H */

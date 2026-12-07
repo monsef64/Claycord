@@ -122,6 +122,12 @@ jobs:
           fi
           test -s build/smoke.png || { echo "::error::no screenshot produced"; exit 1; }
 
+      - name: Offline end-to-end test (mock Discord over TLS)
+        run: |
+          set -euo pipefail
+          sh tests/e2e.sh | tee e2e.log
+          grep -q "e2e: ok" e2e.log
+
       - name: Windowed render test (Xvfb)
         run: |
           set -uo pipefail
@@ -188,6 +194,7 @@ jobs:
             build/smoke.png
             build/window.png
             selftest.log
+            e2e.log
             gdb.log
             window.log
             smoke.log

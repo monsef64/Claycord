@@ -18,6 +18,9 @@ void j_copy_str(const cJSON *obj, const char *key, char *out, size_t out_sz);
 /* Like j_get_str but for a nested object: obj.key.sub. */
 const char *j_get_str_path(const cJSON *obj, const char *key, const char *sub);
 
+/* Checks the wrappers against a small document (run by --self-test). */
+bool json_selftest(void);
+
 long j_get_int(const cJSON *obj, const char *key, long def);
 bool j_get_bool(const cJSON *obj, const char *key, bool def);
 

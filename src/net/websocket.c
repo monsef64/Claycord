@@ -68,13 +68,18 @@ WsConnection *ws_connect(const char *wss_url) {
     if (!ssl) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
     SSL_set_tlsext_host_name(ssl, host);
 
-    int fd = -1;
-    BIO_get_fd(bio, &fd);
-
     if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
         fprintf(stderr, "[ws] TLS connect/handshake to %s failed\n", conn);
         BIO_free_all(bio); SSL_CTX_free(ctx);
         return NULL;
+    }
+
+    /* Only now does the socket exist: asking BIO_get_fd() before connecting
+     * leaves fd at -1, and ws_recv_message() then refuses to wait for data
+     * (WS_ERROR) as soon as the buffered handshake bytes are used up. */
+    int fd = -1;
+    if (BIO_get_fd(bio, &fd) <= 0 || fd < 0) {
+        fd = SSL_get_fd(ssl);
     }
 
     /* Generate Sec-WebSocket-Key (16 random bytes, base64). */
@@ -99,18 +104,37 @@ WsConnection *ws_connect(const char *wss_url) {
         return NULL;
     }
 
-    /* Read the handshake response headers. */
+    /* Read the handshake response headers.
+     *
+     * A TLS record can hold the 101 response *and* the first gateway frame
+     * (Discord sends HELLO immediately), so whatever follows the blank line has
+     * to be kept: it is the start of the WebSocket stream, not junk. */
     size_t hcap = 8192, hlen = 0;
-    char *hdr = malloc(hcap);
+    char *hdr = malloc(hcap + 1);
+    if (!hdr) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
     bool done = false;
     while (!done) {
-        if (hlen + 1024 > hcap) { hcap *= 2; char *nh = realloc(hdr, hcap); if(!nh){free(hdr);BIO_free_all(bio);SSL_CTX_free(ctx);return NULL;} hdr = nh; }
+        if (hlen + 1024 + 1 > hcap) {
+            hcap *= 2;
+            char *nh = realloc(hdr, hcap + 1);
+            if (!nh) { free(hdr); BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+            hdr = nh;
+        }
         int r = BIO_read(bio, hdr + hlen, 1024);
         if (r <= 0) { if (BIO_should_retry(bio)) continue; break; }
         hlen += r;
         if (hlen >= 4 && memmem_portable(hdr, hlen, "\r\n\r\n", 4)) done = true;
     }
     hdr[hlen] = '\0';
+
+    const char *hdr_end = (const char *)memmem_portable(hdr, hlen, "\r\n\r\n", 4);
+    size_t handshake_leftover = 0;
+    const char *leftover = NULL;
+    if (hdr_end) {
+        leftover = hdr_end + 4;
+        handshake_leftover = hlen - (size_t)(leftover - hdr);
+        if (handshake_leftover > 65536) handshake_leftover = 65536;
+    }
 
     bool ok = false;
     if (strncasecmp(hdr, "HTTP/1.1 101", 12) == 0 ||
@@ -147,6 +171,14 @@ WsConnection *ws_connect(const char *wss_url) {
     ws->bio = bio;
     ws->fd = fd;
     ws->connected = true;
+
+    /* Seed the stream with anything that arrived together with the 101. */
+    if (handshake_leftover && leftover) {
+        if (ws_ensure_rbuf(ws, handshake_leftover)) {
+            memcpy(ws->rbuf, leftover, handshake_leftover);
+            ws->rbuf_len = handshake_leftover;
+        }
+    }
     return ws;
 }
 
@@ -263,6 +295,91 @@ static int ws_parse_frame(WsConnection *ws, unsigned char **ppayload,
     return 1;
 }
 
+/* RFC 6455 section 1.3: the handshake digest everyone quotes. */
+static bool ws_accept_matches(const char *key, const char *want) {
+    char concat[160];
+    snprintf(concat, sizeof concat, "%s%s", key, WS_GUID);
+    unsigned char dig[20];
+    sha1((const unsigned char *)concat, strlen(concat), dig);
+    char got[64];
+    base64_encode(dig, 20, got);
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "ws: accept for %s is %s, want %s\n", key, got, want);
+        return false;
+    }
+    return true;
+}
+
+bool ws_selftest(void) {
+    bool ok = true;
+
+    /* --- handshake accept ------------------------------------------------ */
+    ok &= ws_accept_matches("dGhlIHNhbXBsZSBub25jZQ==",
+                            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    /* --- frame parser ---------------------------------------------------- */
+    WsConnection ws;
+    memset(&ws, 0, sizeof ws);
+    ws.rbuf_cap = 256;
+    ws.rbuf = malloc(ws.rbuf_cap);
+    if (!ws.rbuf) return false;
+
+    /* Text "Hello", masked with key 37 fa 21 3d (RFC 6455 5.7). */
+    const unsigned char masked_hello[] = {
+        0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
+        'H' ^ 0x37, 'e' ^ 0xfa, 'l' ^ 0x21, 'l' ^ 0x3d, 'o' ^ 0x37
+    };
+    ws.rbuf_len = 0;
+    memcpy(ws.rbuf, masked_hello, 3); /* partial: must ask for more */
+    ws.rbuf_len = 3;
+    unsigned char *payload = NULL;
+    size_t plen = 0;
+    bool fin = false;
+    int opcode = 0;
+    if (ws_parse_frame(&ws, &payload, &plen, &fin, &opcode) != 0) {
+        fprintf(stderr, "ws: parsed a truncated frame\n");
+        ok = false;
+    }
+    free(payload);
+    payload = NULL;
+
+    memcpy(ws.rbuf, masked_hello, sizeof masked_hello);
+    ws.rbuf_len = sizeof masked_hello;
+    if (ws_parse_frame(&ws, &payload, &plen, &fin, &opcode) != 1 ||
+        !fin || opcode != 0x1 || plen != 5 || memcmp(payload, "Hello", 5) != 0) {
+        fprintf(stderr, "ws: masked text frame decoded wrongly\n");
+        ok = false;
+    }
+    free(payload);
+    payload = NULL;
+
+    /* 16-bit length, ping opcode, empty payload. */
+    const unsigned char ping16[] = { 0x89, 0x7E, 0x00, 0x03, 'p', 'i', 'n' };
+    memcpy(ws.rbuf, ping16, sizeof ping16);
+    ws.rbuf_len = sizeof ping16;
+    if (ws_parse_frame(&ws, &payload, &plen, &fin, &opcode) != 1 ||
+        opcode != 0x9 || plen != 3 || memcmp(payload, "pin", 3) != 0) {
+        fprintf(stderr, "ws: ping frame decoded wrongly\n");
+        ok = false;
+    }
+    free(payload);
+    payload = NULL;
+
+    /* Close frame with no payload. */
+    const unsigned char close_frame[] = { 0x88, 0x00 };
+    memcpy(ws.rbuf, close_frame, sizeof close_frame);
+    ws.rbuf_len = sizeof close_frame;
+    if (ws_parse_frame(&ws, &payload, &plen, &fin, &opcode) != 1 || opcode != 0x8) {
+        fprintf(stderr, "ws: close frame decoded wrongly\n");
+        ok = false;
+    }
+    free(payload);
+
+    free(ws.rbuf);
+    if (ok) printf("ws self-test: ok (accept digest, masked/short/long frames)\n");
+    return ok;
+}
+
 WsStatus ws_recv_message(WsConnection *ws, char **out, int timeout_ms) {
     if (!ws || !ws->connected) return WS_ERROR;
     *out = NULL;
@@ -277,6 +394,29 @@ WsStatus ws_recv_message(WsConnection *ws, char **out, int timeout_ms) {
         if (r == 0) {
             /* Need more bytes: wait for them with a timeout. */
             if (ws->fd < 0) return WS_ERROR;
+
+            /* select() watches the socket, but decrypted bytes may already be
+             * buffered inside the SSL object; waiting there would stall until
+             * the timeout even though a frame is ready. */
+            if (ws->ssl && SSL_pending((SSL *)ws->ssl) > 0) {
+                unsigned char *tmp = malloc(16384);
+                if (!tmp) return WS_ERROR;
+                int n = BIO_read((BIO *)ws->bio, tmp, 16384);
+                if (n <= 0) {
+                    free(tmp);
+                    if (n < 0 && BIO_should_retry((BIO *)ws->bio)) continue;
+                    return WS_CLOSED;
+                }
+                bool grown = ws_ensure_rbuf(ws, ws->rbuf_len + (size_t)n);
+                if (grown) {
+                    memcpy(ws->rbuf + ws->rbuf_len, tmp, (size_t)n);
+                    ws->rbuf_len += (size_t)n;
+                }
+                free(tmp);
+                if (!grown) return WS_ERROR;
+                continue;
+            }
+
             fd_set set;
             FD_ZERO(&set);
             FD_SET(ws->fd, &set);

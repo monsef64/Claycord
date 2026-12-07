@@ -52,4 +52,9 @@ const void *memmem_portable(const void *hay, size_t hlen,
  * returns pointer into hay or NULL. */
 const char *strcasestr_portable(const char *hay, const char *needle);
 
+/* Exercises memmem_portable/strcasestr_portable/base64. Returns false (after
+ * printing the failing case) if any of them misbehaves. Run by
+ * `claycord --self-test`. */
+bool util_selftest(void);
+
 #endif /* CLAYCORD_UTIL_H */

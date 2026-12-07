@@ -52,4 +52,8 @@ bool ws_send_pong(WsConnection *ws, const unsigned char *payload, size_t len);
  */
 WsStatus ws_recv_message(WsConnection *ws, char **out, int timeout_ms);
 
+/* Checks the handshake digest and the frame parser against RFC 6455 vectors.
+ * Run by `claycord --self-test`. */
+bool ws_selftest(void);
+
 #endif /* CLAYCORD_WEBSOCKET_H */

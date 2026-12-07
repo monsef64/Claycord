@@ -88,7 +88,7 @@ endif
 WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm
 HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm
 
-.PHONY: all headless smoke clean
+.PHONY: all headless smoke e2e clean
 
 all: $(BIN)
 
@@ -109,6 +109,12 @@ smoke: $(BIN_HL)
 	$(BIN_HL) --width 1280 --height 800 --frames 5 --screenshot $(BUILD)/smoke.png
 	@test -s $(BUILD)/smoke.png || { echo "smoke test: no screenshot produced"; exit 1; }
 	@echo "smoke test: wrote $(BUILD)/smoke.png"
+
+# ----------------------------------------------------- offline end-to-end test
+# Runs the real client against a local Discord stand-in (chunked REST + a
+# gateway that sends HELLO with the handshake). Needs python3 and openssl.
+e2e: $(BIN_HL)
+	@sh tests/e2e.sh
 
 # ------------------------------------------------------------------- objects
 $(BUILD)/obj/%.o $(BUILD)/obj-win/%.o: %.c

@@ -10,7 +10,10 @@
 
 /* ---- Version / endpoints ------------------------------------------------ */
 #define CLAYCORD_VERSION "0.2.0"
-#define DISCORD_API_BASE "https://discord.com/api/v10"
+/* Overridable so the test suite can point the client at a mock server;
+ * defaults to Discord's own API. Defined in util.c. */
+const char *claycord_api_base(void);
+#define DISCORD_API_BASE claycord_api_base()
 #define DISCORD_CDN_BASE "https://cdn.discordapp.com"
 #define DISCORD_GATEWAY_PATH "/gateway" /* user-account gateway */
 /* Discord's API answers 403/400 to clients that do not look like a browser, so

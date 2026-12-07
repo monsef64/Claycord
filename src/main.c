@@ -20,6 +20,9 @@
 #include "config.h"
 #include "pixfmt.h"
 #include "discord.h"
+#include "http.h"
+#include "websocket.h"
+#include "json.h"
 #include "nk_app.h"
 #include "state.h"
 #include "stb_image_write.h"  /* implementation lives in stb_impl.c */
@@ -238,7 +241,17 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (self_test) return pixfmt_selftest() ? 0 : 1;
+    if (self_test) {
+        /* Every check runs even when an earlier one fails, so one CI log line
+         * shows all the damage. */
+        bool ok = pixfmt_selftest();
+        ok = util_selftest() && ok;
+        ok = http_selftest() && ok;
+        ok = ws_selftest() && ok;
+        ok = json_selftest() && ok;
+        printf("self-test: %s\n", ok ? "all checks passed" : "FAILURES above");
+        return ok ? 0 : 1;
+    }
 
     if (width < 320) width = 320;
     if (height < 240) height = 240;

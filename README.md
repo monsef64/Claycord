@@ -55,7 +55,8 @@ sudo apt install build-essential libssl-dev libx11-dev
 make            # -> ./claycord                 (X11 window, CPU rasteriser)
 make headless   # -> ./build/claycord-headless  (no window, renders to RAM)
 make smoke      # headless render self-test -> build/smoke.png
-./build/claycord-headless --self-test   # pixel-format checks
+make e2e        # run the client against a local mock Discord (python3 + openssl)
+./build/claycord-headless --self-test   # unit checks: pixel format, HTTP, WS, JSON
 make clean
 make M32=1      # 32-bit build
 ```
@@ -189,6 +190,25 @@ any GPU.
 method, framebuffer, first present), which is how a windowed crash is localised
 on a machine without a debugger.
 
+### Offline end-to-end test
+
+`make e2e` (needs `python3` and `openssl`, no network and no account) starts
+`tests/mock_discord.py` on localhost behind a throwaway certificate and drives
+the real binary against it. The mock behaves like Discord's edge: TLS,
+`Transfer-Encoding: chunked`, no `Content-Length`, and a gateway that sends
+`HELLO` in the same write as the `101` response. The test fails unless the token
+check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
+session screen actually renders content.
+
+Pointing the client at another server is just an environment variable:
+
+```sh
+CLAYCORD_API_BASE=https://localhost:8443/api/v10 CLAYCORD_INSECURE=1 ./claycord
+```
+
+`CLAYCORD_INSECURE=1` disables certificate verification (self-signed test
+certificates only).
+
 `CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
 screen, which is how the main window is screenshotted without an account:
 
@@ -268,10 +288,10 @@ Each job:
 3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
    `libglfw`, `libraylib`), and checks that the software renderer string is
    compiled in.
-4. Runs `--self-test` (the pixel-format maths for 24-bit, 565 and 10:10:10
-   visuals), the headless render self-test, and a windowed `Xvfb` render test
-   that asserts the frame is neither blank nor missing a colour channel, then
-   uploads the PNGs.
+4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
+   JSON helpers), the headless render self-test, the offline end-to-end test
+   against a mock Discord (`tests/e2e.sh`), and a windowed `Xvfb` render test
+   that asserts the frame is neither blank nor missing a colour channel.
 5. Uploads the binary as a release artifact.
 
 To cut a release, push a tag:

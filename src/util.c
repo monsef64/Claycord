@@ -219,27 +219,81 @@ const void *memmem_portable(const void *hay, size_t hlen,
                             const void *needle, size_t nlen) {
     if (!hay || !needle || nlen == 0) return hay ? hay : NULL;
     if (nlen > hlen) return NULL;
+
     const unsigned char *h = (const unsigned char *)hay;
     const unsigned char *n = (const unsigned char *)needle;
-    if (nlen == 1) {
-        for (size_t i = 0; i < hlen; i++)
-            if (h[i] == n[0]) return h + i;
-        return NULL;
-    }
-    /* Rabin-Karp for a fast average case, plain scan as fallback. */
-    const unsigned long base = 256;
-    unsigned long hash_n = 0, hash_win = 0, pow = 1;
-    for (size_t i = 0; i < nlen; i++) {
-        hash_n = hash_n * base + n[i];
-        hash_win = hash_win * base + h[i];
-        pow *= base;
-    }
-    for (size_t i = 0; i + nlen <= hlen; i++) {
-        if (hash_win == hash_n && memcmp(h + i, n, nlen) == 0)
-            return h + i;
-        hash_win = (hash_win - h[i] * pow) * base + h[i + nlen];
+
+    /* Plain scan, deliberately boring: an earlier "fast" rolling-hash version
+     * had the window power one exponent too high, so it never matched and
+     * silently returned NULL for every multi-byte needle. That broke HTTP
+     * response parsing (empty bodies, i.e. every token looked invalid) and the
+     * WebSocket handshake. memchr finds candidate first bytes, so this costs
+     * little even on a large buffer. */
+    size_t left = hlen;
+    const unsigned char *p = h;
+    while (left >= nlen) {
+        const unsigned char *q = memchr(p, n[0], left - nlen + 1);
+        if (!q) return NULL;
+        if (memcmp(q, n, nlen) == 0) return q;
+        left -= (size_t)(q - p) + 1;
+        p = q + 1;
     }
     return NULL;
+}
+
+const char *claycord_api_base(void) {
+    const char *override = getenv("CLAYCORD_API_BASE");
+    return (override && override[0]) ? override : "https://discord.com/api/v10";
+}
+
+bool util_selftest(void) {
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    size_t resp_len = strlen(resp);
+    bool ok = true;
+
+    const char *end = (const char *)memmem_portable(resp, resp_len, "\r\n\r\n", 4);
+    if (!end || (size_t)(end - resp) != resp_len - 5 - 4) {
+        fprintf(stderr, "util: memmem missed the header/body separator\n");
+        ok = false;
+    }
+    if (memmem_portable("abcabcabd", 9, "abd", 3) != (const void *)("abcabcabd" + 6)) {
+        fprintf(stderr, "util: memmem missed a needle at the end\n");
+        ok = false;
+    }
+    if (!memmem_portable("abc", 3, "a", 1)) {
+        fprintf(stderr, "util: memmem missed a one-byte needle\n");
+        ok = false;
+    }
+    if (memmem_portable("abc", 3, "abcd", 4) != NULL) {
+        fprintf(stderr, "util: memmem found a needle longer than the haystack\n");
+        ok = false;
+    }
+    if (memmem_portable("aaaa", 4, "aab", 3) != NULL) {
+        fprintf(stderr, "util: memmem reported a false positive\n");
+        ok = false;
+    }
+    if (!memmem_portable("\r\n\r\nfoo", 7, "\r\n\r\n", 4)) {
+        fprintf(stderr, "util: memmem missed a match at offset 0\n");
+        ok = false;
+    }
+    if (memmem_portable("ab\0cd", 5, "cd", 2) != (const void *)("ab\0cd" + 3)) {
+        fprintf(stderr, "util: memmem stopped at an embedded NUL\n");
+        ok = false;
+    }
+    if (!strcasestr_portable("Transfer-Encoding: CHUNKED", "chunked")) {
+        fprintf(stderr, "util: strcasestr is not case-insensitive\n");
+        ok = false;
+    }
+
+    char b64[16];
+    base64_encode((const unsigned char *)"hi", 2, b64);
+    if (strcmp(b64, "aGk=") != 0) {
+        fprintf(stderr, "util: base64 encode is wrong (%s)\n", b64);
+        ok = false;
+    }
+
+    if (ok) printf("util self-test: ok (memmem, strcasestr, base64)\n");
+    return ok;
 }
 
 const char *strcasestr_portable(const char *hay, const char *needle) {
