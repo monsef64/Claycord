@@ -63,6 +63,14 @@ jobs:
           make clean
           # Linux 32-bit target: build and link with -m32.
           ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Surface the build errors as readable annotations (raw logs are not fetchable).
+            grep -E "error:|undefined reference|cannot find|No such file|collect2:|make: \*" claycord-build.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            tail -30 claycord-build.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
       - name: Upload build log (Linux)
