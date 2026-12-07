@@ -377,17 +377,22 @@ int main(int argc, char **argv) {
             break;
         }
 
-        ui_frame(&app, dt);
+        /* An idle window does not redraw: no layout, no compositing, no
+         * texture upload. Any click, key, wheel notch, model change or
+         * animation wakes it up (and it refreshes twice a second regardless). */
+        if (frames > 0 || ui_need_frame(&app)) {
+            ui_frame(&app, dt);
 
-        g_stage = STAGE_PRESENT;
-        platform_present(&app);
-        g_stage = STAGE_IDLE;
+            g_stage = STAGE_PRESENT;
+            platform_present(&app);
+            g_stage = STAGE_IDLE;
 
-        g_heartbeat++;
-        drawn++;
-        g_frames_drawn = (unsigned)drawn;
+            g_heartbeat++;
+            drawn++;
+            g_frames_drawn = (unsigned)drawn;
+        }
 
-        if (debug_input && ((unsigned)drawn % (unsigned)fps) == 0) {
+        if (debug_input && drawn > 0 && ((unsigned)drawn % (unsigned)fps) == 0) {
             UiInputStats stats;
             ui_input_stats(&stats);
             fprintf(stderr,

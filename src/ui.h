@@ -14,6 +14,11 @@ bool ui_init(Platform *p);
 /* Build, lay out and draw one frame. */
 void ui_frame(Platform *p, float dt);
 
+/* True when this frame has anything new to draw. The loop uses it to leave an
+ * idle window alone instead of re-compositing the same picture sixty times a
+ * second; see the comment in ui.c. */
+bool ui_need_frame(Platform *p);
+
 void ui_shutdown(void);
 
 /* Force a UI scale factor (--scale); 0 = derive it from the window height. */

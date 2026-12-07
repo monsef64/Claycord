@@ -149,6 +149,10 @@ void state_for_each_message(StateMessageFn fn, void *userdata);
 size_t state_guild_count(void);
 size_t state_selected_message_count(void);
 
+/* Bumped by every change to the model. The frame loop compares it to decide
+ * whether the window has anything new to draw. */
+unsigned long state_version(void);
+
 /* Apply one reaction add/remove to a message we already hold: create the
  * entry if this emoji is new, then move its count. Missing messages (an event
  * for a channel we have not loaded) are ignored. */

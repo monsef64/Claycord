@@ -37,6 +37,10 @@ ImageId image_request(const char *url);
  * is not ready (or is not an id this cache handed out). */
 const unsigned char *image_pixels(ImageId id, int *w, int *h);
 
+/* Bumped every time an image finishes decoding, so a frame loop can tell that
+ * something new arrived without comparing every slot. */
+unsigned long image_generation(void);
+
 /* Decode a PNG that is already in memory (used by --self-test, and by the
  * worker internally). Returns a new id, or 0 on failure. */
 ImageId image_load_png(const unsigned char *data, int len);

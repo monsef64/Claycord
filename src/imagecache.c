@@ -42,6 +42,8 @@ typedef struct {
 static ImageEntry g_slots[IMAGE_MAX];
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Bumped when a picture becomes drawable (see image_generation()). */
+static unsigned long g_generation;
 static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_thread;
 static bool            g_thread_live;
@@ -88,6 +90,7 @@ ImageId image_load_png(const unsigned char *data, int len) {
         g_slots[id].state = IMG_READY;
         g_slots[id].last_used = ++g_clock;
         g_slots[id].url[0] = '\0'; /* not reachable by URL any more */
+        g_generation++;
     }
     pthread_mutex_unlock(&g_mu);
 
@@ -208,6 +211,13 @@ void image_shutdown(void) {
     g_thread_live = false;
     g_q_head = g_q_tail = 0;
     pthread_mutex_unlock(&g_mu);
+}
+
+unsigned long image_generation(void) {
+    pthread_mutex_lock(&g_mu);
+    unsigned long v = g_generation;
+    pthread_mutex_unlock(&g_mu);
+    return v;
 }
 
 ImageId image_request(const char *url) {

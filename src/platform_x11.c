@@ -465,6 +465,14 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     return true;
 }
 
+/* Resize whichever present path is in use. */
+static bool fb_resize(Platform *p, X11 *x, int w, int h) {
+#ifdef CLAYCORD_OPENGL
+    if (x->gl_ok) return alloc_framebuffer(p, x, w, h);
+#endif
+    return make_image(p, x, w, h);
+}
+
 /* ---- drag and drop (XDND) ------------------------------------------------
  * A file manager asks the window whether it takes drops (the XdndAware
  * property), sends XdndPosition while the pointer is over it and XdndDrop when
@@ -867,14 +875,6 @@ static bool gl_present(Platform *p, X11 *x) {
     return true;
 }
 #endif /* CLAYCORD_OPENGL */
-
-/* Resize whichever present path is in use. */
-static bool fb_resize(Platform *p, X11 *x, int w, int h) {
-#ifdef CLAYCORD_OPENGL
-    if (x->gl_ok) return alloc_framebuffer(p, x, w, h);
-#endif
-    return make_image(p, x, w, h);
-}
 
 void platform_present(Platform *p) {
     X11 *x = p->impl;

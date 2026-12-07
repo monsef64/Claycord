@@ -1759,6 +1759,49 @@ static void draw_images(void) {
     }
 }
 
+/* Does this frame have anything to show?
+ *
+ * Drawing is not free: the layout runs, every glyph is composited and the frame
+ * goes across to the GPU. A chat window that is sitting still does none of
+ * that, so the loop asks first. Anything that can change the picture is
+ * covered: input, a palette fade, a scroll that is still easing, a picture that
+ * just arrived, any change to the model, and - as a floor - a redraw twice a
+ * second so the text caret blinks and nothing can stay stale for long. */
+bool ui_need_frame(Platform *p) {
+    static unsigned long last_state, last_images;
+    static float last_x = -1.0f, last_y = -1.0f;
+    static int last_down;
+    static unsigned long frames_since_draw;
+
+    bool first = (last_state == 0 && last_images == 0 && frames_since_draw == 0);
+    bool input = p->mouse_pressed || p->mouse_released || p->mouse_down != last_down ||
+                 p->mouse_x != last_x || p->mouse_y != last_y || p->wheel != 0.0f ||
+                 p->text_len > 0 || p->resized || p->quit;
+    for (int k = 0; k < PK_MAX && !input; k++)
+        if (p->key_pressed[k]) input = true;
+
+    last_x = p->mouse_x;
+    last_y = p->mouse_y;
+    last_down = p->mouse_down;
+
+    bool animating = theme_transition_active();
+    for (int i = 0; i < g_scroll_count; i++)
+        if (g_scroll[i].value != g_scroll[i].target) animating = true;
+
+    unsigned long st = state_version();
+    unsigned long im = image_generation();
+    bool changed = st != last_state || im != last_images;
+    last_state = st;
+    last_images = im;
+
+    frames_since_draw++;
+    if (first || input || animating || changed || frames_since_draw >= 30) {
+        frames_since_draw = 0;
+        return true;
+    }
+    return false;
+}
+
 void ui_frame(Platform *p, float dt) {
     g_pl = p;
     g_time += dt;

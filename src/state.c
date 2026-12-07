@@ -17,6 +17,10 @@ AppState g_app;
 
 static pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Bumped by every mutation. The frame loop uses it to tell "nothing changed"
+ * from "something did", which is what lets an idle window stop redrawing. */
+static unsigned long g_version;
+
 void state_lock(void)   { pthread_mutex_lock(&g_state_mutex); }
 void state_unlock(void) { pthread_mutex_unlock(&g_state_mutex); }
 
@@ -177,6 +181,7 @@ void state_add_message(const char *channel_id, const Message *m) {
     }
     ml->items[ml->count++] = *m;
     g_app.auto_scroll = true;
+    g_version++;
     state_unlock();
 }
 
@@ -203,6 +208,7 @@ void state_update_reaction(const char *channel_id, const char *message_id,
                 if (r->count < 0) r->count = 0;
                 if (me && delta > 0) r->me = true;
                 if (me && delta < 0) r->me = false;
+                g_version++;
                 state_unlock();
                 return;
             }
@@ -217,6 +223,7 @@ void state_update_reaction(const char *channel_id, const char *message_id,
         str_cpy(r->emoji_id, sizeof r->emoji_id, id);
         r->count = delta;
         r->me = me;
+        g_version++;
         state_unlock();
         return;
     }
@@ -254,6 +261,13 @@ void state_for_each_message(StateMessageFn fn, void *userdata) {
             fn(&c->messages.items[i], userdata);
     }
     state_unlock();
+}
+
+unsigned long state_version(void) {
+    state_lock();
+    unsigned long v = g_version;
+    state_unlock();
+    return v;
 }
 
 size_t state_guild_count(void) {
@@ -359,6 +373,7 @@ void state_select_guild(int index) {
         g_app.selected_guild = index;
         g_app.selected_channel = 0;
         g_app.auto_scroll = true;
+        g_version++;
     }
     state_unlock();
 }
@@ -369,6 +384,7 @@ void state_select_channel(int index) {
     if (g && index >= 0 && (size_t)index < g->channels.count) {
         g_app.selected_channel = index;
         g_app.auto_scroll = true;
+        g_version++;
     }
     state_unlock();
 }
