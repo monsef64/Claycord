@@ -55,8 +55,13 @@ static char g_password_input[256] = {0};
 static char g_mfa_input[32] = {0};
 static char g_composer[CONTENT_MAX] = {0};
 
-/* Edge-detected key presses this frame (set on SDL_KEYDOWN, cleared per frame). */
-static bool g_keys_pressed[SDL_SCANCODE_COUNT];
+/* Edge-detected key presses this frame (set on SDL_KEYDOWN, cleared per frame).
+ * SDL2 scancodes are 0..0xFF; there is no public SDL_SCANCODE_COUNT constant. */
+#define CLAYCORD_MAX_SCANCODE 256
+static bool g_keys_pressed[CLAYCORD_MAX_SCANCODE];
+
+/* Latest mouse-wheel delta (set from SDL_MOUSEWHEEL events, consumed per frame). */
+static Sint32 g_mouse_wheel_y = 0;
 
 /* Queued text-input characters from SDL_TEXTINPUT events. */
 static char g_text_queue[8192];
@@ -414,7 +419,7 @@ static void build_main_ui(void) {
 
 /* ---- input helpers ------------------------------------------------------ */
 static bool key_pressed(SDL_Scancode sc) {
-    return sc < SDL_SCANCODE_COUNT && g_keys_pressed[sc];
+    return sc >= 0 && sc < CLAYCORD_MAX_SCANCODE && g_keys_pressed[sc];
 }
 
 /* ---- click + text handling ---------------------------------------------- */
@@ -577,8 +582,11 @@ bool ui_frame(void) {
                 ui_push_text(ev.text.text);
                 break;
             case SDL_KEYDOWN:
-                if (ev.key.scancode < SDL_SCANCODE_COUNT)
-                    g_keys_pressed[ev.key.scancode] = true;
+                if (ev.key.keysym.scancode >= 0 && ev.key.keysym.scancode < CLAYCORD_MAX_SCANCODE)
+                    g_keys_pressed[ev.key.keysym.scancode] = true;
+                break;
+            case SDL_MOUSEWHEEL:
+                g_mouse_wheel_y = ev.wheel.y;
                 break;
             default:
                 break;
@@ -594,15 +602,13 @@ bool ui_frame(void) {
     int w = 0, h = 0;
     SDL_GetWindowSize(g_window, &w, &h);
     int mx = 0, my = 0;
-    uint32_t buttons = 0;
-    SDL_GetMouseState(&mx, &my, &buttons);
-    int wheel_x = 0, wheel_y = 0;
-    SDL_GetMouseWheel(&wheel_x, &wheel_y);
+    Uint32 buttons = SDL_GetMouseState(&mx, &my);
 
     Clay_SetLayoutDimensions((Clay_Dimensions){(float)w, (float)h});
     Clay_SetPointerState((Clay_Vector2){(float)mx, (float)my},
                          (buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0);
-    Clay_UpdateScrollContainers(true, (Clay_Vector2){0, (float)wheel_y}, dt);
+    Clay_UpdateScrollContainers(true, (Clay_Vector2){0, (float)g_mouse_wheel_y}, dt);
+    g_mouse_wheel_y = 0;
 
     g_pending_click = 0;
 
