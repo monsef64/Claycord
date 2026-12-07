@@ -32,22 +32,29 @@ endif
 # SDL2 dependencies (windowing, 2D render, TrueType text).
 #
 # SDL_PREFIX is optional; when set it is prepended to PKG_CONFIG_PATH so
-# pkg-config can find SDL2 installed outside the default location (used by CI
-# when a non-system SDL2 is installed).
+# pkg-config can find SDL2 installed outside the default location.
 #
-# Only sdl2 is resolved via pkg-config: libsdl2-dev always ships sdl2.pc, so
-# this reliably provides the -I/-L flags and transitive X11 deps. SDL2_ttf is
-# linked directly (-lSDL2_ttf) because its dev package does not always ship a
-# pkg-config .pc file — depending on a combined "sdl2 sdl2_ttf" query would
-# fail all-or-nothing and link no SDL libraries at all. SDL_ttf.h lives in the
-# same SDL2 include directory as SDL.h, so the sdl2 cflags cover it too.
+# sdl2 is resolved via pkg-config when available (it supplies the include
+# paths and transitive X11 deps). SDL2_ttf is always linked directly
+# (-lSDL2_ttf): its dev package does not always ship a pkg-config .pc file,
+# and a combined "sdl2 sdl2_ttf" query fails all-or-nothing, linking no SDL
+# libraries at all. If sdl2.pc is unavailable (pkg-config missing or the
+# package does not ship it), fall back to hardcoded flags for a standard
+# system install.
 ifneq ($(SDL_PREFIX),)
   export PKG_CONFIG_PATH := $(SDL_PREFIX)/lib/pkgconfig:$(PKG_CONFIG_PATH)
 endif
-SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
-SDL_LIBS   := $(shell pkg-config --libs   sdl2 2>/dev/null)
-CPPFLAGS   += $(SDL_CFLAGS)
-LDLIBS     += $(SDL_LIBS) -lSDL2_ttf
+SDL_PKG_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL_PKG_LIBS   := $(shell pkg-config --libs   sdl2 2>/dev/null)
+ifeq ($(strip $(SDL_PKG_LIBS)),)
+  SDL_CFLAGS := -I/usr/include/SDL2
+  SDL_LIBS   := -lSDL2 -lSDL2_ttf
+else
+  SDL_CFLAGS := $(SDL_PKG_CFLAGS)
+  SDL_LIBS   := $(SDL_PKG_LIBS) -lSDL2_ttf
+endif
+CPPFLAGS += $(SDL_CFLAGS)
+LDLIBS   += $(SDL_LIBS)
 
 CPPFLAGS += -Ivendor -Ivendor/cjson -Isrc -Isrc/net
 LDLIBS   += -lssl -lcrypto -lpthread -lm

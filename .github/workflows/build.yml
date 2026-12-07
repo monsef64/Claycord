@@ -66,9 +66,9 @@ jobs:
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             # Surface the build errors as readable annotations (raw logs are not fetchable).
-            grep -E "error:|undefined reference|cannot find|No such file|collect2:|make: \*" claycord-build.log \
-              | while IFS= read -r line; do echo "::error::$line"; done
-            tail -30 claycord-build.log | while IFS= read -r line; do echo "::error::$line"; done
+            grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*" claycord-build.log \
+              | sed 's/^/::error::/'
+            tail -30 claycord-build.log | sed 's/^/::error::/'
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
