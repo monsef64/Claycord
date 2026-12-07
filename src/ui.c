@@ -33,10 +33,46 @@
 #define ACT_SEND            11
 
 #define C(...) (__VA_ARGS__)
+
+/* ---- per-frame string pool ----------------------------------------------
+ * Clay keeps the pointers it is given and only reads them when the render
+ * commands are consumed (ClayRaylib_Render(), after every build_*() function
+ * has returned). A Clay_String built straight from a temporary buffer - a
+ * masked password, a formatted timestamp, a stack copy of a channel name -
+ * would therefore dangle and render as garbage or not at all. CSTR() copies
+ * runtime text into this pool, which is reset once per frame.
+ */
+static char   g_frame_strings[512 * 1024];
+static size_t g_frame_strings_used;
+
+static void frame_strings_reset(void) { g_frame_strings_used = 0; }
+
+static Clay_String frame_string(const char *s) {
+    Clay_String out = CLAY_STRING("");
+    if (!s) return out;
+
+    size_t len = strlen(s);
+    if (g_frame_strings_used + len + 1 > sizeof(g_frame_strings)) {
+        /* Pathological frame (huge message list): fall back to the caller's
+         * buffer instead of dropping the text. */
+        out.chars = s;
+        out.length = (int32_t)len;
+        out.isStaticallyAllocated = false;
+        return out;
+    }
+
+    char *dst = g_frame_strings + g_frame_strings_used;
+    memcpy(dst, s, len + 1);
+    g_frame_strings_used += len + 1;
+
+    out.chars = dst;
+    out.length = (int32_t)len;
+    out.isStaticallyAllocated = false;
+    return out;
+}
+
 /* Build a Clay_String from a NUL-terminated runtime buffer. */
-#define CSTR(s) ((Clay_String){ .chars = (const char *)(s), \
-                                .length = (int32_t)strlen(s), \
-                                .isStaticallyAllocated = false })
+#define CSTR(s) frame_string(s)
 
 /* ---- module state -------------------------------------------------------- */
 Font g_fonts[2];
@@ -516,6 +552,7 @@ static void handle_text_input(void) {
 
 /* ---- frame --------------------------------------------------------------- */
 void ui_frame(float dt) {
+    frame_strings_reset();
     if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
 
     int w = GetScreenWidth(), h = GetScreenHeight();
