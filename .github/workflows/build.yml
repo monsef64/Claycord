@@ -97,7 +97,7 @@ jobs:
   release:
     name: Release
     needs: [build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-ci')
     runs-on: ubuntu-latest
     permissions:
       contents: write
