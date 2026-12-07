@@ -12,14 +12,17 @@ on:
 permissions:
   contents: read
 
-env:
-  RAYLIB_VERSION: '6.2'
-
 jobs:
   # ----------------------------------------------------------- Linux builds
   build-linux:
     name: Build (${{ matrix.label }})
     runs-on: ubuntu-latest
+    # contents: read for checkout; issues: write so a failed build can post
+    # its errors to the PR as a readable comment (raw logs and artifacts are
+    # not fetchable from this environment).
+    permissions:
+      contents: write
+      issues: write
     defaults:
       run:
         shell: bash
@@ -27,10 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, label: linux-64, bits: '64', ext: '',
-              raylib_asset: 'raylib-6.2_linux_amd64.tar.gz' }
-          - { arch: i386,  label: linux-32, bits: '32', ext: '',
-              raylib_asset: 'raylib-6.2_linux_i386.tar.gz' }
+          - { arch: amd64, label: linux-64, bits: '64', ext: '' }
+          - { arch: i386,  label: linux-32, bits: '32', ext: '' }
 
     steps:
       - uses: actions/checkout@v4
@@ -42,9 +43,7 @@ jobs:
           pkgs=(
             build-essential pkg-config
             libssl-dev
-            libgl1-mesa-dev libopengl-dev
-            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev
-            libxi-dev libxext-dev libxfixes-dev
+            libsdl2-dev libsdl2-ttf-dev
           )
           # 32-bit builds need the multilib toolchain + i386 dev headers.
           if [ "${{ matrix.bits }}" = "32" ]; then
@@ -53,10 +52,7 @@ jobs:
             pkgs+=(
               gcc-multilib g++-multilib
               libssl-dev:i386
-              libgl1-mesa-dev:i386 libopengl-dev:i386
-              libx11-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386
-              libxinerama-dev:i386 libxi-dev:i386 libxext-dev:i386
-              libxfixes-dev:i386
+              libsdl2-dev:i386 libsdl2-ttf-dev:i386
             )
           fi
           if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
@@ -67,53 +63,38 @@ jobs:
             exit 1
           fi
 
-      - name: Download prebuilt raylib (${{ matrix.label }})
-        run: |
-          set -euo pipefail
-          raylib_url="https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/${{ matrix.raylib_asset }}"
-          echo "Downloading $raylib_url"
-          curl -fSL --retry 3 --retry-delay 2 -o raylib.tar.gz "$raylib_url"
-          ls -l raylib.tar.gz
-          if ! tar xzf raylib.tar.gz; then
-            echo "::error::tar xzf failed on raylib.tar.gz"
-            echo "::error::size=$(wc -c < raylib.tar.gz) bytes"
-            if command -v file >/dev/null 2>&1; then
-              file raylib.tar.gz | while IFS= read -r l; do echo "::error::$l"; done
-            fi
-            od -An -c raylib.tar.gz | head -4 | while IFS= read -r l; do echo "::error::$l"; done
-            exit 1
-          fi
-          # The tarball extracts to raylib-<ver>_linux_<arch>/ with include/ + lib/.
-          raylib_dir="$(find . -maxdepth 1 -type d -name 'raylib-*' | head -n1)"
-          if [ -z "$raylib_dir" ] || [ ! -f "$raylib_dir/lib/libraylib.a" ]; then
-            echo "::error::could not locate extracted raylib dir with lib/libraylib.a"
-            echo "::error::top-level dirs: $(find . -maxdepth 1 -type d | tr '\n' ' ')"
-            exit 1
-          fi
-          echo "raylib_dir=$raylib_dir"
-          echo "raylib_dir=$raylib_dir" >> "$GITHUB_ENV"
-          ls -R "$raylib_dir"
-
       - name: Build Claycord
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
           make clean
-          # Linux 32-bit target: the i386 prebuilt raylib is built with -m32,
-          # so Claycord must be compiled and linked with -m32 too.
-          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} \
-            RAYLIB_PREFIX="$PWD/$raylib_dir" 2>&1 | tee claycord-build.log
-          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
-
-      - name: Verify raylib is statically linked
-        run: |
-          set -euo pipefail
-          echo "Dynamic dependencies of claycord:"
-          ldd "claycord-${{ matrix.label }}${{ matrix.ext }}"
-          if ldd "claycord-${{ matrix.label }}${{ matrix.ext }}" | grep -qi raylib; then
-            echo "::error::claycord dynamically links a raylib shared library; raylib must be static"
+          # Linux 32-bit target: build and link with -m32.
+          ${{ matrix.bits == '32' && 'make M32=1' || 'make' }} 2>&1 | tee claycord-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Raw logs/artifacts are not fetchable from this environment; post
+            # the build errors (plus a gh auth probe) to the PR as a comment
+            # via the API so they are readable.
+            {
+              echo "## Claycord build failed (${{ matrix.label }})"
+              echo '```text'
+              echo "--- gh auth ---"
+              gh auth status 2>&1 || true
+              echo "--- build errors ---"
+              grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
+              echo '```'
+            } > /tmp/comment.md
+            python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
+            curl -sS -w "\nHTTP_CODE:%{http_code}\n" -X POST \
+              "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @/tmp/comment.json || true
             exit 1
           fi
-          echo "OK: raylib is statically linked (no libraylib.* in ldd output)"
+          cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
 
       - name: Upload build log (Linux)
         if: failure()

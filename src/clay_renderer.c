@@ -1,10 +1,15 @@
 /*
- * clay_renderer.c - Clay -> raylib render command implementation.
+ * clay_renderer.c - Clay -> SDL2 render command implementation.
  *
- * Adapted from Clay's official raylib renderer, trimmed to the command types a
- * Discord-style UI needs: rectangles (rounded), borders (rounded), text,
- * images and scissor regions. The unhandled-command branch is a no-op rather
- * than a hard exit so the client keeps running if Clay adds new commands.
+ * Interprets Clay's render commands and draws them to an SDL2 2D renderer:
+ *   - RECTANGLE  : solid (optionally rounded) filled rectangle
+ *   - BORDER     : colored border inset into the bounding box (rounded corners)
+ *   - TEXT       : TrueType text via SDL2_ttf (RGBA, alpha-blended)
+ *   - SCISSOR_*  : SDL_RenderSetClipRect regions for clipping
+ *   - IMAGE / CUSTOM / OVERLAY_COLOR : not used by the UI, ignored
+ *
+ * Fonts are opened on demand at the size Clay requests and cached by size,
+ * since SDL2_ttf cannot resize a font after creation.
  */
 #include "clay_renderer.h"
 
@@ -12,153 +17,232 @@
 #include <string.h>
 #include <math.h>
 
-#define CLAY_RECTANGLE_TO_RAYLIB_RECTANGLE(rectangle)                          \
-    (Rectangle) { .x = rectangle.x, .y = rectangle.y, .width = rectangle.width, \
-                  .height = rectangle.height }
-#define CLAY_COLOR_TO_RAYLIB_COLOR(color)                                     \
-    (Color) { .r = (unsigned char)roundf(color.r), .g = (unsigned char)roundf(color.g), \
-              .b = (unsigned char)roundf(color.b), .a = (unsigned char)roundf(color.a) }
+/* ---- renderer + font state ---------------------------------------------- */
+static SDL_Renderer *g_renderer = NULL;
+static const char  *g_font_path = NULL;
 
-static char g_text_buf[8192]; /* reused scratch buffer for text rendering */
+#define MAX_FONT_CACHE 24
+typedef struct { uint16_t size; TTF_Font *font; } FontCacheEntry;
+static FontCacheEntry g_font_cache[MAX_FONT_CACHE];
+static int g_font_cache_count = 0;
 
-Clay_Dimensions ClayRaylib_MeasureText(Clay_StringSlice text,
-                                       Clay_TextElementConfig *config,
-                                       void *userData) {
+void ClaySDL_SetRenderer(SDL_Renderer *renderer) { g_renderer = renderer; }
+
+void ClaySDL_Init(const char *fontPath) {
+    g_font_path = fontPath;
+}
+
+/* Return (and lazily open) the TTF_Font for a given pixel size. */
+static TTF_Font *font_for_size(uint16_t fontSize) {
+    if (!g_font_path) return NULL;
+    for (int i = 0; i < g_font_cache_count; ++i) {
+        if (g_font_cache[i].size == fontSize) return g_font_cache[i].font;
+    }
+    if (g_font_cache_count >= MAX_FONT_CACHE) return NULL;
+    TTF_Font *f = TTF_OpenFont(g_font_path, (int)fontSize);
+    if (!f) return NULL;
+    g_font_cache[g_font_cache_count].size = fontSize;
+    g_font_cache[g_font_cache_count].font = f;
+    ++g_font_cache_count;
+    return f;
+}
+
+/* ---- color + geometry helpers ------------------------------------------- */
+static SDL_Color clay_to_sdl(Clay_Color c) {
+    SDL_Color out;
+    out.r = (uint8_t)fminf(fmaxf(c.r, 0.0f), 255.0f);
+    out.g = (uint8_t)fminf(fmaxf(c.g, 0.0f), 255.0f);
+    out.b = (uint8_t)fminf(fmaxf(c.b, 0.0f), 255.0f);
+    out.a = (uint8_t)fminf(fmaxf(c.a, 0.0f), 255.0f);
+    return out;
+}
+
+static void set_draw_color(SDL_Color c) {
+    SDL_SetRenderDrawColor(g_renderer, c.r, c.g, c.b, c.a);
+}
+
+/* Filled circle (midpoint algorithm) drawn as points. */
+static void fill_circle(int cx, int cy, int rad, SDL_Color c) {
+    if (rad <= 0) return;
+    set_draw_color(c);
+    int r = rad, x = 0, y = r, d = 3 - 2 * r;
+    while (x <= y) {
+        for (int dx = -x; dx <= x; ++dx) {
+            SDL_RenderDrawPoint(g_renderer, cx + dx, cy + y);
+            SDL_RenderDrawPoint(g_renderer, cx + dx, cy - y);
+        }
+        for (int dx = -y; dx <= y; ++dx) {
+            SDL_RenderDrawPoint(g_renderer, cx + dx, cy + x);
+            SDL_RenderDrawPoint(g_renderer, cx + dx, cy - x);
+        }
+        if (d < 0) d += 4 * x + 6;
+        else { d += 4 * (x - y) + 10; --y; }
+        ++x;
+    }
+}
+
+/* Filled rectangle with rounded corners. */
+static void fill_rounded_rect(int x, int y, int w, int h, int rad, SDL_Color c) {
+    if (w <= 0 || h <= 0) return;
+    if (rad <= 0) {
+        set_draw_color(c);
+        SDL_RenderFillRect(g_renderer, &(SDL_Rect){x, y, w, h});
+        return;
+    }
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    if (rad < 0) rad = 0;
+    set_draw_color(c);
+    /* Body: horizontal band + vertical band (avoids double-drawing the
+     * corner squares, which the corner circles cover). */
+    SDL_RenderFillRect(g_renderer, &(SDL_Rect){x, y + rad, w, h - 2 * rad});
+    SDL_RenderFillRect(g_renderer, &(SDL_Rect){x + rad, y, w - 2 * rad, h});
+    fill_circle(x + rad, y + rad, rad, c);
+    fill_circle(x + w - rad, y + rad, rad, c);
+    fill_circle(x + rad, y + h - rad, rad, c);
+    fill_circle(x + w - rad, y + h - rad, rad, c);
+}
+
+/* Border: four inset side rectangles + rounded corner caps. */
+static void draw_border(int x, int y, int w, int h,
+                        Clay_BorderRenderData *b, SDL_Color c) {
+    float tl = b->cornerRadius.topLeft, tr = b->cornerRadius.topRight;
+    float bl = b->cornerRadius.bottomLeft, br = b->cornerRadius.bottomRight;
+    int tl_i = (int)tl, tr_i = (int)tr, bl_i = (int)bl, br_i = (int)br;
+    set_draw_color(c);
+
+    uint16_t lw = b->width.left, rw = b->width.right;
+    uint16_t tw = b->width.top, bw = b->width.bottom;
+
+    if (lw) SDL_RenderFillRect(g_renderer, &(SDL_Rect){x, y + tl_i, lw, h - tl_i - bl_i});
+    if (rw) SDL_RenderFillRect(g_renderer, &(SDL_Rect){x + w - rw, y + tr_i, rw, h - tr_i - br_i});
+    if (tw) SDL_RenderFillRect(g_renderer, &(SDL_Rect){x + tl_i, y, w - tl_i - tr_i, tw});
+    if (bw) SDL_RenderFillRect(g_renderer, &(SDL_Rect){x + bl_i, y + h - bw, w - bl_i - br_i, bw});
+
+    if (tl_i > 0) fill_circle(x + tl_i, y + tl_i, tl_i, c);
+    if (tr_i > 0) fill_circle(x + w - tr_i, y + tr_i, tr_i, c);
+    if (bl_i > 0) fill_circle(x + bl_i, y + h - bl_i, bl_i, c);
+    if (br_i > 0) fill_circle(x + w - br_i, y + h - br_i, br_i, c);
+}
+
+/* ---- text measurement --------------------------------------------------- */
+Clay_Dimensions ClaySDL_MeasureText(Clay_StringSlice text,
+                                    Clay_TextElementConfig *config,
+                                    void *userData) {
+    (void)userData;
     Clay_Dimensions size = {0, 0};
-    Font *fonts = (Font *)userData;
-    Font font = fonts[config->fontId];
-    if (!font.glyphs) font = GetFontDefault();
+    TTF_Font *font = font_for_size(config->fontSize);
+    if (!font || text.length <= 0) {
+        size.width = (float)config->fontSize * 0.5f * (text.length ? text.length : 1);
+        size.height = (float)config->fontSize;
+        return size;
+    }
 
-    float scale = config->fontSize / (float)font.baseSize;
     float maxWidth = 0.0f, lineWidth = 0.0f;
     int lines = 1;
-    for (int i = 0; i < text.length; ++i) {
+    for (int32_t i = 0; i < text.length; ++i) {
         if (text.chars[i] == '\n') {
             if (lineWidth > maxWidth) maxWidth = lineWidth;
             lineWidth = 0;
-            lines++;
+            ++lines;
             continue;
         }
-        int idx = text.chars[i] - 32;
-        if (idx < 0 || idx >= font.glyphCount) {
-            lineWidth += config->fontSize * 0.5f; /* unknown glyph approximation */
-            continue;
-        }
-        if (font.glyphs[idx].advanceX != 0) lineWidth += font.glyphs[idx].advanceX;
-        else lineWidth += (font.recs[idx].width + font.glyphs[idx].offsetX);
+        char tmp[2] = { text.chars[i], '\0' };
+        lineWidth += (float)TTF_GetStringWidth(font, tmp);
     }
     if (lineWidth > maxWidth) maxWidth = lineWidth;
 
-    size.width = maxWidth * scale + (float)(text.length ? config->letterSpacing : 0);
-    size.height = (float)lines * config->fontSize;
+    size.width = maxWidth;
+    size.height = (float)lines * (float)TTF_FontHeight(font);
     return size;
 }
 
-void ClayRaylib_Render(Clay_RenderCommandArray renderCommands, Font *fonts) {
+/* ---- text rendering ---------------------------------------------------- */
+static void render_text(const Clay_TextRenderData *t, Clay_BoundingBox bb) {
+    if (!g_renderer) return;
+    TTF_Font *font = font_for_size(t->fontSize);
+    if (!font || t->stringContents.length <= 0) return;
+
+    /* Copy to a NUL-terminated buffer (Clay strings are not guaranteed to be). */
+    int need = (int)t->stringContents.length + 1;
+    if (need > 8192) need = 8192;
+    char *buf = (char *)malloc((size_t)need);
+    if (!buf) return;
+    memcpy(buf, t->stringContents.chars, (size_t)t->stringContents.length);
+    buf[t->stringContents.length] = '\0';
+
+    SDL_Color color = clay_to_sdl(t->textColor);
+
+    /* Render line by line so multi-line text stacks correctly. */
+    char *line = buf;
+    int yy = (int)roundf(bb.y);
+    int lineHeight = TTF_FontHeight(font);
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        SDL_Surface *surf = TTF_RenderUTF8_Blended(font, line, color);
+        if (surf) {
+            SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+            if (tex) {
+                SDL_Rect r = { (int)roundf(bb.x), yy, surf->w, surf->h };
+                SDL_RenderTexture(g_renderer, tex, &r, NULL);
+                SDL_DestroyTexture(tex);
+            }
+            SDL_FreeSurface(surf);
+        }
+        if (!nl) break;
+        line = nl + 1;
+        yy += lineHeight;
+    }
+    free(buf);
+}
+
+/* ---- main render loop over commands -------------------------------------- */
+void ClaySDL_Render(Clay_RenderCommandArray renderCommands) {
+    if (!g_renderer) return;
     for (int32_t j = 0; j < renderCommands.length; ++j) {
         Clay_RenderCommand *cmd = Clay_RenderCommandArray_Get(&renderCommands, j);
-        Clay_BoundingBox bb = {cmd->boundingBox.x, cmd->boundingBox.y,
-                               cmd->boundingBox.width, cmd->boundingBox.height};
-        switch (cmd->commandType) {
-            case CLAY_RENDER_COMMAND_TYPE_TEXT: {
-                Clay_TextRenderData *t = &cmd->renderData.text;
-                Font font = fonts[t->fontId];
-                if (!font.glyphs) font = GetFontDefault();
+        Clay_BoundingBox bb = cmd->boundingBox;
+        int x = (int)roundf(bb.x), y = (int)roundf(bb.y);
+        int w = (int)roundf(bb.width), h = (int)roundf(bb.height);
 
-                int need = t->stringContents.length + 1;
-                if (need > (int)sizeof(g_text_buf)) need = (int)sizeof(g_text_buf);
-                memcpy(g_text_buf, t->stringContents.chars,
-                       (size_t)t->stringContents.length);
-                g_text_buf[t->stringContents.length] = '\0';
-                DrawTextEx(font, g_text_buf,
-                           (Vector2){bb.x, bb.y}, (float)t->fontSize,
-                           (float)t->letterSpacing,
-                           CLAY_COLOR_TO_RAYLIB_COLOR(t->textColor));
+        switch (cmd->commandType) {
+            case CLAY_RENDER_COMMAND_TYPE_TEXT:
+                render_text(&cmd->renderData.text, bb);
                 break;
-            }
-            case CLAY_RENDER_COMMAND_TYPE_IMAGE: {
-                Texture2D img = *(Texture2D *)cmd->renderData.image.imageData;
-                Clay_Color tint = cmd->renderData.image.backgroundColor;
-                if (tint.r == 0 && tint.g == 0 && tint.b == 0 && tint.a == 0)
-                    tint = (Clay_Color){255, 255, 255, 255};
-                DrawTexturePro(img, (Rectangle){0, 0, (float)img.width, (float)img.height},
-                               (Rectangle){bb.x, bb.y, bb.width, bb.height},
-                               (Vector2){0, 0}, 0.0f,
-                               CLAY_COLOR_TO_RAYLIB_COLOR(tint));
-                break;
-            }
-            case CLAY_RENDER_COMMAND_TYPE_SCISSOR_START: {
-                BeginScissorMode((int)roundf(bb.x), (int)roundf(bb.y),
-                                (int)roundf(bb.width), (int)roundf(bb.height));
-                break;
-            }
-            case CLAY_RENDER_COMMAND_TYPE_SCISSOR_END: {
-                EndScissorMode();
-                break;
-            }
+
             case CLAY_RENDER_COMMAND_TYPE_RECTANGLE: {
                 Clay_RectangleRenderData *r = &cmd->renderData.rectangle;
-                if (r->cornerRadius.topLeft > 0) {
-                    float radius = (r->cornerRadius.topLeft * 2.0f) /
-                        (float)((bb.width > bb.height) ? bb.height : bb.width);
-                    DrawRectangleRounded(
-                        (Rectangle){bb.x, bb.y, bb.width, bb.height}, radius, 8,
-                        CLAY_COLOR_TO_RAYLIB_COLOR(r->backgroundColor));
-                } else {
-                    DrawRectangle((int)bb.x, (int)bb.y, (int)bb.width, (int)bb.height,
-                                 CLAY_COLOR_TO_RAYLIB_COLOR(r->backgroundColor));
-                }
+                int rad = (int)roundf(r->cornerRadius.topLeft);
+                fill_rounded_rect(x, y, w, h, rad, clay_to_sdl(r->backgroundColor));
                 break;
             }
-            case CLAY_RENDER_COMMAND_TYPE_BORDER: {
-                Clay_BorderRenderData *b = &cmd->renderData.border;
-                Color c = CLAY_COLOR_TO_RAYLIB_COLOR(b->color);
-                if (b->width.left > 0)
-                    DrawRectangleV((Vector2){bb.x, bb.y + b->cornerRadius.topLeft},
-                                   (Vector2){b->width.left,
-                                    bb.height - b->cornerRadius.topLeft - b->cornerRadius.bottomLeft}, c);
-                if (b->width.right > 0)
-                    DrawRectangleV((Vector2){bb.x + bb.width - b->width.right,
-                                             bb.y + b->cornerRadius.topRight},
-                                   (Vector2){b->width.right,
-                                    bb.height - b->cornerRadius.topRight - b->cornerRadius.bottomRight}, c);
-                if (b->width.top > 0)
-                    DrawRectangleV((Vector2){bb.x + b->cornerRadius.topLeft, bb.y},
-                                   (Vector2){bb.width - b->cornerRadius.topLeft - b->cornerRadius.topRight,
-                                    (int)b->width.top}, c);
-                if (b->width.bottom > 0)
-                    DrawRectangleV((Vector2){bb.x + b->cornerRadius.bottomLeft,
-                                             bb.y + bb.height - b->width.bottom},
-                                   (Vector2){bb.width - b->cornerRadius.bottomLeft - b->cornerRadius.bottomRight,
-                                    (int)b->width.bottom}, c);
-                if (b->cornerRadius.topLeft > 0)
-                    DrawRing((Vector2){roundf(bb.x + b->cornerRadius.topLeft),
-                                      roundf(bb.y + b->cornerRadius.topLeft)},
-                             roundf(b->cornerRadius.topLeft - b->width.top),
-                             b->cornerRadius.topLeft, 180, 270, 10, c);
-                if (b->cornerRadius.topRight > 0)
-                    DrawRing((Vector2){roundf(bb.x + bb.width - b->cornerRadius.topRight),
-                                      roundf(bb.y + b->cornerRadius.topRight)},
-                             roundf(b->cornerRadius.topRight - b->width.top),
-                             b->cornerRadius.topRight, 270, 360, 10, c);
-                if (b->cornerRadius.bottomLeft > 0)
-                    DrawRing((Vector2){roundf(bb.x + b->cornerRadius.bottomLeft),
-                                      roundf(bb.y + bb.height - b->cornerRadius.bottomLeft)},
-                             roundf(b->cornerRadius.bottomLeft - b->width.bottom),
-                             b->cornerRadius.bottomLeft, 90, 180, 10, c);
-                if (b->cornerRadius.bottomRight > 0)
-                    DrawRing((Vector2){roundf(bb.x + bb.width - b->cornerRadius.bottomRight),
-                                      roundf(bb.y + bb.height - b->cornerRadius.bottomRight)},
-                             roundf(b->cornerRadius.bottomRight - b->width.bottom),
-                             b->cornerRadius.bottomRight, 0.1f, 90, 10, c);
+
+            case CLAY_RENDER_COMMAND_TYPE_BORDER:
+                draw_border(x, y, w, h, &cmd->renderData.border,
+                            clay_to_sdl(cmd->renderData.border.color));
                 break;
-            }
+
+            case CLAY_RENDER_COMMAND_TYPE_SCISSOR_START:
+                SDL_RenderSetClipRect(g_renderer, &(SDL_Rect){x, y, w, h});
+                break;
+
+            case CLAY_RENDER_COMMAND_TYPE_SCISSOR_END:
+                SDL_RenderSetClipRect(g_renderer, NULL);
+                break;
+
+            case CLAY_RENDER_COMMAND_TYPE_IMAGE:
             case CLAY_RENDER_COMMAND_TYPE_CUSTOM:
             case CLAY_RENDER_COMMAND_TYPE_OVERLAY_COLOR_START:
             case CLAY_RENDER_COMMAND_TYPE_OVERLAY_COLOR_END:
+            case CLAY_RENDER_COMMAND_TYPE_NONE:
             default:
-                /* Unknown / unused command: ignore. */
+                /* Not used by the UI; ignore. */
                 break;
         }
     }
+}
+
+void ClaySDL_Present(void) {
+    if (g_renderer) SDL_RenderPresent(g_renderer);
 }

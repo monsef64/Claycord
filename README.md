@@ -2,20 +2,20 @@
 
 A **native Discord client written in pure C**, with a modern UI built on the
 [Clay](https://github.com/nicbarker/clay) immediate-mode UI library and rendered
-with **raylib** (software renderer supported).
+with **SDL2** (software renderer).
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
 - **Modern UI** via Clay (guild rail, channel list, chat view, composer).
-- **raylib renderer** with a `--software` mode for headless / software-only GL.
+- **SDL2 renderer** using the software 2D renderer — no GPU / OpenGL needed.
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
 
 ## Requirements
 
 - A C11 compiler (`gcc` or `clang`)
-- **raylib** development package (`libraylib-dev` on Debian/Ubuntu)
+- **SDL2** + **SDL2_ttf** development packages (`libsdl2-dev libsdl2-ttf-dev` on Debian/Ubuntu)
 - **OpenSSL** development headers (`libssl-dev`)
-- pthreads (ships with libc on most systems)
+- pkg-config, pthreads (ships with libc on most systems)
 
 Clay and cJSON are vendored under `vendor/`, so no extra downloads are needed.
 
@@ -23,7 +23,6 @@ Clay and cJSON are vendored under `vendor/`, so no extra downloads are needed.
 
 ```sh
 make            # builds ./claycord
-make software   # same binary; run it with --software for the software renderer
 make clean
 ```
 
@@ -32,7 +31,6 @@ make clean
 ```sh
 ./claycord                                   # GUI login screen
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
-./claycord --software                        # force the software renderer
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --help
 ```
@@ -41,10 +39,10 @@ make clean
 
 | Area | File |
 | --- | --- |
-| Entry point, window + render loop | `src/main.c` |
-| UI (Clay layout + input) | `src/ui.c` |
+| Entry point, SDL2 window + render loop | `src/main.c` |
+| UI (Clay layout + SDL2 input) | `src/ui.c` |
 | Clay single-TU implementation | `src/clay_impl.c` |
-| Clay → raylib renderer | `src/clay_renderer.c` |
+| Clay → SDL2 renderer | `src/clay_renderer.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
 | HTTPS client (OpenSSL) | `src/net/http.c` |
 | WebSocket client | `src/net/websocket.c` |
@@ -52,9 +50,11 @@ make clean
 | Login + gateway + REST | `src/net/discord.c` |
 | base64 / sha1 / url utils | `src/util.c` |
 
-The UI thread draws with Clay every frame; a background thread owns all network
-I/O (REST + gateway WebSocket) and pushes results into the shared `AppState`
-under a mutex.
+Clay computes the layout and emits render commands (rectangles, borders, text,
+scissor regions); `src/clay_renderer.c` interprets them with SDL2's 2D renderer
+and SDL2_ttf. The UI thread draws with Clay every frame; a background thread
+owns all network I/O (REST + gateway WebSocket) and pushes results into the
+shared `AppState` under a mutex.
 
 ### Supported flows
 
@@ -74,17 +74,16 @@ and produces a GitHub Release on version tags (`v*`):
 
 | Target | Runner | Renderer |
 | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | raylib (static) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | raylib (static) |
+| Linux 64-bit | `ubuntu-latest` | SDL2 (system) |
+| Linux 32-bit | `ubuntu-latest` (multilib) | SDL2 (system) |
 
 Each job:
 
-1. Downloads the official **prebuilt static raylib** release tarball for the
-   matching architecture (`raylib-<ver>_linux_amd64.tar.gz` /
-   `raylib-<ver>_linux_i386.tar.gz`) — no raylib source build needed. The
-   prebuilt lib ships with bundled GLFW (X11 backend) compiled in.
-2. Builds Claycord against it via `make RAYLIB_PREFIX=<raylib dir>`, then
-   uploads the binary as a release artifact.
+1. Installs the **system SDL2 + SDL2_ttf** development packages (plus the
+   i386 multilib variants for the 32-bit target) via apt — no library
+   download or source build needed.
+2. Builds Claycord with `make` (`make M32=1` for 32-bit), resolved through
+   pkg-config, then uploads the binary as a release artifact.
 3. On a `v*` tag push, a final job gathers both binaries and attaches them to
    a GitHub Release.
 

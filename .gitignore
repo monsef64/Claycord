@@ -4,9 +4,7 @@ claycord
 claycord-*
 claycord-*.exe
 
-# Local build dirs (raylib cloned during CI / manual builds)
-raylib/
-raylib-install/
+# Local build dirs
 build/
 
 # Editor / OS
