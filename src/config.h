@@ -26,9 +26,20 @@
 #define MAX_GUILDS        256
 #define MAX_CHANNELS      512
 #define MAX_MESSAGES      1024 /* per channel */
+#define MAX_RENDERED_MESSAGES 200 /* newest messages laid out per frame */
 #define TOKEN_MAX         256
 #define CONTENT_MAX       4000
 #define USERNAME_MAX      256
+
+/* ---- UI scale ------------------------------------------------------------ */
+/* The layout is authored against a ~620px-tall window; claycord scales text,
+ * padding and fixed sizes up on taller windows so the UI stays readable
+ * instead of shrinking into the corner on a 1080p display. */
+#define UI_SCALE_MIN      1.0f
+#define UI_SCALE_MAX      2.0f
+#define UI_SCALE_BASE_H   620.0f
+#define UI_FONT_MIN_PX    8
+#define UI_FONT_MAX_PX    96
 
 /* ---- Theme (Discord "dark" palette, 0-255) ------------------------------ */
 /* Each is a (Clay_Color) compound literal so it can be used anywhere. */

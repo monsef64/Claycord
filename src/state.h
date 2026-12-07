@@ -2,8 +2,14 @@
  * state.h - the shared, thread-safe application model.
  *
  * The network thread (gateway + REST) writes to this state; the UI thread
- * reads from it. All mutation goes through the locked helpers below, and the
- * UI takes the lock while it copies out whatever it needs to draw a frame.
+ * reads from it. Every accessor below takes the model mutex internally and
+ * never hands out a pointer into the growable arrays: the network thread can
+ * realloc() those arrays at any moment, so a pointer that escaped the lock
+ * (the old state_find_guild()/state_add_channel() style) could dangle and the
+ * UI would read or write freed memory - which shows up as a corrupt model
+ * (e.g. a bogus guild count) and therefore as a frozen, endlessly laying out
+ * window. Collections are exposed through for_each callbacks instead: the
+ * callback runs with the mutex held and the arrays pinned.
  */
 #ifndef CLAYCORD_STATE_H
 #define CLAYCORD_STATE_H
@@ -26,7 +32,6 @@ typedef struct {
     Message *items;
     size_t count;
     size_t cap;
-    char loaded_for[32]; /* channel id whose history we have already fetched */
 } MessageList;
 
 typedef struct {
@@ -85,16 +90,52 @@ void state_lock(void);
 void state_unlock(void);
 void state_clear(void); /* wipe guilds/channels/messages (logout) */
 
-Guild   *state_find_guild(const char *id);
-Channel *state_find_channel(const char *channel_id);
+/* ---- writers (network thread) ------------------------------------------- */
+/* Add-or-get by id; the returned pointer must not be kept across another
+ * state_* call. Prefer state_add_channel()/state_add_message(), which take ids
+ * and do the lookup themselves under the same lock acquisition. */
+Guild *state_add_guild(const char *id, const char *name, bool is_dm);
+Channel *state_add_channel(const char *guild_id, const char *id,
+                           const char *name, int type, const char *topic);
+void state_add_message(const char *channel_id, const Message *m);
 
-/* These add-or-get and are safe to call from the network thread. */
-Guild   *state_add_guild(const char *id, const char *name, bool is_dm);
-Channel *state_add_channel(Guild *g, const char *id, const char *name,
-                           int type, const char *topic);
-void     state_add_message(const char *channel_id, const Message *m);
+/* ---- readers (UI thread) ------------------------------------------------ */
+/* Callbacks are invoked with the model mutex held; they must not call any
+ * other state_* function (that would deadlock). */
+typedef void (*StateGuildFn)(const Guild *g, size_t index, void *userdata);
+typedef void (*StateChannelFn)(const Channel *c, size_t index, void *userdata);
+typedef void (*StateMessageFn)(const Message *m, void *userdata);
 
-/* Copy the currently selected channel id into `out` (or "" if none). */
+void state_for_each_guild(StateGuildFn fn, void *userdata);
+
+/* Channels of the currently selected guild. */
+void state_for_each_channel(StateChannelFn fn, void *userdata);
+
+/* Messages of the currently selected channel, newest MAX_RENDERED_MESSAGES
+ * entries only (the layout cost of a very long history is not worth paying
+ * every frame). */
+void state_for_each_message(StateMessageFn fn, void *userdata);
+
+size_t state_guild_count(void);
+size_t state_selected_message_count(void);
+size_t state_selected_channel_count(void);
+int    state_selected_guild(void);
+int    state_selected_channel(void);
+
+/* Copy the selected guild / channel text out. Always NUL-terminated. */
+void state_selected_guild_name(char *out, size_t out_sz);
+void state_selected_channel_info(char *name, size_t name_sz,
+                                 char *topic, size_t topic_sz);
+void state_selected_channel_name(char *out, size_t out_sz);
 void state_selected_channel_id(char *out, size_t out_sz);
+
+/* Selection changes (called by the UI on click). */
+void state_select_guild(int index);
+void state_select_channel(int index);
+
+/* The auto-scroll request is consumed by the UI: true at most once per
+ * request. */
+bool state_take_auto_scroll(void);
+void state_request_auto_scroll(void);
 
 #endif /* CLAYCORD_STATE_H */

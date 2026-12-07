@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <pthread.h>
 
 /* raylib 6.2's software backend returns screen captures with the rows in
  * bottom-up order and the red/blue channels swapped, because rlReadScreenPixels()
@@ -85,6 +87,45 @@ static int captured_color_count(const Image *image) {
     return count;
 }
 
+/* ---- responsiveness watchdog ---------------------------------------------
+ * If the UI thread stops producing frames, report it on stderr together with
+ * the phase it is stuck in. A stalled software-rendered window otherwise just
+ * looks "frozen" and there is nothing to go on. */
+enum { STAGE_IDLE = 0, STAGE_UI = 1, STAGE_PRESENT = 2 };
+
+static volatile unsigned g_heartbeat;
+static volatile int      g_stage;
+
+static void *watchdog_thread(void *arg) {
+    (void)arg;
+    static const char *stages[] = { "idle", "inside ui_frame()", "presenting the frame" };
+    unsigned seen = 0;
+    int stalled = 0;
+
+    for (;;) {
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);
+
+        unsigned now = g_heartbeat;
+        if (now != seen) { seen = now; stalled = 0; continue; }
+
+        stalled++;
+        if (stalled == 5 || (stalled % 15) == 0) {
+            int stage = g_stage;
+            if (stage < 0 || stage > STAGE_PRESENT) stage = STAGE_IDLE;
+            fprintf(stderr, "claycord: UI thread stalled for %ds (%s)\n",
+                    stalled, stages[stage]);
+        }
+    }
+    return NULL;
+}
+
+static void start_watchdog(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, watchdog_thread, NULL) == 0)
+        pthread_detach(thread);
+}
+
 static void ClayError(Clay_ErrorData error) {
     /* Clay calls this when a layout error occurs (e.g. arena too small). */
     fprintf(stderr, "[clay] %.*s\n", error.errorText.length, error.errorText.chars);
@@ -96,6 +137,7 @@ static void print_usage(void) {
     printf("Usage: claycord [options]\n\n");
     printf("  --token TOKEN        log in with an access token\n");
     printf("  --width W            window width  (default 1280)\n");
+    printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
@@ -108,6 +150,7 @@ int main(int argc, char **argv) {
     int frames = 0;                 /* 0 = run until the window is closed */
     const char *screenshot = NULL;
     const char *token = NULL;
+    float scale = 0.0f;             /* 0 = derive from the window height */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
@@ -119,6 +162,8 @@ int main(int argc, char **argv) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            scale = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -156,7 +201,15 @@ int main(int argc, char **argv) {
     }
 
     SetTargetFPS(60);
+
+    if (scale > 0.0f) {
+        if (scale < UI_SCALE_MIN) scale = UI_SCALE_MIN;
+        if (scale > UI_SCALE_MAX) scale = UI_SCALE_MAX;
+        ui_set_scale(scale);
+    }
+
     printf("Claycord %s - renderer: %s\n", CLAYCORD_VERSION, renderer_name());
+    start_watchdog();
 
     /* ---- Clay initialisation ---- */
     uint32_t minBytes = Clay_MinMemorySize();
@@ -172,7 +225,7 @@ int main(int argc, char **argv) {
                     (Clay_ErrorHandler){ClayError, 0});
     /* Must come *after* Clay_Initialize(): the measure callback is stored in
      * the context that Clay_Initialize() creates. */
-    Clay_SetMeasureTextFunction(ClayRaylib_MeasureText, g_fonts);
+    Clay_SetMeasureTextFunction(ClayRaylib_MeasureText, ClayRaylib_Fonts());
 
     ui_load_fonts();
     state_init();
@@ -184,12 +237,16 @@ int main(int argc, char **argv) {
 
     int drawn = 0;
     while (!WindowShouldClose()) {
+        g_stage = STAGE_UI;
         BeginDrawing();
         /* Clay always paints the whole window, but clear first so a partially
          * covered frame cannot leave stale pixels behind after a resize. */
         ClearBackground(ClayRaylib_ToColor(COLOR_BG_APP));
         ui_frame(GetFrameTime());
+        g_stage = STAGE_PRESENT;
         EndDrawing();
+        g_stage = STAGE_IDLE;
+        g_heartbeat++;
 
         if (frames > 0 && ++drawn >= frames) break;
     }

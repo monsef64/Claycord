@@ -60,8 +60,22 @@ make M32=1      # 32-bit build
 ./claycord                                   # GUI login screen
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
 ./claycord --width 1440 --height 900         # pick a window size
+./claycord --scale 1.5                       # force the UI scale
 ./claycord --help
 ```
+
+### Text size and sharpness
+
+The layout is authored for a ~620px-tall window and scaled with the window
+height (quarter steps, 1.0x-2.0x), so a 1280x800 window runs at 1.25x and a
+1080p window at 1.75x: text, padding and fixed sizes all grow together instead
+of the text shrinking into the corner. `--scale` overrides the automatic value.
+
+Every text element gets its own glyph atlas rasterised at exactly its pixel
+size (up to 16 sizes), and glyphs are drawn at whole-pixel positions. Text is
+therefore blitted 1:1 out of the atlas instead of being scaled down from a
+single 32px atlas by the CPU rasteriser, which is what made it look small and
+fuzzy.
 
 Testing / scripting options (no user-facing effect on normal use):
 
@@ -99,7 +113,22 @@ proves the rasteriser and the window path work without any GPU.
 The UI thread draws with Clay every frame (`Clay_BeginLayout()` →
 `Clay_EndLayout()` → Clay render commands → raylib draw calls →
 `EndDrawing()`); a background thread owns all network I/O (REST + gateway
-WebSocket) and pushes results into the shared `AppState` under a mutex.
+WebSocket) and pushes results into the shared `AppState` under a mutex. No
+network call ever runs on the UI thread - token *and* email/password login are
+handed to worker threads - so a slow or unreachable Discord can never freeze
+the window. The model is only reachable through `src/state.h`: collections are
+visited with `state_for_each_*()` callbacks that run under the mutex, so no
+pointer into the realloc'able arrays can escape and dangle.
+
+At most `MAX_RENDERED_MESSAGES` (200) messages are laid out per frame, and only
+for the selected channel, which keeps the layout cost flat for long histories.
+
+If the UI thread ever stops producing frames for five seconds, claycord prints
+the phase it is stuck in on stderr, e.g.
+
+```
+claycord: UI thread stalled for 5s (inside ui_frame())
+```
 
 ### Supported flows
 

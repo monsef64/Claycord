@@ -6,12 +6,15 @@
 
 #include <stdbool.h>
 
-/* Log in with a user token. Returns true if the token validated and the
- * background network thread was started. */
+/* Log in with a user token. Returns true when the login was *started*: the
+ * token is validated on the network thread, so the UI never blocks on I/O.
+ * Progress/results appear in g_app.status_text / g_app.error. */
 bool discord_login_token(const char *token);
 
-/* Log in with email + password. If Discord requires 2FA it returns false with
- * g_app.needs_mfa set; call again passing the TOTP code in `mfa_code`. */
+/* Log in with email + password, also asynchronously. Discord may ask for 2FA:
+ * g_app.needs_mfa becomes true (watch it from the UI), then call again with the
+ * TOTP code in `mfa_code`. Returns false only when the request could not be
+ * handed to a worker thread. */
 bool discord_login_credentials(const char *email, const char *password,
                               const char *mfa_code);
 

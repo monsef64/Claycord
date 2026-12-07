@@ -7,10 +7,17 @@
 #include "raylib.h"
 #include "clay.h"
 
-/* Loaded fonts, indexed by Clay fontId (we only use index 0). */
-extern Font g_fonts[2];
-
+/* Load the fonts the UI needs (call once, after InitWindow()). */
 void ui_load_fonts(void);
+
+/* Force a UI scale factor (e.g. from --scale); 0 = derive it from the window
+ * height each frame. */
+void ui_set_scale(float scale);
+
+/* Current UI scale (text/padding multiplier). */
+float ui_scale(void);
+
+/* Build and render one frame. */
 void ui_frame(float dt);
 
 #endif /* CLAYCORD_UI_H */
