@@ -326,6 +326,40 @@ narrower than the sum of its isolated letters. The demo line
 (`CLAYCORD_DEMO=1`) mixes Arabic, Latin and a number so CI can render the case
 where bidi and shaping have to agree, and keeps the PNG as an artifact.
 
+Screenshots are hard to assert on, so `--text-probe STRING` prints the same
+stage outputs as numbers:
+
+```
+$ ./claycord --text-probe "مرحبا Claycord 0.2"
+text-probe: px=16 shaping=on (HarfBuzz + FriBidi)
+text-probe: 18 code points: U+0645 U+0631 ...
+text-probe: base direction RTL
+text-probe: visual order: U+0043 U+006C ... U+FE8E U+FE92 U+FEA3 U+FEAE U+FEE3
+text-probe: shaped width 142.6 px
+text-probe: isolated width 153.4 px (joined)
+```
+
+CI requires `shaping=on`, `(joined)`, `base direction RTL` and the Latin word
+first in the visual order — i.e. the whole pipeline, not just "it compiled".
+
+The release binary is supposed to run on a machine with no HarfBuzz installed,
+so the 64-bit build links both libraries statically. Ubuntu's
+`libharfbuzz-dev` ships no static archive, so CI builds a minimal one (no
+freetype, glib, icu or cairo — the shaper needs none of them) plus a static
+FriBidi into a prefix under `$RUNNER_TEMP`, and points `PKG_CONFIG_PATH` at it
+before running `make STATIC_HB=1`:
+
+```sh
+meson setup build-hb harfbuzz-10.1.0 --default-library=static --libdir=lib \
+  --prefix=/opt/static-text -Dtests=disabled -Ddocs=disabled \
+  -Dutilities=disabled -Dfreetype=disabled -Dglib=disabled -Dicu=disabled \
+  -Dcairo=disabled -Dgraphite2=disabled && ninja -C build-hb && ninja -C build-hb install
+PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig make STATIC_HB=1
+```
+
+`verify` in CI fails if `ldd claycord-linux-64` mentions `libharfbuzz` or
+`libfribidi` at all, so a silent fallback to the shared library cannot ship.
+
 ## Continuous Integration & Releases
 
 `.github/workflows/build.yml` builds **two** Linux targets on every push / PR

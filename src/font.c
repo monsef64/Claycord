@@ -506,6 +506,13 @@ bool font_probe(const char *s, int px) {
             printf("text-probe: visual order:");
             for (int i = 0; i < n; i++) printf(" U+%04X", (unsigned)visual[i]);
             printf("\n");
+            /* fribidi_log2vis is the legacy call: it reorders *and* applies
+             * FriBidi's own Arabic shaping, which is why the letters above show
+             * up as presentation forms (U+FE70..U+FEFF). What is drawn uses the
+             * original code points from HarfBuzz instead; this line is only
+             * here so a CI step can assert that bidi ordering happened. */
+            printf("text-probe: note: the order above is FriBidi's, "
+                   "HarfBuzz shaped the original letters\n");
         }
     }
 #endif
