@@ -374,6 +374,15 @@ void state_seed_demo(void) {
         { "c1", "ada", "Nice. Scrolling feels smoother too." },
         { "c1", "grace", "The login screen now says why a token was rejected "
                          "instead of calling every failure an invalid token." },
+        /* Arabic, with a Latin word and a number in the middle: the demo needs
+         * a line where the two directions meet, because that is exactly what
+         * the bidi pass and the shaping pass have to get right together. */
+        { "c1", "amal", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xD8\x9F "
+                         "\xD8\x9B\xD9\x85 \xD8\xA3\xD8\xAE\xD8\xA8\xD8\xB1\xD8\xAA "
+                         "Claycord 0.2 \xD9\x88\xD9\x87\xD9\x88 "
+                         "\xD9\x8A\xD8\xB9\xD9\x85\xD9\x84 "
+                         "\xD8\xA8\xD8\xAF\xD9\x88\xD9\x86 "
+                         "\xD8\xA7\xD9\x84\xD8\xB4\xD8\xA8\xD9\x83\xD8\xA9." },
     };
 
     for (size_t i = 0; i < sizeof demo / sizeof demo[0]; i++) {

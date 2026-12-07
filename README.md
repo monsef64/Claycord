@@ -1,31 +1,38 @@
 # Claycord
 
-A **native Discord client written in pure C**, with a modern UI built on the
-[Nuklear](https://github.com/Immediate-Mode-UI/Nuklear) immediate-mode UI library
-and rasterised entirely on the CPU.
+A **native Discord client written in pure C**, laid out with
+[Clay](https://github.com/nicbarker/clay) and rasterised entirely on the CPU.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
-- **Modern UI** via Nuklear (guild rail, channel list, chat view, composer).
-- **Software rendering only** — Nuklear's raw framebuffer backend paints every
-  rectangle, circle, line and glyph into a memory buffer that is blitted to a
-  plain Xlib window with `XPutImage`. No OpenGL, no GPU: the CPU draws it all.
+- **Clay layout** (guild rail, channel list, chat view, composer) with a small
+  renderer of our own on top: rounded rectangles, borders, clips and glyph
+  masks straight into an RGBA buffer that Xlib blits with `XPutImage`.
+- **Software rendering only** — no OpenGL, no GPU, no widget toolkit.
+- **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
+  line is ordered right to left, and Latin words or numbers inside Arabic stay
+  left to right (see [Text](#text-arabic-and-rtl)).
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
-- Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
+- Discord REST + Gateway (WebSocket) for channels, messages and real-time events,
+  including DMs and servers fetched after `READY`.
+- **A release per merge**: every merge to `main` is built, tested and published.
 
 ## Why software rendering?
 
-Nuklear's raw framebuffer backend (`nuklear_rawfb.h`) turns the UI command
-buffer into pixels itself: filled and rounded rectangles, circles, lines,
-scissors and glyph blits, all plain integer/float loops writing into a malloc'd
-array. `src/platform_x11.c` hands that array to the X server with a single
-`XPutImage` per frame. Nothing in the stack needs a GPU, a GL driver, a
-compositor with acceleration, or even a working `/dev/dri` — Claycord runs the
-same way in a VM, over SSH-forwarded X, inside a container and in CI.
+Clay computes the layout and hands back a list of render commands; `src/render.c`
+turns those into primitives from `src/gfx.c`, which fills rounded rectangles,
+draws borders, applies the scissor stack and blits glyph masks with plain
+integer/float loops into a malloc'd RGBA array. `src/platform_x11.c` hands that
+array to the X server with a single `XPutImage` per frame (converting to the
+server's TrueColor layout, including 16-bit 5:6:5 and 30-bit visuals). Nothing
+in the stack needs a GPU, a GL driver, a compositor with acceleration, or even a
+working `/dev/dri` — Claycord runs the same way in a VM, over SSH-forwarded X,
+inside a container and in CI.
 
 There is **no graphics-toolkit dependency at all** — `ldd claycord` shows only
-`libX11`, `libssl`, `libcrypto` and libc. The window, the input method, the
-clipboard and the rasteriser are the only platform-specific parts, and they all
-live in one 400-line file.
+`libX11`, `libssl`, `libcrypto` and libc (the release build also has HarfBuzz
+and FriBidi linked statically). The window, the input method, the clipboard and
+the rasteriser are the only platform-specific parts, and they all live in one
+file.
 
 The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
 X session has one. A palette-mode server cannot show the UI's colours, so
@@ -38,16 +45,24 @@ work.
 - A C11 compiler (`gcc` or `clang`) and `make`
 - **OpenSSL** development headers (`libssl-dev`)
 - **X11** development headers (window + input): `libx11-dev`
+- **HarfBuzz** and **FriBidi** (optional, but needed for Arabic):
+  `libharfbuzz-dev libfribidi-dev`
 
-Nuklear, cJSON, `stb_image_write` and the raw framebuffer backend are vendored
-under `vendor/`, so nothing is downloaded at build time. A TrueType font is
-looked up on the system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or
-`$CLAYCORD_FONT`); without one, Nuklear's built-in bitmap font is used
-(`CLAYCORD_NO_FONT=1` forces that fallback, which is handy for testing).
+Clay, cJSON, `stb_image_write` and `stb_truetype` are vendored under `vendor/`,
+so nothing is downloaded at build time. A TrueType font is looked up on the
+system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or `$CLAYCORD_FONT`);
+without one the text layer refuses to start, because Claycord has no bitmap-font
+fallback any more.
 
 ```sh
-sudo apt install build-essential libssl-dev libx11-dev
+sudo apt install build-essential libssl-dev libx11-dev libharfbuzz-dev libfribidi-dev
 ```
+
+`make` detects HarfBuzz with `pkg-config`. `make HARFBUZZ=0` builds without it
+(text still draws, but Arabic is shown as isolated, unreordered letters and the
+startup line says `Arabic shaping off`), `make HARFBUZZ=1` makes a missing
+library a hard error, and `make STATIC_HB=1` links the two libraries statically
+for a release binary that runs anywhere.
 
 ## Build
 
@@ -192,7 +207,7 @@ now the only backend, so it does nothing.
 ### Headless / CI render check
 
 `make smoke` builds the headless target (a memory framebuffer instead of an X11
-window), renders the login screen with the Nuklear rasteriser and writes
+window), renders a frame with the Clay + software rasteriser and writes
 `build/smoke.png`. CI runs it for both architectures and also runs the windowed
 binary under `Xvfb`, which proves the rasteriser *and* the X11 path work without
 any GPU.
@@ -232,9 +247,12 @@ CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
 | Area | File |
 | --- | --- |
 | Entry point, frame loop, PNG screenshots | `src/main.c` |
-| Nuklear context, fonts, framebuffer | `src/nk_app.c`, `src/nk_app.h` |
-| Nuklear configuration | `src/nk_config.h`, `src/nk_impl.c` |
-| UI (Nuklear widgets, layout, input) | `src/ui.c` |
+| UI: Clay element declarations, input routing | `src/ui.c` |
+| Clay render commands -> primitives | `src/render.c` |
+| Software rasteriser (rects, borders, clips, masks) | `src/gfx.c`, `src/gfx.h` |
+| Text: bidi, shaping, glyph atlas, drawing | `src/font.c`, `src/font.h` |
+| Single-line text editor model | `src/textfield.c`, `src/textfield.h` |
+| Palettes | `src/theme.c` |
 | Window/event platform (X11) | `src/platform_x11.c` |
 | Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
@@ -243,13 +261,14 @@ CLAYCORD_DEMO=1 ./claycord --frames 3 --screenshot build/main.png
 | cJSON helpers | `src/net/json.c` |
 | Login + gateway + REST | `src/net/discord.c` |
 | base64 / sha1 / url utils | `src/util.c` |
-| vendored Nuklear + rawfb backend | `vendor/nuklear/` |
-| PNG writer | `vendor/stb/stb_image_write.h` |
+| Clay layout engine | `vendor/clay.h` (+ `src/clay_impl.c`) |
+| PNG writer, TrueType rasteriser | `vendor/stb/stb_image_write.h`, `stb_truetype.h` |
 
-The UI thread builds one Nuklear window per frame (`nk_begin` → widgets and
-canvas draws → `nk_end`), and `nk_rawfb_render()` turns the resulting command
-buffer into pixels; a background thread owns all network I/O (REST + gateway
-WebSocket) and pushes results into the shared `AppState` under a mutex. No
+The UI thread declares one Clay layout per frame (`Clay_BeginLayout()` →
+elements → `Clay_EndLayout()`), `src/render.c` walks the resulting command list
+and `src/gfx.c` paints it; a background thread owns all network I/O (REST +
+gateway WebSocket) and pushes results into the shared `AppState` under a
+mutex. No
 network call ever runs on the UI thread - token *and* email/password login are
 handed to worker threads - so a slow or unreachable Discord can never freeze
 the window. The model is only reachable through `src/state.h`: collections are
@@ -286,19 +305,41 @@ claycord prints `window teardown is taking too long, exiting anyway` and exits.
 > Discord's user-account gateway requires the appropriate intents (see
 > `src/config.h`). This project is an experiment and is not affiliated with Discord.
 
+## Text: Arabic and RTL
+
+Text goes through three stages in `src/font.c`:
+
+1. **Bidi** — FriBidi orders the characters of a line the way they are read:
+   an Arabic line runs right to left, a Latin word or a number inside it runs
+   left to right, and punctuation stays with the run it belongs to.
+2. **Shaping** — HarfBuzz turns each directional run into glyph ids and
+   advances, so letters join (`مرحبا` is not four isolated shapes), marks
+   position themselves, and ligatures form.
+3. **Raster** — stb_truetype rasterises each glyph once per (size, glyph) into
+   a shared 8-bit atlas; drawing is then tinted blits.
+
+Both libraries are optional at build time. Without them Claycord still draws
+Latin, but it says `Arabic shaping off` at startup and Arabic appears as
+isolated, left-to-right letters — visibly wrong rather than silently wrong.
+`--self-test` checks the difference: the shaped form of a word must be
+narrower than the sum of its isolated letters. The demo line
+(`CLAYCORD_DEMO=1`) mixes Arabic, Latin and a number so CI can render the case
+where bidi and shaping have to agree, and keeps the PNG as an artifact.
+
 ## Continuous Integration & Releases
 
 `.github/workflows/build.yml` builds **two** Linux targets on every push / PR
 and produces a GitHub Release on version tags (`v*`):
 
-| Target | Runner | Renderer |
-| --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | Nuklear raw framebuffer (CPU only) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | Nuklear raw framebuffer (CPU only) |
+| Target | Runner | Renderer | Text |
+| --- | --- | --- | --- |
+| Linux 64-bit | `ubuntu-latest` | Clay + CPU rasteriser | HarfBuzz + FriBidi, linked statically |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + CPU rasteriser | HarfBuzz + FriBidi when the 32-bit packages exist |
 
 Each job:
 
-1. Installs only `libx11-dev` and `libssl-dev` — no GL and no graphics toolkit.
+1. Installs `libx11-dev`, `libssl-dev`, `libharfbuzz-dev`, `libfribidi-dev` and a
+   TrueType font — no GL and no graphics toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
 3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
    `libglfw`, `libraylib`), and checks that the software renderer string is
@@ -309,12 +350,12 @@ Each job:
    that asserts the frame is neither blank nor missing a colour channel.
 5. Uploads the binary as a release artifact.
 
-To cut a release, push a tag:
+### A release per merge
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+Every merge to `main` is published automatically as `v0.2.<run number>` with
+`claycord-linux-64` and `claycord-linux-32` attached, so `main` always has a
+downloadable build and old builds stay available. The 64-bit binary links
+HarfBuzz and FriBidi **statically**, so it runs without installing anything.
 
-The workflow then builds both targets and publishes a release with
-`claycord-linux-64` and `claycord-linux-32`.
+Pushing a tag instead (`git tag v0.2.10 && git push origin v0.2.10`) releases
+that exact tag, which is the way to publish a hand-picked build.

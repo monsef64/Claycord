@@ -1,10 +1,10 @@
 /*
  * main.c - entry point: open a framebuffer, log in, run the frame loop.
  *
- * The rendering stack is Nuklear (widgets, layout, input) over its raw
- * framebuffer backend (software rasteriser) and a plain Xlib window in the
- * windowed build. Every pixel is computed on the CPU and blitted with
- * XPutImage: no OpenGL, no GPU driver, no graphics toolkit.
+ * The rendering stack is Clay (layout) over our own software rasteriser
+ * (src/gfx.c), blitted to a plain Xlib window with XPutImage in the windowed
+ * build. Every pixel is computed on the CPU: no OpenGL, no GPU driver, no
+ * graphics toolkit.
  *
  * The headless build links platform_headless.c instead of platform_x11.c and
  * draws into the same memory buffer, which is what makes `make smoke`, the
@@ -18,16 +18,18 @@
 #include <pthread.h>
 
 #include "config.h"
+#include "font.h"
+#include "gfx.h"
 #include "pixfmt.h"
 #include "discord.h"
 #include "http.h"
 #include "websocket.h"
 #include "json.h"
 #include "textfield.h"
-#include "nk_app.h"
 #include "state.h"
 #include "stb_image_write.h"  /* implementation lives in stb_impl.c */
 #include "util.h"
+#include "platform.h"
 #include "ui.h"
 
 /* ---- responsiveness watchdog ---------------------------------------------
@@ -100,14 +102,17 @@ static void start_exit_guard(void) {
 
 static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-    printf("UI: Nuklear, rasterised in software - CPU only, no GPU\n\n");
+    printf("UI: Clay layout, rasterised in software - CPU only, no GPU\n");
+    printf("Text: stb_truetype%s\n\n",
+           font_shaping_available() ? " + HarfBuzz shaping + FriBidi" : " (no shaping)");
     printf("Usage: claycord [options]\n\n");
     printf("  --token TOKEN        log in with an access token\n");
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
-    printf("  --self-test          check the pixel-format maths and exit\n");
+    printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
+    printf("                       JSON, the text editor, the rasteriser, fonts)\n");
     printf("  --theme NAME         palette: discord (default), graphite, mono,\n");
     printf("                       discord; `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
@@ -117,27 +122,19 @@ static void print_usage(void) {
     printf("  -h, --help           show this help\n");
 }
 
-/* Convert one framebuffer pixel to RGB using the visual's channel layout, so
- * the PNG looks the same on a 16-, 24- or 32-bit X server. */
-static void pixel_rgb(const unsigned char *px, const struct rawfb_pl *pl, unsigned char out[3]) {
-    int bpp = pl->bytesPerPixel > 0 ? pl->bytesPerPixel : 4;
-    unsigned long v = 0;
-    memcpy(&v, px, (size_t)bpp);
-    pixfmt_unpack(pl, v, out);
-}
-
-/* Packed RGB copy of the framebuffer, used for both the PNG and the colour
- * count below. */
+/* The UI renders straight RGBA; the PNG needs RGB. */
 static unsigned char *framebuffer_rgb(const Platform *p) {
     if (!p->pixels || p->width <= 0 || p->height <= 0) return NULL;
     unsigned char *rgb = malloc((size_t)p->width * (size_t)p->height * 3);
     if (!rgb) return NULL;
-
     for (int y = 0; y < p->height; y++) {
         const unsigned char *row = p->pixels + (size_t)y * (size_t)p->pitch;
         unsigned char *dst = rgb + (size_t)y * (size_t)p->width * 3;
-        for (int x = 0; x < p->width; x++, dst += 3)
-            pixel_rgb(row + (size_t)x * (size_t)p->pl.bytesPerPixel, &p->pl, dst);
+        for (int x = 0; x < p->width; x++, dst += 3, row += 4) {
+            dst[0] = row[0];
+            dst[1] = row[1];
+            dst[2] = row[2];
+        }
     }
     return rgb;
 }
@@ -251,6 +248,15 @@ int main(int argc, char **argv) {
         ok = ws_selftest() && ok;
         ok = json_selftest() && ok;
         ok = tf_selftest() && ok;
+        ok = gfx_selftest() && ok;
+        /* Text needs a font; CI installs one, and CLAYCORD_FONT can point at
+         * any TrueType file. Without one the drawing checks are skipped. */
+        if (font_init()) {
+            ok = font_selftest() && ok;
+        } else {
+            fprintf(stderr, "self-test: no font found, text checks skipped "
+                            "(set CLAYCORD_FONT)\n");
+        }
         printf("self-test: %s\n", ok ? "all checks passed" : "FAILURES above");
         return ok ? 0 : 1;
     }
@@ -274,7 +280,7 @@ int main(int argc, char **argv) {
         ui_set_scale(scale);
     }
 
-    NkApp app;
+    Platform app;
     bool headless =
 #ifdef CLAYCORD_HEADLESS
         true;
@@ -282,7 +288,7 @@ int main(int argc, char **argv) {
         false;
 #endif
 
-    if (!nk_app_init(&app, width, height, headless)) {
+    if (!platform_open(&app, width, height, "Claycord")) {
 #ifndef CLAYCORD_HEADLESS
         fprintf(stderr, "claycord: could not open a window "
                         "(is a display/X server available?)\n");
@@ -290,8 +296,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Claycord %s - renderer: Nuklear raw framebuffer (software, CPU only), "
+    printf("Claycord %s - renderer: Clay + software rasteriser (CPU only), "
            "theme: %s\n", CLAYCORD_VERSION, theme_name());
+    printf("claycord: font %s; Arabic shaping %s\n", font_path(),
+           font_shaping_available() ? "on (HarfBuzz + FriBidi)"
+                                    : "off (built without HarfBuzz)");
     if (!headless)
         printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
                "arrow keys move between guilds/channels\n");
@@ -299,7 +308,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     state_init();
-    ui_init(&app);
+    if (!ui_init(&app)) {
+        fprintf(stderr, "claycord: UI initialisation failed (no font?)\n");
+        platform_shutdown(&app);
+        return 1;
+    }
 
     /* CLAYCORD_DEMO=1 seeds sample guilds/messages and marks the app logged in,
      * so the main screen can be rendered (and screenshotted) offline. */
@@ -329,8 +342,7 @@ int main(int argc, char **argv) {
         if (dt > 0.25f) dt = 0.25f;   /* a stall must not jump the UI */
 
         g_stage = STAGE_UI;
-        nk_app_begin(&app);
-        if (app.plat.quit) {
+        if (!platform_poll(&app) || app.quit) {
             g_stage = STAGE_IDLE;
             break;
         }
@@ -338,7 +350,7 @@ int main(int argc, char **argv) {
         ui_frame(&app, dt);
 
         g_stage = STAGE_PRESENT;
-        nk_app_end(&app);
+        platform_present(&app);
         g_stage = STAGE_IDLE;
 
         g_heartbeat++;
@@ -371,18 +383,18 @@ int main(int argc, char **argv) {
     }
 
     if (screenshot) {
-        unsigned char *rgb = framebuffer_rgb(&app.plat);
+        unsigned char *rgb = framebuffer_rgb(&app);
         if (!rgb) {
             fprintf(stderr, "claycord: no framebuffer to save\n");
-        } else if (!stbi_write_png(screenshot, app.plat.width, app.plat.height, 3, rgb,
-                                   app.plat.width * 3)) {
+        } else if (!stbi_write_png(screenshot, app.width, app.height, 3, rgb,
+                                   app.width * 3)) {
             fprintf(stderr, "claycord: could not write '%s'\n", screenshot);
         } else {
             unsigned char maxima[3];
-            int colours = sample_colors(rgb, app.plat.width, app.plat.height, maxima);
+            int colours = sample_colors(rgb, app.width, app.height, maxima);
             printf("Wrote %s (%dx%d), %d distinct colours sampled, "
                    "channel maxima r=%u g=%u b=%u\n",
-                   screenshot, app.plat.width, app.plat.height, colours,
+                   screenshot, app.width, app.height, colours,
                    maxima[0], maxima[1], maxima[2]);
         }
         free(rgb);
@@ -396,7 +408,8 @@ int main(int argc, char **argv) {
 
     g_stage = STAGE_CLOSE;
     start_exit_guard();
-    nk_app_shutdown(&app);
+    ui_shutdown();
+    platform_shutdown(&app);
 
     g_stage = STAGE_IDLE;
     return 0;

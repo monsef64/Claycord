@@ -10,8 +10,6 @@
  */
 #include "pixfmt.h"
 
-#include "nk_config.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -37,10 +35,10 @@ unsigned pixfmt_loss(unsigned long mask) {
     return bits >= 8 ? 0 : 8 - bits;
 }
 
-void pixfmt_pl_from_masks(struct rawfb_pl *pl, unsigned long rmask,
+void pixfmt_pl_from_masks(PixelLayout *pl, unsigned long rmask,
                           unsigned long gmask, unsigned long bmask,
                           unsigned bytes_per_pixel) {
-    pl->bytesPerPixel = (unsigned char)(bytes_per_pixel ? bytes_per_pixel : 4);
+    pl->bytes_per_pixel = (unsigned char)(bytes_per_pixel ? bytes_per_pixel : 4);
     pl->rshift = (unsigned char)pixfmt_shift(rmask);
     pl->gshift = (unsigned char)pixfmt_shift(gmask);
     pl->bshift = (unsigned char)pixfmt_shift(bmask);
@@ -51,12 +49,12 @@ void pixfmt_pl_from_masks(struct rawfb_pl *pl, unsigned long rmask,
     pl->aloss = 8; /* the display ignores alpha; keep it out of the pixel */
 }
 
-void pixfmt_pl_rgb32(struct rawfb_pl *pl) {
+void pixfmt_pl_rgb32(PixelLayout *pl) {
     pixfmt_pl_from_masks(pl, 0xff0000ul, 0x00ff00ul, 0x0000fful, 4);
 }
 
-unsigned long pixfmt_pack(const struct rawfb_pl *pl, unsigned r, unsigned g, unsigned b) {
-    /* Same expression as nk_rawfb's setpixel, so a test failure here is a real
+unsigned long pixfmt_pack(const PixelLayout *pl, unsigned r, unsigned g, unsigned b) {
+    /* Same expression as nk_'s setpixel, so a test failure here is a real
      * disagreement with the rasteriser rather than a second implementation. */
     unsigned long res = 0;
     res |= (unsigned long)(r >> pl->rloss) << pl->rshift;
@@ -65,13 +63,13 @@ unsigned long pixfmt_pack(const struct rawfb_pl *pl, unsigned r, unsigned g, uns
     return res;
 }
 
-void pixfmt_unpack(const struct rawfb_pl *pl, unsigned long pixel, unsigned char out[3]) {
+void pixfmt_unpack(const PixelLayout *pl, unsigned long pixel, unsigned char out[3]) {
     out[0] = (unsigned char)(pl->rloss == 8 ? 0 : ((pixel >> pl->rshift) << pl->rloss) & 0xff);
     out[1] = (unsigned char)(pl->gloss == 8 ? 0 : ((pixel >> pl->gshift) << pl->gloss) & 0xff);
     out[2] = (unsigned char)(pl->bloss == 8 ? 0 : ((pixel >> pl->bshift) << pl->bloss) & 0xff);
 }
 
-static bool check(const char *what, const struct rawfb_pl *pl,
+static bool check(const char *what, const PixelLayout *pl,
                   unsigned r, unsigned g, unsigned b) {
     unsigned char got[3] = { 0, 0, 0 };
     unsigned long px = pixfmt_pack(pl, r, g, b);
@@ -96,7 +94,7 @@ static bool check(const char *what, const struct rawfb_pl *pl,
 }
 
 bool pixfmt_selftest(void) {
-    struct rawfb_pl bgr32, rgb565, rgb101010, palette;
+    PixelLayout bgr32, rgb565, rgb101010, palette;
     bool ok = true;
 
     pixfmt_pl_from_masks(&bgr32, 0xff0000ul, 0x00ff00ul, 0x0000fful, 4);

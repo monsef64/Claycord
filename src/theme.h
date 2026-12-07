@@ -9,9 +9,7 @@
 #ifndef CLAYCORD_THEME_H
 #define CLAYCORD_THEME_H
 
-/* Declared incomplete: only the UI (which includes Nuklear) needs the layout of
- * a colour, but every file may include config.h. */
-struct nk_color;
+#include "gfx.h"
 
 enum ThemeSlot {
     T_BG_APP,
@@ -36,7 +34,7 @@ enum ThemeSlot {
 };
 
 /* Colour of `slot` in the active palette. */
-struct nk_color theme_color(enum ThemeSlot slot);
+Color theme_color(enum ThemeSlot slot);
 
 /* Switch palette. Returns the canonical name, or NULL when `name` is unknown
  * (the active palette is left untouched). */

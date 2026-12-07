@@ -8,8 +8,6 @@
  */
 #include "theme.h"
 
-#include "nk_config.h"
-
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -17,7 +15,7 @@
 typedef struct Palette {
     const char *name;
     const char *description;
-    struct nk_color colors[T_COUNT];
+    Color colors[T_COUNT];
 } Palette;
 
 /* Neutral greys, muted slate accent. */
@@ -127,9 +125,9 @@ static const Palette *const PALETTES[] = {
 
 static const Palette *g_active = &PAL_DISCORD;
 
-struct nk_color theme_color(enum ThemeSlot slot) {
+Color theme_color(enum ThemeSlot slot) {
     if (slot < 0 || slot >= T_COUNT) {
-        struct nk_color none = { 255, 0, 255, 255 };
+        Color none = { 255, 0, 255, 255 };
         return none;
     }
     return g_active->colors[slot];

@@ -1,9 +1,14 @@
-name: Build & Release
+name: Build, Test & Release
 
+# Three ways in:
+#   * every pull request is built, rendered and end-to-end tested;
+#   * every merge to main does the same and then cuts a release (v0.2.<run>),
+#     so `main` always has a downloadable binary;
+#   * pushing a v* tag releases that tag.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
     paths-ignore:
       - '**.md'
   pull_request:
@@ -35,17 +40,19 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get update -qq
-          # Claycord is CPU-only: Nuklear rasterises into a memory buffer that
-          # is blitted with XPutImage, so the only build dependencies are the
-          # X11 headers (window + input) and OpenSSL (HTTPS/WebSocket). No GL or
-          # graphics toolkit package here on purpose.
-          # fonts-dejavu-core: the UI bakes a real TrueType face; without one it
-          # falls back to Nuklear's 8x8 bitmap font, which is fine but not what
-          # the screenshots should show.
+          # Claycord is CPU-only: Clay computes the layout, our own rasteriser
+          # draws it into a memory buffer that is blitted with XPutImage. No GL
+          # or widget toolkit package here on purpose.
+          #   libharfbuzz-dev + libfribidi-dev: text shaping and bidi, which is
+          #   what makes Arabic join and read right to left.
+          #   fonts-dejavu-core: a real TrueType face to rasterise.
           pkgs=(
             build-essential
+            pkg-config
             libssl-dev
             libx11-dev
+            libharfbuzz-dev
+            libfribidi-dev
             fonts-dejavu-core
           )
           if [ "${{ matrix.bits }}" = "32" ]; then
@@ -63,13 +70,31 @@ jobs:
             tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
+          # 32-bit HarfBuzz is not always multiarch-ready; the build falls back
+          # to HARFBUZZ=0 (no shaping) when it is missing, with a warning.
+          if [ "${{ matrix.bits }}" = "32" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libharfbuzz-dev:i386 libfribidi-dev:i386 \
+              || echo "::warning::no 32-bit HarfBuzz packages; that build will skip shaping"
+          fi
+          pkg-config --modversion harfbuzz fribidi || echo "::warning::HarfBuzz/FriBidi not visible to pkg-config"
 
       - name: Build Claycord
         run: |
           set -o pipefail
           make clean
-          # 32-bit target: -m32 must be used for every object.
           MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
+          if pkg-config --exists harfbuzz fribidi; then
+            MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=1"
+            if [ "${{ matrix.bits }}" = "64" ]; then
+              # Release binary: no libharfbuzz.so.0 at run time.
+              MAKE_FLAGS="$MAKE_FLAGS STATIC_HB=1"
+            fi
+          else
+            MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=0"
+            echo "::warning::building without HarfBuzz: Arabic will not be shaped"
+          fi
+          echo "make flags: $MAKE_FLAGS"
           status=0
           make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log || status=$?
           if [ "$status" -eq 0 ]; then
@@ -100,20 +125,26 @@ jobs:
             echo "::error::claycord does not link libX11 - did platform_x11.c get dropped?"
             exit 1
           fi
-          if ! strings claycord | grep -q "Nuklear raw framebuffer"; then
-            echo "::error::binary does not report the Nuklear software renderer"
+          if ! strings claycord | grep -q "Clay + software rasteriser"; then
+            echo "::error::binary does not report the Clay software renderer"
             exit 1
           fi
-          echo "OK: Nuklear software rendering compiled in, no graphics library linkage"
+          if strings claycord | grep -qi "nuklear"; then
+            echo "::error::this binary still mentions Nuklear; the UI is Clay now"
+            exit 1
+          fi
+          echo "OK: Clay + software rasteriser compiled in, no graphics library linkage"
 
       - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |
           set -euo pipefail
           ./build/claycord-headless --self-test | tee selftest.log
           grep -q "pixfmt self-test: ok" selftest.log
+          grep -q "gfx self-test: ok" selftest.log
+          grep -q "font self-test: ok" selftest.log
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
-          grep -q "renderer: Nuklear raw framebuffer" smoke.log
+          grep -q "renderer: Clay + software rasteriser" smoke.log
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' smoke.log)
           echo "distinct colours sampled: ${colours:-0}"
           if [ "${colours:-0}" -lt 4 ]; then
@@ -121,6 +152,27 @@ jobs:
             exit 1
           fi
           test -s build/smoke.png || { echo "::error::no screenshot produced"; exit 1; }
+
+      - name: Arabic shaping (HarfBuzz + FriBidi)
+        if: matrix.bits == '64'
+        run: |
+          set -euo pipefail
+          if ! grep -q "bidi+shaping on" selftest.log; then
+            echo "::error::HarfBuzz/FriBidi were not compiled in - Arabic will not join"
+            exit 1
+          fi
+          # The demo has a line that mixes Arabic, Latin and a number, i.e. the
+          # case where bidi and shaping have to agree. Render it and keep the
+          # PNG as an artifact so the result can be looked at, not just trusted.
+          CLAYCORD_DEMO=1 ./build/claycord-headless --width 1280 --height 800 \
+            --frames 6 --screenshot build/arabic.png | tee arabic.log
+          test -s build/arabic.png || { echo "::error::no Arabic screenshot"; exit 1; }
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' arabic.log)
+          echo "distinct colours sampled (Arabic demo): ${colours:-0}"
+          if [ "${colours:-0}" -lt 8 ]; then
+            echo "::error::the Arabic demo frame is nearly blank"
+            exit 1
+          fi
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
@@ -153,7 +205,7 @@ jobs:
               | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
           fi
-          if ! grep -q "renderer: Nuklear raw framebuffer" window.log; then
+          if ! grep -q "renderer: Clay + software rasteriser" window.log; then
             echo "::error::windowed binary is not using the software rasteriser"
             exit 1
           fi
@@ -193,8 +245,10 @@ jobs:
           path: |
             build/smoke.png
             build/window.png
+            build/arabic.png
             selftest.log
             e2e.log
+            arabic.log
             gdb.log
             window.log
             smoke.log
@@ -208,16 +262,22 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------- Release
+  # Runs on every merge to main (auto-tag v0.2.<run number>) and on any v* tag.
   release:
     name: Release
     needs: [build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && needs.build-linux.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -227,18 +287,47 @@ jobs:
       - name: Collect release assets
         run: |
           set -e
-          mkdir -p release
+          mkdir -p assets
           for d in release/claycord-linux-*; do
-            [ -d "$d" ] && cp "$d"/* release/ 2>/dev/null || true
+            [ -d "$d" ] && cp "$d"/* assets/ 2>/dev/null || true
           done
-          ls -la release/
+          chmod +x assets/claycord-linux-* || true
+          ls -la assets/
+
+      - name: Work out the version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            # One release per merge: the run number only ever goes up.
+            tag="v0.2.${GITHUB_RUN_NUMBER}"
+            name="Claycord ${tag}"
+            body="Automatic release for merge ${GITHUB_SHA:0:7} on main."
+          else
+            tag="${GITHUB_REF_NAME}"
+            name="Claycord ${tag}"
+            body="Release ${tag}."
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "body=${body}" >> "$GITHUB_OUTPUT"
+          echo "releasing ${tag}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.name }}
+          body: |
+            ${{ steps.ver.outputs.body }}
+
+            Built from `${{ github.sha }}` with Clay layout, the CPU rasteriser
+            and HarfBuzz + FriBidi text shaping (Arabic joins and reads right to
+            left). The 64-bit binary links HarfBuzz and FriBidi statically, so it
+            runs without extra packages.
           files: |
-            release/claycord-linux-64
-            release/claycord-linux-32
+            assets/claycord-linux-64
+            assets/claycord-linux-32
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

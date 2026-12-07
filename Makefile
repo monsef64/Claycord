@@ -4,15 +4,17 @@
 # ---------
 # Claycord runs exclusively on the CPU:
 #
-#   * Nuklear (vendored, vendor/nuklear) provides the widgets, the layout and
-#     the input handling;
-#   * Nuklear's raw framebuffer backend (nuklear_rawfb.h) rasterises the
-#     command buffer - rounded rectangles, circles, lines, glyph blitting -
-#     into a plain pixel array;
-#   * platform_x11.c blits that array to a plain Xlib window with XPutImage.
+#   * Clay (vendored, vendor/clay.h) computes the layout and emits a render
+#     command list;
+#   * src/render.c turns that list into primitives from src/gfx.c, which
+#     rasterises rounded rectangles, borders, clips and glyph masks into a
+#     plain RGBA buffer;
+#   * src/font.c owns the text: stb_truetype rasterises glyphs into a shared
+#     atlas, and - when available - FriBidi orders and HarfBuzz shapes them,
+#     so Arabic joins and reads right to left;
+#   * platform_x11.c blits that buffer to a plain Xlib window with XPutImage.
 #
-# Everything is software: no OpenGL, no GPU driver and no graphics toolkit are
-# involved at any point.
+# No OpenGL, no GPU driver, no widget toolkit.
 #
 # Requirements
 # ------------
@@ -20,11 +22,15 @@
 #   - OpenSSL development headers   e.g. sudo apt install libssl-dev
 #   - X11 development headers       e.g. sudo apt install libx11-dev
 #     (not needed for the headless target)
+#   - HarfBuzz + FriBidi (optional, but required for Arabic):
+#                                   e.g. sudo apt install libharfbuzz-dev libfribidi-dev
 #
 # Build
 # -----
 #   make              -> ./claycord                 (windowed, X11)
 #   make headless     -> ./build/claycord-headless  (no window, renders to RAM)
+#   make HARFBUZZ=0   -> force a build without text shaping
+#   make STATIC_HB=1  -> link HarfBuzz/FriBidi statically (release binaries)
 #   make smoke        -> headless render self-test, writes build/smoke.png
 #   make clean
 
@@ -37,25 +43,53 @@ BUILD    ?= build
 CFLAGS   ?= -std=c11 -O2 -g -Wall -Wextra -D_DEFAULT_SOURCE
 
 # Build a 32-bit binary: `make M32=1`. Adds -m32 to compile + link flags.
-# (Windows 32-bit is handled by the native i686 MinGW toolchain, so no flag needed.)
 M32 ?=
 ifeq ($(M32),1)
   CFLAGS  += -m32
   LDFLAGS += -m32
 endif
 
+# ------------------------------------------------------- text shaping (HarfBuzz)
+# Detected with pkg-config; HARFBUZZ=0 disables it explicitly and HARFBUZZ=1
+# makes a missing library a hard error instead of a silent fallback.
+HARFBUZZ ?= auto
+HB_CFLAGS := $(shell pkg-config --cflags harfbuzz fribidi 2>/dev/null)
+HB_LIBS   := $(shell pkg-config --libs harfbuzz fribidi 2>/dev/null)
+HB_LIBDIR := $(shell pkg-config --variable=libdir harfbuzz 2>/dev/null)
+FB_LIBDIR := $(shell pkg-config --variable=libdir fribidi 2>/dev/null)
+
+ifeq ($(HARFBUZZ),0)
+  HB_CFLAGS :=
+  HB_LIBS   :=
+endif
+ifeq ($(HARFBUZZ),1)
+  ifeq ($(strip $(HB_LIBS)),)
+    $(error HARFBUZZ=1 but pkg-config cannot find harfbuzz and fribidi)
+  endif
+endif
+ifneq ($(strip $(HB_LIBS)),)
+  SHAPING_DEFS := -DCLAYCORD_HAVE_HARFBUZZ
+endif
+ifeq ($(STATIC_HB),1)
+  # Release binaries: no libharfbuzz.so.0 / libfribidi.so.0 at run time.
+  HB_LIBS := $(HB_LIBDIR)/libharfbuzz.a $(FB_LIBDIR)/libfribidi.a
+endif
+
 # Application include paths. -Isrc must come first so our config.h wins over any
 # other config.h on the include path.
-APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/nuklear -Ivendor/stb
+APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/stb \
+                $(SHAPING_DEFS) $(HB_CFLAGS)
 
 COMMON_SRC := \
     src/main.c \
     src/ui.c \
+    src/render.c \
+    src/gfx.c \
+    src/font.c \
     src/theme.c \
-    src/nk_app.c \
     src/pixfmt.c \
     src/textfield.c \
-    src/nk_impl.c \
+    src/clay_impl.c \
     src/stb_impl.c \
     src/util.c \
     src/state.c \
@@ -86,8 +120,8 @@ else
   WINDOW_LIBS := -lX11
 endif
 
-WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm
-HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm
+WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS)
+HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm $(HB_LIBS)
 
 .PHONY: all headless smoke e2e clean
 
@@ -126,14 +160,17 @@ $(BUILD)/obj-hl/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -DCLAYCORD_HEADLESS -MMD -MP -c $< -o $@
 
-# Third-party single-header code is not warning-clean under -Wall -Wextra; keep
-# the noise out of the log without relaxing warnings for Claycord's sources.
+# Third-party code (Clay, cJSON, stb) is not warning-clean under -Wall -Wextra;
+# keep the noise out of the log without relaxing warnings for Claycord's own
+# sources. src/clay_impl.c and src/stb_impl.c exist only to host the
+# implementations, so they inherit this too.
 THIRD_PARTY_WARN := -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
                     -Wno-missing-field-initializers -Wno-unused-variable \
-                    -Wno-unused-but-set-variable -Wno-unknown-pragmas
+                    -Wno-unused-but-set-variable -Wno-unknown-pragmas \
+                    -Wno-missing-braces -Wno-type-limits
 
-$(BUILD)/obj/src/nk_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
-$(BUILD)/obj-hl/src/nk_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
+$(BUILD)/obj/src/clay_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
+$(BUILD)/obj-hl/src/clay_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
 $(BUILD)/obj-hl/vendor/cjson/cJSON.o: CFLAGS += $(THIRD_PARTY_WARN)
 
 clean:

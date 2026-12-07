@@ -61,7 +61,7 @@ const char *claycord_api_base(void);
  *   mono               greys only
  *   midnight           cool blue-grey, steel accent
  *
- * Every name expands to a `struct nk_color`, so it can be used anywhere a
+ * Every name expands to a `Color`, so it can be used anywhere a
  * colour is expected (widget style, canvas primitive, or style table).
  */
 #define COLOR_BG_APP        theme_color(T_BG_APP)
