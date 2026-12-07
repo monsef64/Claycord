@@ -2,29 +2,56 @@
 
 A **native Discord client written in pure C**, with a modern UI built on the
 [Clay](https://github.com/nicbarker/clay) immediate-mode UI library and rendered
-with **raylib** (software renderer supported).
+entirely by **raylib's software rasteriser (`rlsw`)**.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
 - **Modern UI** via Clay (guild rail, channel list, chat view, composer).
-- **raylib renderer** with a `--software` mode for headless / software-only GL.
+- **Software rendering only** — raylib is compiled in-tree with
+  `GRAPHICS_API_OPENGL_SOFTWARE`; no OpenGL, GPU, Mesa, GLFW or SDL involved.
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
 
+## Why software rendering?
+
+raylib's `rlsw` backend rasterises every triangle, glyph and scissor rectangle
+on the CPU and blits the finished framebuffer into an X11/XWayland window
+(through raylib's bundled RGFW window backend). That means Claycord runs on
+machines with no GPU, no working GL driver and no compositor acceleration —
+including VMs, remote sessions and CI containers.
+
+This is a build-time property, not a command-line flag: `vendor/raylib` is a
+trimmed copy of raylib 6.2 that the Makefile compiles with
+`-DGRAPHICS_API_OPENGL_SOFTWARE` (see [vendor/raylib/README.md](vendor/raylib/README.md)).
+`src/renderer.c` asserts at startup that the linked renderer really is `rlsw`
+and refuses to run otherwise, so a stray hardware-GL raylib cannot sneak in.
+
+There is **no SDL dependency at all** (SDL replaced our earlier windowing
+plumbing and was then removed in favour of RGFW, which raylib ships as a single
+header) — `ldd claycord` shows only X11, OpenSSL and libc.
+
 ## Requirements
 
-- A C11 compiler (`gcc` or `clang`)
-- **raylib** development package (`libraylib-dev` on Debian/Ubuntu)
+- A C11 compiler (`gcc` or `clang`) and `make`
 - **OpenSSL** development headers (`libssl-dev`)
-- pthreads (ships with libc on most systems)
+- **X11** development headers for the window backend:
+  `libx11-dev libxrandr-dev libxi-dev libxcursor-dev`
 
-Clay and cJSON are vendored under `vendor/`, so no extra downloads are needed.
+Clay, cJSON and raylib are vendored under `vendor/`, so nothing is downloaded at
+build time.
+
+```sh
+sudo apt install build-essential libssl-dev \
+                 libx11-dev libxrandr-dev libxi-dev libxcursor-dev
+```
 
 ## Build
 
 ```sh
-make            # builds ./claycord
-make software   # same binary; run it with --software for the software renderer
+make            # -> ./claycord          (window, software renderer)
+make headless   # -> ./build/claycord-headless (no window, renders to RAM)
+make smoke      # headless render self-test -> build/smoke.png
 make clean
+make M32=1      # 32-bit build
 ```
 
 ## Run
@@ -32,16 +59,32 @@ make clean
 ```sh
 ./claycord                                   # GUI login screen
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
-./claycord --software                        # force the software renderer
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --help
 ```
+
+Testing / scripting options (no user-facing effect on normal use):
+
+```sh
+./claycord --frames 120 --screenshot shot.png   # render 120 frames, save a PNG
+```
+
+`--software` is still accepted for compatibility, but the software renderer is
+now the only backend, so it does nothing.
+
+### Headless / CI render check
+
+`make smoke` builds the headless target (raylib's `PLATFORM_MEMORY` backend),
+renders the login screen with `rlsw` and writes `build/smoke.png`. CI runs it
+for both architectures and also runs the windowed binary under `Xvfb`, which
+proves the rasteriser and the window path work without any GPU.
 
 ## How it works
 
 | Area | File |
 | --- | --- |
 | Entry point, window + render loop | `src/main.c` |
+| Software-renderer guard | `src/renderer.c`, `src/renderer.h` |
 | UI (Clay layout + input) | `src/ui.c` |
 | Clay single-TU implementation | `src/clay_impl.c` |
 | Clay → raylib renderer | `src/clay_renderer.c` |
@@ -51,10 +94,12 @@ make clean
 | cJSON helpers | `src/net/json.c` |
 | Login + gateway + REST | `src/net/discord.c` |
 | base64 / sha1 / url utils | `src/util.c` |
+| vendored raylib + rlsw + RGFW | `vendor/raylib/` |
 
-The UI thread draws with Clay every frame; a background thread owns all network
-I/O (REST + gateway WebSocket) and pushes results into the shared `AppState`
-under a mutex.
+The UI thread draws with Clay every frame (`Clay_BeginLayout()` →
+`Clay_EndLayout()` → Clay render commands → raylib draw calls →
+`EndDrawing()`); a background thread owns all network I/O (REST + gateway
+WebSocket) and pushes results into the shared `AppState` under a mutex.
 
 ### Supported flows
 
@@ -74,19 +119,18 @@ and produces a GitHub Release on version tags (`v*`):
 
 | Target | Runner | Renderer |
 | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | raylib (static) |
-| Linux 32-bit | `ubuntu-latest` (multilib) | raylib (static) |
+| Linux 64-bit | `ubuntu-latest` | raylib `rlsw` (vendored, CPU) |
+| Linux 32-bit | `ubuntu-latest` (multilib) | raylib `rlsw` (vendored, CPU) |
 
 Each job:
 
-1. Downloads the official **prebuilt static raylib** release tarball for the
-   matching architecture (`raylib-<ver>_linux_amd64.tar.gz` /
-   `raylib-<ver>_linux_i386.tar.gz`) — no raylib source build needed. The
-   prebuilt lib ships with bundled GLFW (X11 backend) compiled in.
-2. Builds Claycord against it via `make RAYLIB_PREFIX=<raylib dir>`, then
-   uploads the binary as a release artifact.
-3. On a `v*` tag push, a final job gathers both binaries and attaches them to
-   a GitHub Release.
+1. Installs only the X11 + OpenSSL development headers — no GL, GLFW or SDL.
+2. Builds the vendored raylib software backend and Claycord (`make`).
+3. Fails if the binary links `libGL`, `libEGL`, `libSDL`, `libglfw` or a shared
+   `libraylib`, and checks that the `rlsw` renderer string is compiled in.
+4. Runs the headless render self-test and a windowed `Xvfb` render test,
+   asserting the frame is not blank and uploading the PNGs.
+5. Uploads the binary as a release artifact.
 
 To cut a release, push a tag:
 

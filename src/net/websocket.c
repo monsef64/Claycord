@@ -117,7 +117,7 @@ WsConnection *ws_connect(const char *wss_url) {
         strncasecmp(hdr, "HTTP/1.0 101", 12) == 0) {
         const char *acc = strcasestr_portable(hdr, "\r\nSec-WebSocket-Accept:");
         if (acc) {
-            char *v = acc + strlen("\r\nSec-WebSocket-Accept:");
+            const char *v = acc + strlen("\r\nSec-WebSocket-Accept:");
             while (*v == ' ') v++;
             char server_accept[128];
             int i = 0;

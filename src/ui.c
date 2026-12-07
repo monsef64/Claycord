@@ -33,10 +33,46 @@
 #define ACT_SEND            11
 
 #define C(...) (__VA_ARGS__)
+
+/* ---- per-frame string pool ----------------------------------------------
+ * Clay keeps the pointers it is given and only reads them when the render
+ * commands are consumed (ClayRaylib_Render(), after every build_*() function
+ * has returned). A Clay_String built straight from a temporary buffer - a
+ * masked password, a formatted timestamp, a stack copy of a channel name -
+ * would therefore dangle and render as garbage or not at all. CSTR() copies
+ * runtime text into this pool, which is reset once per frame.
+ */
+static char   g_frame_strings[512 * 1024];
+static size_t g_frame_strings_used;
+
+static void frame_strings_reset(void) { g_frame_strings_used = 0; }
+
+static Clay_String frame_string(const char *s) {
+    Clay_String out = CLAY_STRING("");
+    if (!s) return out;
+
+    size_t len = strlen(s);
+    if (g_frame_strings_used + len + 1 > sizeof(g_frame_strings)) {
+        /* Pathological frame (huge message list): fall back to the caller's
+         * buffer instead of dropping the text. */
+        out.chars = s;
+        out.length = (int32_t)len;
+        out.isStaticallyAllocated = false;
+        return out;
+    }
+
+    char *dst = g_frame_strings + g_frame_strings_used;
+    memcpy(dst, s, len + 1);
+    g_frame_strings_used += len + 1;
+
+    out.chars = dst;
+    out.length = (int32_t)len;
+    out.isStaticallyAllocated = false;
+    return out;
+}
+
 /* Build a Clay_String from a NUL-terminated runtime buffer. */
-#define CSTR(s) ((Clay_String){ .chars = (const char *)(s), \
-                                .length = (int32_t)strlen(s), \
-                                .isStaticallyAllocated = false })
+#define CSTR(s) frame_string(s)
 
 /* ---- module state -------------------------------------------------------- */
 Font g_fonts[2];
@@ -83,7 +119,7 @@ static void ui_click(Clay_ElementId id, Clay_PointerData pd, void *userData) {
 }
 
 /* ---- login screen -------------------------------------------------------- */
-static void input_field(const char *label, const char *buf, int maxlen,
+static void input_field(const char *label, const char *buf,
                         int focus_action, bool mask) {
     CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(16)},
                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} } }) {
@@ -152,12 +188,12 @@ static void build_login_screen(void) {
             }
 
             if (g_app.needs_mfa) {
-                input_field("2FA Code", g_mfa_input, 31, ACT_FOCUS_MFA, false);
+                input_field("2FA Code", g_mfa_input, ACT_FOCUS_MFA, false);
             } else if (g_login_mode == 0) {
-                input_field("Token", g_token_input, TOKEN_MAX - 1, ACT_FOCUS_TOKEN, false);
+                input_field("Token", g_token_input, ACT_FOCUS_TOKEN, false);
             } else {
-                input_field("Email", g_email_input, 255, ACT_FOCUS_EMAIL, false);
-                input_field("Password", g_password_input, 255, ACT_FOCUS_PASS, true);
+                input_field("Email", g_email_input, ACT_FOCUS_EMAIL, false);
+                input_field("Password", g_password_input, ACT_FOCUS_PASS, true);
             }
 
             /* Login button */
@@ -198,8 +234,12 @@ static void build_guild_rail(void) {
             bool sel = (int)i == g_app.selected_guild;
             int code = (ACT_SEL_GUILD << 16) | (int)i;
             char init[2] = { g->name[0] ? g->name[0] : '#', '\0' };
-            Clay_Color bg = (sel || Clay_Hovered()) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR);
-            CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_FIXED(48), CLAY_SIZING_FIXED(48)},
+            /* Clay_PointerOver() reads the previous frame's layout, so the
+             * button can colour itself based on hover before it is declared. */
+            Clay_ElementId gid = CLAY_IDI("GuildButton", (int)i);
+            bool hovered = Clay_PointerOver(gid);
+            Clay_Color bg = (sel || hovered) ? C(COLOR_ACCENT) : C(COLOR_BG_SIDEBAR);
+            CLAY(gid, { .layout = { .sizing = {CLAY_SIZING_FIXED(48), CLAY_SIZING_FIXED(48)},
                                .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER} },
                    .backgroundColor = bg,
                    .cornerRadius = CLAY_CORNER_RADIUS(sel ? 16 : 24) }) {
@@ -244,10 +284,12 @@ static void build_channel_list(void) {
                     Channel *c = &g->channels.items[j];
                     bool sel = (int)j == g_app.selected_channel;
                     int code = (ACT_SEL_CHANNEL << 16) | (int)j;
+                    Clay_ElementId cid = CLAY_IDI("ChannelButton", (int)j);
+                    bool hovered = Clay_PointerOver(cid);
                     Clay_Color bg = sel ? C(COLOR_BG_ACTIVE)
-                                       : (Clay_Hovered() ? C(COLOR_BG_HOVER) : C(COLOR_BG_SIDEBAR));
+                                       : (hovered ? C(COLOR_BG_HOVER) : C(COLOR_BG_SIDEBAR));
                     Clay_Color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
-                    CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(34)},
+                    CLAY(cid, { .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(34)},
                                        .padding = CLAY_PADDING_ALL(8),
                                        .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER} },
                            .backgroundColor = bg,
@@ -510,6 +552,7 @@ static void handle_text_input(void) {
 
 /* ---- frame --------------------------------------------------------------- */
 void ui_frame(float dt) {
+    frame_strings_reset();
     if (g_app.logged_in) g_focused_field = ACT_FOCUS_COMPOSER;
 
     int w = GetScreenWidth(), h = GetScreenHeight();

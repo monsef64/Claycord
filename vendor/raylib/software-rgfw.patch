@@ -1,0 +1,129 @@
+--- a/vendor/raylib/platforms/rcore_desktop_rgfw.c
++++ b/vendor/raylib/platforms/rcore_desktop_rgfw.c
+@@ -82,7 +82,15 @@
+     #define _XTYPEDEF_FONT
+ #endif
+ 
+-#define RGFW_OPENGL
++#if defined(GRAPHICS_API_OPENGL_SOFTWARE)
++    // Claycord patch: rlsw renders into its own CPU framebuffer and presents it
++    // through an RGFW surface, so this platform never needs a GLX context.
++    // Building RGFW without its OpenGL backend removes every libGL/GPU
++    // dependency (and the GLX context) from software builds.
++    #define RAYLIB_RGFW_NO_GL
++#else
++    #define RGFW_OPENGL
++#endif
+ #define RGFW_IMPLEMENTATION
+ 
+ #if defined(_WIN32) || defined(_WIN64)
+@@ -795,7 +803,9 @@
+ 
+     // Try to enable GPU V-Sync, so frames are limited to screen refresh rate (60Hz -> 60 FPS)
+     // NOTE: V-Sync can be enabled by graphic driver configuration
++#if !defined(RAYLIB_RGFW_NO_GL)
+     if (FLAG_IS_SET(CORE.Window.flags, FLAG_VSYNC_HINT)) RGFW_window_swapInterval_OpenGL(platform.window, 1);
++#endif
+ }
+ 
+ // Toggle borderless windowed mode
+@@ -864,7 +874,9 @@
+ 
+     if (FLAG_IS_SET(flags, FLAG_VSYNC_HINT))
+     {
++#if !defined(RAYLIB_RGFW_NO_GL)
+         RGFW_window_swapInterval_OpenGL(platform.window, 1);
++#endif
+     }
+     if (FLAG_IS_SET(flags, FLAG_FULLSCREEN_MODE))
+     {
+@@ -923,9 +935,11 @@
+     }
+     if (FLAG_IS_SET(flags, FLAG_MSAA_4X_HINT))
+     {
++#if !defined(RAYLIB_RGFW_NO_GL)
+         RGFW_glHints *hints = RGFW_getGlobalHints_OpenGL();
+         hints->samples = 4;
+         RGFW_setGlobalHints_OpenGL(hints);
++#endif
+     }
+     if (FLAG_IS_SET(flags, FLAG_INTERLACED_HINT))
+     {
+@@ -940,7 +954,9 @@
+ 
+     if (FLAG_IS_SET(flags, FLAG_VSYNC_HINT))
+     {
++#if !defined(RAYLIB_RGFW_NO_GL)
+         RGFW_window_swapInterval_OpenGL(platform.window, 0);
++#endif
+     }
+     if (FLAG_IS_SET(flags, FLAG_FULLSCREEN_MODE))
+     {
+@@ -999,9 +1015,11 @@
+     }
+     if (FLAG_IS_SET(flags, FLAG_MSAA_4X_HINT))
+     {
++#if !defined(RAYLIB_RGFW_NO_GL)
+         RGFW_glHints *hints = RGFW_getGlobalHints_OpenGL();
+         hints->samples = 0;
+         RGFW_setGlobalHints_OpenGL(hints);
++#endif
+     }
+     if (FLAG_IS_SET(flags, FLAG_INTERLACED_HINT))
+     {
+@@ -1779,6 +1797,7 @@
+         #endif
+     }
+ 
++#if !defined(RAYLIB_RGFW_NO_GL)
+     // NOTE: Some OpenGL context attributes must be set before window creation
+     // Check selection OpenGL version
+     RGFW_glHints *hints = RGFW_getGlobalHints_OpenGL();
+@@ -1805,8 +1824,17 @@
+     }
+     if (FLAG_IS_SET(CORE.Window.flags, FLAG_MSAA_4X_HINT)) hints->samples = 4;
+     RGFW_setGlobalHints_OpenGL(hints);
++#endif
+ 
++#if defined(RAYLIB_RGFW_NO_GL)
++    // Claycord patch: without a GL backend there is no context behind
++    // RGFW_windowOpenGL, and RGFW would defer window creation to that context
++    // (leaving an invalid window). Let RGFW/X11 create a plain window instead;
++    // rlsw blits its framebuffer into it.
++    platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags);
++#else
+     platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags | RGFW_windowOpenGL);
++#endif
+ 
+ #ifndef PLATFORM_WEB_RGFW
+     i32 screenSizeWidth;
+@@ -1818,7 +1846,9 @@
+     CORE.Window.display.width = CORE.Window.screen.width;
+     CORE.Window.display.height = CORE.Window.screen.height;
+ #endif
++#if !defined(RAYLIB_RGFW_NO_GL)
+     if (FLAG_IS_SET(CORE.Window.flags, FLAG_VSYNC_HINT)) RGFW_window_swapInterval_OpenGL(platform.window, 1);
++#endif
+ 
+     // Check surface and context activation
+     if (platform.window != NULL)
+@@ -1839,7 +1869,9 @@
+     // NOTE: RGFW's exit key is distinct from raylib's exit key and
+     // must be set to NULL to not interfere
+     RGFW_window_setExitKey(platform.window, RGFW_keyNULL);
++#if !defined(RAYLIB_RGFW_NO_GL)
+     RGFW_window_makeCurrentWindow_OpenGL(platform.window);
++#endif
+ 
+     //----------------------------------------------------------------------------
+ 
+@@ -1933,7 +1965,9 @@
+     // Load OpenGL extensions
+     // NOTE: GL procedures address loader is required to load extensions
+     //----------------------------------------------------------------------------
++#if !defined(RAYLIB_RGFW_NO_GL)
+     rlLoadExtensions((void *)RGFW_getProcAddress_OpenGL);
++#endif
+     //----------------------------------------------------------------------------
+ 
+     // Initialize timing system

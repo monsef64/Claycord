@@ -1,12 +1,20 @@
 /*
  * main.c - entry point: window + Clay init, login, and the render loop.
  *
- * Build: see the top-level Makefile. Requires raylib (rendering), OpenSSL
- * (TLS for Discord's REST + gateway) and a C11 toolchain.
+ * Claycord renders exclusively through raylib's software rasteriser (rlsw),
+ * compiled in-tree from vendor/raylib with GRAPHICS_API_OPENGL_SOFTWARE (see
+ * the Makefile). Nothing here needs an OpenGL context, a GPU driver, GLFW or
+ * SDL: raylib's RGFW window backend hands the CPU framebuffer straight to the
+ * window surface.
+ *
+ * Clay/to-raylib command rendering happens inside ui_frame(); main() owns the
+ * BeginDrawing()/EndDrawing() pair, which is what actually flushes raylib's
+ * vertex batch and presents the frame.
  */
 #include "raylib.h"
 #include "clay.h"
 #include "clay_renderer.h"
+#include "renderer.h"
 #include "ui.h"
 #include "state.h"
 #include "discord.h"
@@ -16,41 +24,139 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* raylib 6.2's software backend returns screen captures with the rows in
+ * bottom-up order and the red/blue channels swapped, because rlReadScreenPixels()
+ * is written against an OpenGL framebuffer. The window blit path compensates for
+ * that (RGFW asks for BGRA), so only captured PNGs need normalising. */
+static void normalise_software_capture(Image *image) {
+    if (!image->data || image->width <= 0 || image->height <= 0) return;
+    if (image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) return;
+
+    unsigned char *px = (unsigned char *)image->data;
+    size_t stride = (size_t)image->width * 4;
+    unsigned char *row = malloc(stride);
+    if (!row) return;
+
+    for (int y = 0; y < image->height / 2; y++) {
+        unsigned char *top = px + (size_t)y * stride;
+        unsigned char *bot = px + (size_t)(image->height - 1 - y) * stride;
+        memcpy(row, top, stride);
+        memcpy(top, bot, stride);
+        memcpy(bot, row, stride);
+    }
+    free(row);
+
+    size_t pixels = stride * (size_t)image->height;
+    for (size_t i = 0; i + 3 < pixels; i += 4) {
+        unsigned char r = px[i];
+        px[i] = px[i + 2];
+        px[i + 2] = r;
+    }
+}
+
+/* Number of distinct colours in a sparse sample of the captured image. Used by
+ * the render self-test: 1 means nothing but the clear colour was drawn. */
+static int captured_color_count(const Image *image) {
+    if (!image->data || image->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
+        return 0;
+    const unsigned char *px = (const unsigned char *)image->data;
+    size_t total = (size_t)image->width * (size_t)image->height;
+    size_t step = total / 4096;
+    if (step == 0) step = 1;
+
+    unsigned char seen[64][3];
+    int count = 0;
+    for (size_t i = 0; i < total; i += step) {
+        const unsigned char *c = px + i * 4;
+        bool known = false;
+        for (int k = 0; k < count; k++) {
+            if (seen[k][0] == c[0] && seen[k][1] == c[1] && seen[k][2] == c[2]) {
+                known = true;
+                break;
+            }
+        }
+        if (known) continue;
+        if (count == 64) break;
+        seen[count][0] = c[0];
+        seen[count][1] = c[1];
+        seen[count][2] = c[2];
+        count++;
+    }
+    return count;
+}
+
 static void ClayError(Clay_ErrorData error) {
     /* Clay calls this when a layout error occurs (e.g. arena too small). */
     fprintf(stderr, "[clay] %.*s\n", error.errorText.length, error.errorText.chars);
 }
 
+static void print_usage(void) {
+    printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
+    printf("Rendering: raylib software renderer (rlsw) - no OpenGL/GPU/SDL\n\n");
+    printf("Usage: claycord [options]\n\n");
+    printf("  --token TOKEN        log in with an access token\n");
+    printf("  --width W            window width  (default 1280)\n");
+    printf("  --height H           window height (default 800)\n");
+    printf("  --frames N           render N frames and exit (testing)\n");
+    printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
+    printf("  --software           accepted for compatibility (always on)\n");
+    printf("  -h, --help           show this help\n");
+}
+
 int main(int argc, char **argv) {
     int width = 1280, height = 800;
-    bool software = false;
+    int frames = 0;                 /* 0 = run until the window is closed */
+    const char *screenshot = NULL;
     const char *token = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
-            software = true;
+            /* The software renderer is the only backend now; keep accepting the
+             * flag so existing launch scripts do not break. */
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             token = argv[++i];
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+            screenshot = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-            printf("Usage: claycord [--token TOKEN] [--software] [--width W] [--height H]\n");
+            print_usage();
             return 0;
+        } else {
+            fprintf(stderr, "claycord: unknown option '%s' (try --help)\n", argv[i]);
+            return 2;
         }
     }
 
-    /* raylib can run on a pure-software (Mesa llvmpipe) GL stack. */
-    if (software) {
-        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        setenv("GALLIUM_DRIVER", "llvmpipe", 1);
-    }
+    if (width < 320) width = 320;
+    if (height < 240) height = 240;
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(width, height, "Claycord");
+
+    if (!IsWindowReady()) {
+        fprintf(stderr, "claycord: could not open a window "
+                        "(is a display/X server available?)\n");
+        return 1;
+    }
+
+    /* Refuse to run on anything but rlsw: this build has no GL backend. */
+    if (!renderer_is_software()) {
+        fprintf(stderr,
+                "claycord: linked raylib uses '%s', but Claycord must run on "
+                "raylib's software renderer (rlsw).\n"
+                "Rebuild with `make` so the vendored software raylib is used.\n",
+                renderer_name());
+        CloseWindow();
+        return 1;
+    }
+
     SetTargetFPS(60);
+    printf("Claycord %s - renderer: %s\n", CLAYCORD_VERSION, renderer_name());
 
     /* ---- Clay initialisation ---- */
     uint32_t minBytes = Clay_MinMemorySize();
@@ -58,12 +164,15 @@ int main(int argc, char **argv) {
     char *arenaMem = malloc(arenaSize);
     if (!arenaMem) {
         fprintf(stderr, "Out of memory allocating Clay arena\n");
+        CloseWindow();
         return 1;
     }
     Clay_Arena arena = Clay_CreateArenaWithCapacityAndMemory(arenaSize, arenaMem);
-    Clay_SetMeasureTextFunction(ClayRaylib_MeasureText, g_fonts);
     Clay_Initialize(arena, (Clay_Dimensions){(float)width, (float)height},
                     (Clay_ErrorHandler){ClayError, 0});
+    /* Must come *after* Clay_Initialize(): the measure callback is stored in
+     * the context that Clay_Initialize() creates. */
+    Clay_SetMeasureTextFunction(ClayRaylib_MeasureText, g_fonts);
 
     ui_load_fonts();
     state_init();
@@ -73,9 +182,31 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Token login failed: %s\n", g_app.error);
     }
 
+    int drawn = 0;
     while (!WindowShouldClose()) {
-        float dt = GetFrameTime();
-        ui_frame(dt);
+        BeginDrawing();
+        /* Clay always paints the whole window, but clear first so a partially
+         * covered frame cannot leave stale pixels behind after a resize. */
+        ClearBackground(ClayRaylib_ToColor(COLOR_BG_APP));
+        ui_frame(GetFrameTime());
+        EndDrawing();
+
+        if (frames > 0 && ++drawn >= frames) break;
+    }
+
+    if (screenshot) {
+        Image shot = LoadImageFromScreen();
+        normalise_software_capture(&shot);
+        if (!shot.data || shot.width <= 0 || shot.height <= 0) {
+            fprintf(stderr, "claycord: could not read the framebuffer\n");
+        } else if (!ExportImage(shot, screenshot)) {
+            fprintf(stderr, "claycord: could not write '%s'\n", screenshot);
+        } else {
+            printf("Wrote %s (%dx%d), %d distinct colours sampled\n",
+                   screenshot, shot.width, shot.height,
+                   captured_color_count(&shot));
+        }
+        UnloadImage(shot);
     }
 
     discord_shutdown();

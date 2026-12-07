@@ -1,13 +1,15 @@
 # Build artifacts
 *.o
+*.d
 claycord
 claycord-*
 claycord-*.exe
-
-# Local build dirs (raylib cloned during CI / manual builds)
-raylib/
-raylib-install/
 build/
+build-*/
+
+# Local build dirs (raylib source checkouts during manual experiments)
+/raylib/
+/raylib-install/
 
 # Editor / OS
 .vscode/
