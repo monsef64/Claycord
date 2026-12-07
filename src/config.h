@@ -7,7 +7,7 @@
 #define CLAYCORD_CONFIG_H
 
 /* ---- Version / endpoints ------------------------------------------------ */
-#define CLAYCORD_VERSION "0.1.0"
+#define CLAYCORD_VERSION "0.2.0"
 #define DISCORD_API_BASE "https://discord.com/api/v10"
 #define DISCORD_CDN_BASE "https://cdn.discordapp.com"
 #define DISCORD_GATEWAY_PATH "/gateway" /* user-account gateway */
