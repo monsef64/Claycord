@@ -36,7 +36,8 @@ live in one 400-line file.
 Nuklear, cJSON, `stb_image_write` and the raw framebuffer backend are vendored
 under `vendor/`, so nothing is downloaded at build time. A TrueType font is
 looked up on the system at runtime (DejaVu Sans, Liberation Sans, Noto Sans or
-`$CLAYCORD_FONT`); without one, Nuklear's built-in bitmap font is used.
+`$CLAYCORD_FONT`); without one, Nuklear's built-in bitmap font is used
+(`CLAYCORD_NO_FONT=1` forces that fallback, which is handy for testing).
 
 ```sh
 sudo apt install build-essential libssl-dev libx11-dev

@@ -49,8 +49,8 @@ void nk_app_end(NkApp *app);
 
 void nk_app_shutdown(NkApp *app);
 
-/* Font whose baked height is closest to `px`. Never NULL after a successful
- * init (falls back to Nuklear's built-in bitmap font). */
+/* Baked font whose height is closest to `px`, or NULL when only the built-in
+ * bitmap font is available (no TrueType font on this machine). */
 struct nk_font *nk_app_font(NkApp *app, float px);
 
 /* Make `px` the font the following widgets measure with. */

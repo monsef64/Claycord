@@ -33,6 +33,9 @@ static const char *const FONT_CANDIDATES[] = {
 };
 
 static const char *find_font(void) {
+    /* Testing aid: force the built-in bitmap font to exercise the fallback. */
+    if (getenv("CLAYCORD_NO_FONT")) return NULL;
+
     const char *env = getenv("CLAYCORD_FONT");
     if (env && env[0]) {
         FILE *f = fopen(env, "rb");
@@ -167,16 +170,13 @@ void nk_app_shutdown(NkApp *app) {
 
 struct nk_font *nk_app_font(NkApp *app, float px) {
     if (!app || !app->rawfb) return NULL;
-    struct nk_font *font = nk_rawfb_font(app->rawfb, px);
-    if (font) return font;
-
-    /* Bitmap-font fallback: the context's current style font. */
-    return app->ctx->style.font ? (struct nk_font *)app->ctx->style.font->userdata.ptr : NULL;
+    /* Only baked TrueType fonts are real nk_font objects; when the atlas holds
+     * Nuklear's built-in bitmap font this returns NULL and the caller uses the
+     * style font handle instead (see ui.c). */
+    return nk_rawfb_font(app->rawfb, px);
 }
 
 void nk_app_use_font(NkApp *app, float px) {
     struct nk_font *font = nk_app_font(app, px);
-    /* The bitmap fallback has no k_font object, so in that case the style font
-     * (set by nk_rawfb_init) is already the right one. */
     if (font) nk_rawfb_use_font(app->rawfb, font);
 }

@@ -39,10 +39,14 @@ jobs:
           # is blitted with XPutImage, so the only build dependencies are the
           # X11 headers (window + input) and OpenSSL (HTTPS/WebSocket). There is
           # no GL, SDL, GLFW or raylib package here on purpose.
+          # fonts-dejavu-core: the UI bakes a real TrueType face; without one it
+          # falls back to Nuklear's 8x8 bitmap font, which is fine but not what
+          # the screenshots should show.
           pkgs=(
             build-essential
             libssl-dev
             libx11-dev
+            fonts-dejavu-core
           )
           if [ "${{ matrix.bits }}" = "32" ]; then
             sudo dpkg --add-architecture i386

@@ -76,42 +76,62 @@ static unsigned g_stat_keys;
 
 static struct nk_command_buffer *canvas(void) { return nk_window_get_canvas(g_ctx); }
 
-static struct nk_font *font(float px) { return nk_app_font(g_app_nk, px * g_ui_scale); }
+/* A font as the UI uses it: either a baked TrueType face, or - when this
+ * machine has no TTF at all - Nuklear's built-in bitmap font, which is a bare
+ * nk_user_font and not an nk_font. Keeping the handle and the height together
+ * is what makes both cases safe to draw with. */
+typedef struct {
+    const struct nk_user_font *handle;
+    float height;
+} UiFont;
 
-static float text_width(const struct nk_font *f, const char *s, int len) {
-    if (!f || !s || len <= 0) return 0.0f;
-    return f->handle.width(f->handle.userdata, f->handle.height, s, len);
+static UiFont font(float px) {
+    UiFont out = { NULL, 0.0f };
+    struct nk_font *baked = nk_app_font(g_app_nk, px * g_ui_scale);
+    if (baked) {
+        out.handle = &baked->handle;
+        out.height = baked->info.height;
+    } else if (g_ctx && g_ctx->style.font) {
+        out.handle = g_ctx->style.font;
+        out.height = g_ctx->style.font->height;
+    }
+    return out;
 }
 
-static float text_width_s(const struct nk_font *f, const char *s) {
+static float text_width(UiFont f, const char *s, int len) {
+    if (!f.handle || !s || len <= 0) return 0.0f;
+    return f.handle->width(f.handle->userdata, f.height, s, len);
+}
+
+static float text_width_s(UiFont f, const char *s) {
     return s ? text_width(f, s, (int)strlen(s)) : 0.0f;
 }
 
 /* One line of text, top-left anchored. rawfb ignores a text command's
  * background colour (it only blits glyphs), so passing the foreground twice
  * leaves the panel underneath untouched. */
-static void draw_text(float x, float y, const char *s, struct nk_font *f,
+static void draw_text(float x, float y, const char *s, UiFont f,
                       struct nk_color col) {
-    if (!f || !s || !s[0]) return;
+    if (!f.handle || !s || !s[0]) return;
     int len = (int)strlen(s);
-    struct nk_rect r = nk_rect(x, y, text_width(f, s, len) + 2.0f, f->info.height);
-    nk_draw_text(canvas(), r, s, len, &f->handle, col, col);
+    struct nk_rect r = nk_rect(x, y, text_width(f, s, len) + 2.0f, f.height);
+    nk_draw_text(canvas(), r, s, len, f.handle, col, col);
 }
 
-static void draw_text_centered(struct nk_rect box, const char *s, struct nk_font *f,
+static void draw_text_centered(struct nk_rect box, const char *s, UiFont f,
                                struct nk_color col) {
-    if (!f || !s) return;
+    if (!f.handle || !s) return;
     float tw = text_width_s(f, s);
-    draw_text(box.x + (box.w - tw) * 0.5f, box.y + (box.h - f->info.height) * 0.5f, s, f, col);
+    draw_text(box.x + (box.w - tw) * 0.5f, box.y + (box.h - f.height) * 0.5f, s, f, col);
 }
 
 /* Greedy word wrap. Always measures; paints too when `paint` is set, and
  * returns the height consumed either way. */
-static float wrap_text(struct nk_rect box, const char *s, struct nk_font *f,
+static float wrap_text(struct nk_rect box, const char *s, UiFont f,
                        struct nk_color col, bool paint) {
-    if (!f || !s || !s[0] || box.w <= 1.0f) return 0.0f;
+    if (!f.handle || !s || !s[0] || box.w <= 1.0f) return 0.0f;
 
-    const float lh = f->info.height + ui_f(4);
+    const float lh = f.height + ui_f(4);
     const int len = (int)strlen(s);
     float y = box.y;
     int start = 0;
@@ -274,8 +294,8 @@ static void feed_field(void) {
 
 /* Label above, box with the value (or asterisks) and a blinking caret. */
 static void login_field(struct nk_rect box, const char *label, int field, bool mask) {
-    struct nk_font *small = font(12);
-    struct nk_font *body = font(15);
+    UiFont small = font(12);
+    UiFont body = font(15);
 
     draw_text(box.x, box.y, label, small, C(COLOR_TEXT_MUTED));
 
@@ -312,7 +332,7 @@ static void login_field(struct nk_rect box, const char *label, int field, bool m
     display[n] = '\0';
 
     float tx = input.x + ui_f(12);
-    float ty = input.y + (input.h - body->info.height) * 0.5f;
+    float ty = input.y + (input.h - body.height) * 0.5f;
 
     if (display[0]) {
         draw_text(tx, ty, display, body, C(COLOR_TEXT_NORMAL));
@@ -357,10 +377,10 @@ static void submit_login(void) {
 }
 
 static void build_login(float w, float h) {
-    struct nk_font *title = font(34);
-    struct nk_font *sub = font(13);
-    struct nk_font *body = font(15);
-    struct nk_font *hint = font(13);
+    UiFont title = font(34);
+    UiFont sub = font(13);
+    UiFont body = font(15);
+    UiFont hint = font(13);
 
     bool err = g_app.error[0] != '\0';
     const char *login_hint = g_app.needs_mfa
@@ -382,7 +402,7 @@ static void build_login(float w, float h) {
     float field_block = ui_f(18 + 40 + 10);
 
     float card_h = pad * 2.0f
-                 + title->info.height + ui_f(6) + sub->info.height + ui_f(14)
+                 + title.height + ui_f(6) + sub.height + ui_f(14)
                  + ui_f(22) + ui_f(18)
                  + (float)field_count * field_block
                  + ui_f(8) + ui_f(44) + ui_f(14)
@@ -397,13 +417,13 @@ static void build_login(float w, float h) {
     {
         float tw = text_width_s(title, "Claycord");
         draw_text(card.x + (card_w - tw) * 0.5f, y, "Claycord", title, C(COLOR_TEXT_BRIGHT));
-        y += title->info.height + ui_f(6);
+        y += title.height + ui_f(6);
     }
     {
         const char *s = "Native Discord client - pure C + Nuklear";
         float tw = text_width_s(sub, s);
         draw_text(card.x + (card_w - tw) * 0.5f, y, s, sub, C(COLOR_TEXT_MUTED));
-        y += sub->info.height + ui_f(14);
+        y += sub.height + ui_f(14);
     }
 
     /* Mode toggle */
@@ -523,9 +543,9 @@ static void channel_row(const Channel *c, size_t index, void *ud) {
         nk_fill_rect(canvas(), row, ui_f(4),
                      sel ? C(COLOR_BG_ACTIVE) : C(COLOR_BG_HOVER));
 
-    struct nk_font *f = font(15);
+    UiFont f = font(15);
     struct nk_color fg = sel ? C(COLOR_TEXT_BRIGHT) : C(COLOR_TEXT_MUTED);
-    float ty = row.y + (row_h - f->info.height) * 0.5f;
+    float ty = row.y + (row_h - f.height) * 0.5f;
     char label[USERNAME_MAX + 4];
     snprintf(label, sizeof label, "# %s", c->name);
     draw_text(row.x + ui_f(10), ty, label, f, fg);
@@ -542,8 +562,8 @@ static void build_channel_list(float x, float y, float w, float h) {
     state_selected_guild_name(gname, sizeof gname);
     if (!gname[0]) str_cpy(gname, sizeof gname, "Direct Messages");
 
-    struct nk_font *bf = font(15);
-    draw_text(x + ui_f(16), y + (ui_f(48) - bf->info.height) * 0.5f, gname, bf,
+    UiFont bf = font(15);
+    draw_text(x + ui_f(16), y + (ui_f(48) - bf.height) * 0.5f, gname, bf,
               C(COLOR_TEXT_BRIGHT));
     nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f, C(COLOR_DIVIDER));
 
@@ -572,8 +592,8 @@ typedef struct {
 } MsgDraw;
 
 static float message_row_height(const Message *m, float body_w) {
-    struct nk_font *body = font(15);
-    float header_h = body->info.height + ui_f(4);
+    UiFont body = font(15);
+    float header_h = body.height + ui_f(4);
     float content_h = 0.0f;
     if (m->content[0])
         content_h = wrap_text(nk_rect(0, 0, body_w, 0), m->content, body,
@@ -596,9 +616,9 @@ static void message_row(const Message *m, void *ud) {
     if (!d->paint) return;
     if (top + row_h < d->y || top > d->y + ui_f(100000)) return;
 
-    struct nk_font *name_f = font(15);
-    struct nk_font *time_f = font(11);
-    struct nk_font *body_f = font(15);
+    UiFont name_f = font(15);
+    UiFont time_f = font(11);
+    UiFont body_f = font(15);
 
     /* Avatar: a circle with the author's initial. */
     struct nk_rect av = nk_rect(d->x, top, avatar, avatar);
@@ -612,11 +632,11 @@ static void message_row(const Message *m, void *ud) {
     char timebuf[16];
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
     float nx = text_x + text_width_s(name_f, m->author_name) + ui_f(8);
-    draw_text(nx, top + (name_f->info.height - time_f->info.height) * 0.5f + ui_f(2),
+    draw_text(nx, top + (name_f.height - time_f.height) * 0.5f + ui_f(2),
               timebuf, time_f, C(COLOR_TEXT_MUTED));
 
     if (m->content[0]) {
-        float cy = top + name_f->info.height + ui_f(4);
+        float cy = top + name_f.height + ui_f(4);
         wrap_text(nk_rect(text_x, cy, body_w, 0), m->content, body_f,
                   C(COLOR_TEXT_NORMAL), true);
     }
@@ -633,9 +653,9 @@ static void build_chat(float x, float y, float w, float h, float dt) {
 
     /* Header */
     {
-        struct nk_font *bf = font(16);
-        struct nk_font *tf = font(13);
-        float ty = y + (ui_f(48) - bf->info.height) * 0.5f;
+        UiFont bf = font(16);
+        UiFont tf = font(13);
+        float ty = y + (ui_f(48) - bf.height) * 0.5f;
         draw_text(x + ui_f(16), ty, "#", bf, C(COLOR_TEXT_BRIGHT));
         float nx = x + ui_f(16) + text_width_s(bf, "# ") + ui_f(4);
         draw_text(nx, ty, cname, bf, C(COLOR_TEXT_BRIGHT));
@@ -643,7 +663,7 @@ static void build_chat(float x, float y, float w, float h, float dt) {
             float tx = nx + text_width_s(bf, cname) + ui_f(12);
             float avail = (x + w) - tx - ui_f(16);
             if (avail > ui_f(60))
-                wrap_text(nk_rect(tx, y + (ui_f(48) - tf->info.height) * 0.5f, avail, 0),
+                wrap_text(nk_rect(tx, y + (ui_f(48) - tf.height) * 0.5f, avail, 0),
                           ctopic, tf, C(COLOR_TEXT_MUTED), true);
         }
         nk_stroke_line(canvas(), x, y + ui_f(48), x + w, y + ui_f(48), 1.0f,
@@ -706,6 +726,10 @@ static void build_chat(float x, float y, float w, float h, float dt) {
         edit->cursor_text_hover = C(COLOR_TEXT_BRIGHT);
         edit->border = 0.0f;
 
+        /* The edit widget measures and draws with the context's style font, so
+         * select the 15px face before drawing it. */
+        nk_app_use_font(g_app_nk, ui_f(15));
+
         nk_layout_space_begin(g_ctx, NK_STATIC, h, 1);
         nk_layout_space_push(g_ctx, box);
 
@@ -726,9 +750,9 @@ static void build_chat(float x, float y, float w, float h, float dt) {
             /* Placeholder. When the box is focused Nuklear already drew a caret
              * at the start of the text, so shift the hint past it instead of
              * painting over it. */
-            struct nk_font *hf = font(15);
+            UiFont hf = font(15);
             float hx = box.x + ui_f(14) + ((res & NK_EDIT_ACTIVE) ? ui_f(9) : 0.0f);
-            draw_text(hx, box.y + (box.h - hf->info.height) * 0.5f, hint_text, hf,
+            draw_text(hx, box.y + (box.h - hf.height) * 0.5f, hint_text, hf,
                       C(COLOR_TEXT_MUTED));
         }
         if (res & NK_EDIT_COMMITTED) g_send_requested = true;
