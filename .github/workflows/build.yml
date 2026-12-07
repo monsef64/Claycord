@@ -123,7 +123,8 @@ jobs:
               tar -C /tmp -xf /tmp/fb.tar.xz
               meson setup /tmp/fb-build /tmp/fribidi-1.0.16 \
                 --default-library=static --buildtype=release \
-                --prefix=/opt/static-text --libdir=lib -Ddocs=false -Dtests=false
+                --prefix=/opt/static-text --libdir=lib \
+                -Ddocs=false -Dtests=false -Dbin=false -Ddeprecated=true
               ninja -C /tmp/fb-build
               sudo ninja -C /tmp/fb-build install
             fi
@@ -141,7 +142,9 @@ jobs:
 
           if [ "$status" -ne 0 ]; then
             echo "::error::static HarfBuzz/FriBidi build failed (status $status)"
-            tail -30 "$log" | while IFS= read -r line; do echo "::error::${line:0:300}"; done
+            grep -n -E "error|Error|fatal|No such file|not found|Permission denied|^\+" "$log" \
+              | tail -15 | while IFS= read -r line; do echo "::error::${line:0:300}"; done
+            tail -40 "$log" | while IFS= read -r line; do echo "::error::${line:0:300}"; done
             exit "$status"
           fi
           tail -6 "$log"
