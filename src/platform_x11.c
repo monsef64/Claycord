@@ -1,8 +1,7 @@
 /*
  * platform_x11.c - the windowed platform: plain Xlib, nothing else.
  *
- * This replaces both raylib (whose software rasteriser used to drive the
- * window) and its RGFW backend. The window owns a malloc'd/XImage framebuffer
+ * The window owns a malloc'd/XImage framebuffer
  * that Nuklear's raw framebuffer backend writes into; each finished frame is
  * blitted with a single XPutImage. No OpenGL context, no XRender, no XShm, no
  * SDL/GLFW: just libX11.

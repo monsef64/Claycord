@@ -1,7 +1,7 @@
 /*
  * platform.h - the tiny window/event layer Claycord sits on.
  *
- * There is no raylib and no SDL: on a real display this is Xlib, and the
+ * On a real display this is Xlib, and the
  * pixel buffer Claycord draws into is a plain malloc'd RGBA array that gets
  * blitted with XPutImage. In headless mode (CI, `--frames`, screenshots)
  * the same array simply lives in memory, so the renderer, the UI code and the

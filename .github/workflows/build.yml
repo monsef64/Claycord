@@ -37,8 +37,8 @@ jobs:
           sudo apt-get update -qq
           # Claycord is CPU-only: Nuklear rasterises into a memory buffer that
           # is blitted with XPutImage, so the only build dependencies are the
-          # X11 headers (window + input) and OpenSSL (HTTPS/WebSocket). There is
-          # no GL, SDL, GLFW or raylib package here on purpose.
+          # X11 headers (window + input) and OpenSSL (HTTPS/WebSocket). No GL or
+          # graphics toolkit package here on purpose.
           # fonts-dejavu-core: the UI bakes a real TrueType face; without one it
           # falls back to Nuklear's 8x8 bitmap font, which is fine but not what
           # the screenshots should show.
@@ -93,7 +93,7 @@ jobs:
           # The whole UI stack is compiled into the binary; linking any of these
           # would mean the "CPU only" promise is broken.
           if ldd claycord | grep -Eiq 'libraylib|libGL|libEGL|libSDL|libglfw'; then
-            echo "::error::claycord links a GL/SDL/raylib shared library; it must stay CPU-only"
+            echo "::error::claycord links a graphics library; it must stay CPU-only"
             exit 1
           fi
           if ! ldd claycord | grep -q 'libX11'; then
@@ -104,7 +104,7 @@ jobs:
             echo "::error::binary does not report the Nuklear software renderer"
             exit 1
           fi
-          echo "OK: Nuklear software rendering compiled in, no GL/SDL/raylib linkage"
+          echo "OK: Nuklear software rendering compiled in, no graphics library linkage"
 
       - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |

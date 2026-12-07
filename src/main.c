@@ -3,8 +3,8 @@
  *
  * The rendering stack is Nuklear (widgets, layout, input) over its raw
  * framebuffer backend (software rasteriser) and a plain Xlib window in the
- * windowed build. There is no raylib, no Clay, no SDL, no OpenGL and no GLFW:
- * every pixel is computed on the CPU and blitted with XPutImage.
+ * windowed build. Every pixel is computed on the CPU and blitted with
+ * XPutImage: no OpenGL, no GPU driver, no graphics toolkit.
  *
  * The headless build links platform_headless.c instead of platform_x11.c and
  * draws into the same memory buffer, which is what makes `make smoke`, the
@@ -95,14 +95,14 @@ static void start_exit_guard(void) {
 
 static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-    printf("UI: Nuklear, rasterised in software - no OpenGL/GPU/SDL/raylib\n\n");
+    printf("UI: Nuklear, rasterised in software - CPU only, no GPU\n\n");
     printf("Usage: claycord [options]\n\n");
     printf("  --token TOKEN        log in with an access token\n");
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
     printf("  --fps N              frame rate cap (default 60)\n");
-    printf("  --theme NAME         palette: graphite (default), mono, midnight,\n");
+    printf("  --theme NAME         palette: discord (default), graphite, mono,\n");
     printf("                       discord; `--theme list` prints them\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --check-token TOKEN  check a token against Discord and exit\n");

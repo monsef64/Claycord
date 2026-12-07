@@ -11,8 +11,8 @@
 #     into a plain pixel array;
 #   * platform_x11.c blits that array to a plain Xlib window with XPutImage.
 #
-# There is no raylib, no Clay, no SDL, no GLFW and no OpenGL: no driver or GPU
-# is involved at any point.
+# Everything is software: no OpenGL, no GPU driver and no graphics toolkit are
+# involved at any point.
 #
 # Requirements
 # ------------

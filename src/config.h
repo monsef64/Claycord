@@ -53,10 +53,10 @@
  * The values live in theme.c and are resolved at runtime, so the palette can be
  * switched with `--theme NAME` (or CLAYCORD_THEME) without a rebuild:
  *
- *   graphite (default) neutral greys, muted slate accent
+ *   discord (default)  Discord's own dark palette with blurple
+ *   graphite           neutral greys, muted slate accent
  *   mono               greys only
  *   midnight           cool blue-grey, steel accent
- *   discord            Discord's own dark palette with blurple
  *
  * Every name expands to a `struct nk_color`, so it can be used anywhere a
  * colour is expected (widget style, canvas primitive, or style table).

@@ -1,11 +1,10 @@
 /*
  * theme.c - the palettes.
  *
- * The default is deliberately neutral: grey surfaces with a muted slate accent.
- * Discord's own blurple (#5865f2) is available as `--theme discord`, but on a
- * full-window software-rendered UI a saturated blue everywhere (buttons, focus
- * rings, selected rows, links) reads as "the whole app is blue", so it is not
- * the default.
+ * `discord` (Discord's own dark palette with blurple #5865f2) is the default,
+ * i.e. the look Claycord has always had. The other three exist because a
+ * saturated accent on every button, focus ring and selected row reads as "the
+ * whole window is blue"; `--theme graphite` is the neutral alternative.
  */
 #include "theme.h"
 
@@ -126,7 +125,7 @@ static const Palette *const PALETTES[] = {
 };
 #define PALETTE_COUNT (sizeof PALETTES / sizeof PALETTES[0])
 
-static const Palette *g_active = &PAL_GRAPHITE;
+static const Palette *g_active = &PAL_DISCORD;
 
 struct nk_color theme_color(enum ThemeSlot slot) {
     if (slot < 0 || slot >= T_COUNT) {

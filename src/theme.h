@@ -42,7 +42,7 @@ struct nk_color theme_color(enum ThemeSlot slot);
  * (the active palette is left untouched). */
 const char *theme_set(const char *name);
 
-/* Name of the active palette, e.g. "graphite". */
+/* Name of the active palette, e.g. "discord". */
 const char *theme_name(void);
 
 /* Print the available palette names on stdout, one per line. */

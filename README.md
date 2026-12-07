@@ -8,7 +8,7 @@ and rasterised entirely on the CPU.
 - **Modern UI** via Nuklear (guild rail, channel list, chat view, composer).
 - **Software rendering only** — Nuklear's raw framebuffer backend paints every
   rectangle, circle, line and glyph into a memory buffer that is blitted to a
-  plain Xlib window with `XPutImage`. No OpenGL, GPU, Mesa, SDL, GLFW or raylib.
+  plain Xlib window with `XPutImage`. No OpenGL, no GPU: the CPU draws it all.
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events.
 
@@ -22,7 +22,7 @@ array. `src/platform_x11.c` hands that array to the X server with a single
 compositor with acceleration, or even a working `/dev/dri` — Claycord runs the
 same way in a VM, over SSH-forwarded X, inside a container and in CI.
 
-There is **no SDL, GLFW or raylib dependency at all** — `ldd claycord` shows only
+There is **no graphics-toolkit dependency at all** — `ldd claycord` shows only
 `libX11`, `libssl`, `libcrypto` and libc. The window, the input method, the
 clipboard and the rasteriser are the only platform-specific parts, and they all
 live in one 400-line file.
@@ -61,7 +61,7 @@ make M32=1      # 32-bit build
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
 ./claycord --fps 30                          # cap the frame rate (default 60)
-./claycord --theme mono                      # pick a palette (graphite is default)
+./claycord --theme graphite                  # pick a palette (discord is default)
 ./claycord --theme list                      # show the palettes
 ./claycord --help
 ```
@@ -69,17 +69,17 @@ make M32=1      # 32-bit build
 ### Theme
 
 The palette is resolved at runtime, so it can be changed without a rebuild
-(`--theme NAME`, or `CLAYCORD_THEME=NAME`). The default, `graphite`, is
-deliberately neutral: grey surfaces with a muted slate accent. Discord's own
-blurple is available but not the default, because a saturated blue on every
-button, focus ring and selected row makes the whole window read as blue.
+(`--theme NAME`, or `CLAYCORD_THEME=NAME`). The default, `discord`, is
+Discord's own dark palette with blurple accents. The alternatives are there for
+when a saturated accent on every button, focus ring and selected row makes the
+whole window read as blue — `graphite` is the neutral one.
 
 | Theme | Look |
 | --- | --- |
-| `graphite` (default) | neutral dark grey surfaces, muted slate accent |
+| `discord` (default) | Discord's dark palette with blurple accents |
+| `graphite` | neutral dark grey surfaces, muted slate accent |
 | `mono` | greys only, light accent, no chroma at all |
 | `midnight` | cool blue-grey surfaces, soft steel accent |
-| `discord` | Discord's dark palette with blurple accents |
 
 ### Keyboard
 
@@ -256,10 +256,11 @@ and produces a GitHub Release on version tags (`v*`):
 
 Each job:
 
-1. Installs only `libx11-dev` and `libssl-dev` — no GL, GLFW, SDL or raylib.
+1. Installs only `libx11-dev` and `libssl-dev` — no GL and no graphics toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
-3. Fails if the binary links `libGL`, `libEGL`, `libSDL`, `libglfw` or a shared
-   `libraylib`, and checks that the software renderer string is compiled in.
+3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
+   `libglfw`, `libraylib`), and checks that the software renderer string is
+   compiled in.
 4. Runs the headless render self-test and a windowed `Xvfb` render test,
    asserting the frame is not blank and uploading the PNGs.
 5. Uploads the binary as a release artifact.

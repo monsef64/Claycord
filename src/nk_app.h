@@ -10,7 +10,7 @@
  *
  * Nuklear's raw framebuffer backend does the rasterising: filled rects,
  * rounded corners, circles, lines and glyph blitting, all on the CPU. Nothing
- * here touches OpenGL, SDL, GLFW or raylib.
+ * here needs a GPU or a graphics toolkit.
  */
 #ifndef CLAYCORD_NK_APP_H
 #define CLAYCORD_NK_APP_H
