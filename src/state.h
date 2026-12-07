@@ -66,6 +66,9 @@ typedef struct {
     int type;       /* Discord channel type (0=text, 2=voice, 4=category, ...) */
     char topic[1024];
     MessageList messages;
+    /* History pagination: set once a request came back with a short page,
+     * which means there is nothing older to ask for. */
+    bool history_end;
 } Channel;
 
 typedef struct {
@@ -129,6 +132,17 @@ Channel *state_add_channel(const char *guild_id, const char *id,
                            const char *name, int type, const char *topic);
 void state_add_message(const char *channel_id, const Message *m);
 
+/* Insert a message *in front* of the ones we hold - history pages fetched with
+ * `before=` arrive older than everything on screen. Keeps the list in time
+ * order, ignores ids we already have, and does not ask the UI to scroll to the
+ * bottom (which state_add_message() does, because a live message is new). */
+void state_add_older_message(const char *channel_id, const Message *m);
+
+/* Record that a channel's history has (or has not) reached its beginning, so
+ * the UI stops asking for pages that cannot exist. */
+void state_set_history_end(const char *channel_id, bool end);
+bool state_history_end(const char *channel_id);
+
 /* ---- readers (UI thread) ------------------------------------------------ */
 /* Callbacks are invoked with the model mutex held; they must not call any
  * other state_* function (that would deadlock). */
@@ -148,6 +162,13 @@ void state_for_each_message(StateMessageFn fn, void *userdata);
 
 size_t state_guild_count(void);
 size_t state_selected_message_count(void);
+
+/* Id of the oldest message we hold for the selected channel ("" when empty),
+ * which is the `before` cursor for the next page. */
+bool state_selected_oldest_message_id(char *out, size_t out_sz);
+
+/* Id of the oldest message held for any channel (used by the tests). */
+bool state_oldest_message_id(const char *channel_id, char *out, size_t out_sz);
 
 /* Bumped by every change to the model. The frame loop compares it to decide
  * whether the window has anything new to draw. */
@@ -183,6 +204,14 @@ void state_select_guild(int index);
  * user has no DMs (the current selection is then left alone). */
 bool state_select_dm(void);
 void state_select_channel(int index);
+
+/* True when the open channel belongs to the Direct Messages list. */
+bool state_selected_is_dm(void);
+
+/* A send that Discord rejected: the net thread hands the text back so the
+ * composer can be filled again instead of losing what was typed. */
+void state_note_failed_send(const char *text);
+bool state_take_failed_send(char *out, size_t out_sz);
 
 /* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).
  * Development aid so the main screen can be inspected without Discord. */

@@ -26,6 +26,11 @@ bool discord_login_credentials(const char *email, const char *password,
 /* Ask the network thread to lazily load a channel's history (idempotent-ish). */
 void discord_fetch_messages(const char *channel_id);
 
+/* Load the page *before* `before_id` and insert it in front of what we hold.
+ * The UI calls this when the message list is scrolled to the top. A page with
+ * fewer than PAGE messages marks the channel's history as complete. */
+void discord_fetch_older(const char *channel_id, const char *before_id);
+
 /* Ask the network thread for a guild's channel list (GET /guilds/{id}/channels).
  * Called when a server is selected, so the sidebar fills in even when
  * GUILD_CREATE is late or never arrives. */

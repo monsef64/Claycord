@@ -14,6 +14,12 @@ presented through **OpenGL** when the X server offers GLX.
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
   bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+- **Sending**: one text box at the bottom of the conversation - `Enter` posts to
+  whatever is open, a server channel or a direct message. The message appears
+  the moment Discord answers, and a rejected send says why instead of losing
+  the text.
+- **History on demand**: 50 messages arrive with the channel; scrolling to the
+  top asks for the page before it, and the line you were reading stays put.
 - **Attachments**: drag a file onto the window, click the paperclip, or paste a
   path with Ctrl+V; files upload with the message as a multipart POST.
 - **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
@@ -309,6 +315,11 @@ the real binary against it. The mock behaves like Discord's edge: TLS,
 check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
 session screen actually renders content.
 
+It also sends messages (in a server channel and in a direct message, including a
+rejected one that has to put the text back) and pages back through a
+122-message channel until the beginning is reached, checking that the line being
+read stays where it was.
+
 It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
 so avatars and guild icons are really downloaded and PNG-decoded offline. Run
 `make e2e` and read its last line; each clause is a check that failed at least
@@ -373,6 +384,37 @@ and clamps the offset, its result is read back as the target, and the offset
 that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
 constant). Repeated notches accumulate onto the target rather than the lagging
 drawn value, so a fast scroll does not stutter, and drag momentum still works.
+
+## Sending, and scrolling back
+
+The composer is one text field under the message list and it is the same box in
+a server channel and in a direct message - nothing about sending depends on
+where you are. `Enter` posts the text (and any attachments) to the channel that
+is open. Focus is in the box from the moment a conversation opens, so typing
+works without clicking first.
+
+The box is cleared when the message is handed to the network thread, and the
+reply body comes back from `POST /channels/{id}/messages` and is added to the
+list straight away; the gateway echoes the same message a moment later and the
+duplicate is dropped by id, so nothing shows twice. If the POST fails the text
+is put back in the box, the caret goes to the end, and the reason appears above
+it ("Message not sent: Missing Access", for example) - a send that reached
+nobody must not look like a send, and must not eat what was typed either.
+
+History is fetched lazily. Opening a channel asks for the newest 50
+(`?limit=50`); when the list is scrolled to the top, `history_step()` in
+`ui.c` asks the network thread for the page before the oldest message it has
+(`?before=<id>`). Discord answers newest-first and the client inserts the page
+in front, sorted by timestamp, so a slow page cannot land out of order.
+
+The page arriving must not throw the reader back to the top of the channel: the
+height the list grew by is measured from the scroll container's content
+dimensions, and the offset is shifted down by exactly that much before the next
+frame is drawn (`scroll_shift()`), which is why the line you were reading stays
+under the pointer. A short page (fewer than 50) means the beginning of the
+channel; from then on no more requests are made. Rows are only built for what
+is visible, so measuring the content - rather than the position of a particular
+row - is what makes this work with the message list virtualisation.
 
 ## Emoji, reactions and replies
 
