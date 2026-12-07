@@ -165,22 +165,30 @@ jobs:
       - name: Arabic shaping (HarfBuzz + FriBidi)
         if: matrix.bits == '64'
         run: |
-          set -euo pipefail
-          if ! grep -q "bidi+shaping on" selftest.log; then
-            echo "::error::HarfBuzz/FriBidi were not compiled in - Arabic will not join"
-            exit 1
-          fi
-          # The demo has a line that mixes Arabic, Latin and a number, i.e. the
-          # case where bidi and shaping have to agree. Render it and keep the
-          # PNG as an artifact so the result can be looked at, not just trusted.
-          # What the pipeline did, in numbers: shaped narrower than isolated
-          # letters (joining), and a mixed Arabic/Latin line whose visual order
-          # starts with the Latin word (bidi). A picture cannot prove either.
-          ./build/claycord-headless --text-probe "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 Claycord 0.2" | tee arabic.log
-          grep -q "text-probe: shaping=on" arabic.log
-          grep -q "(joined)" arabic.log
-          grep -q "text-probe: base direction RTL" arabic.log
-          grep -q "text-probe: visual order: U+0043" arabic.log
+          # Build the Arabic word with printf: bash does not expand \xHH inside
+          # double quotes, and a literal "\xD9\x85..." would test nothing.
+          arabic=$(printf '\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7')
+          printf 'probing: %s Claycord 0.2\n' "$arabic"
+          ./build/claycord-headless --text-probe "$arabic Claycord 0.2" > arabic.log 2>&1 || true
+          cat arabic.log
+          # Make the numbers reachable when only annotations are: job logs are
+          # not always downloadable from automation.
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::notice::$line"
+          done < arabic.log
+
+          fail=0
+          grep -q "text-probe: shaping=on" arabic.log ||
+            { echo "::error::HarfBuzz/FriBidi were not compiled in - Arabic will not join"; fail=1; }
+          grep -q "(joined)" arabic.log ||
+            { echo "::error::Arabic did not join: the shaped line is not narrower than its isolated letters"; fail=1; }
+          grep -q "text-probe: base direction RTL" arabic.log ||
+            { echo "::error::bidi did not resolve the paragraph to RTL"; fail=1; }
+          grep -q "text-probe: visual order: U+0043" arabic.log ||
+            { echo "::error::the Latin word is not first in the visual order (bidi reordering is wrong)"; fail=1; }
+          [ "$fail" -eq 0 ] || exit 1
+
+          # The demo has the same mixed line; keep the PNG as an artifact.
           CLAYCORD_DEMO=1 ./build/claycord-headless --width 1280 --height 800 \
             --frames 6 --screenshot build/arabic.png | tee -a arabic.log
           test -s build/arabic.png || { echo "::error::no Arabic screenshot"; exit 1; }
