@@ -85,49 +85,60 @@ jobs:
           # Ubuntu's libharfbuzz-dev ships no static archive, and the release
           # binary is supposed to run without libharfbuzz.so.0 installed. Build
           # a minimal static HarfBuzz (no freetype/glib/icu/cairo: the shaper
-          # does not need them) and a static FriBidi into /usr/local.
+          # does not need them) and a static FriBidi into /opt/static-text.
           #
-          # Everything is logged to a file and replayed as annotations: job logs
-          # are not always downloadable, annotations always are.
+          # --libdir=lib matters: on Debian-ish systems meson would otherwise
+          # install into $prefix/lib/x86_64-linux-gnu and pkg-config would go
+          # on resolving the *system* harfbuzz, so the archive would never be
+          # found. Everything is logged and replayed as annotations, because
+          # job logs are not always downloadable from automation.
           set -o pipefail
-          log=/tmp/hb-static.log
+          log=/tmp/static-text.log
           : > "$log"
           status=0
           (
             set -eux
             sudo apt-get install -y --no-install-recommends ninja-build pkg-config
-            python3 -m pip install --quiet --break-system-packages meson || sudo apt-get install -y meson
+            python3 -m pip install --quiet --break-system-packages meson \
+              || sudo apt-get install -y meson
             meson --version
-            hb_libdir=$(pkg-config --variable=libdir harfbuzz)
-            echo "system harfbuzz libdir: $hb_libdir"
-            if [ ! -f "$hb_libdir/libharfbuzz.a" ]; then
+
+            if [ ! -f /opt/static-text/lib/libharfbuzz.a ]; then
               curl -sSL -o /tmp/hb.tar.xz \
                 https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz
               tar -C /tmp -xf /tmp/hb.tar.xz
               meson setup /tmp/hb-build /tmp/harfbuzz-10.1.0 \
-                --default-library=static --buildtype=release --prefix=/usr/local \
+                --default-library=static --buildtype=release \
+                --prefix=/opt/static-text --libdir=lib \
                 -Dtests=disabled -Ddocs=disabled -Dutilities=disabled \
                 -Dintrospection=disabled -Dfreetype=disabled -Dglib=disabled \
                 -Dgobject=disabled -Dicu=disabled -Dcairo=disabled -Dgraphite2=disabled
               ninja -C /tmp/hb-build
               sudo ninja -C /tmp/hb-build install
             fi
-            fb_libdir=$(pkg-config --variable=libdir fribidi)
-            echo "system fribidi libdir: $fb_libdir"
-            if [ ! -f "$fb_libdir/libfribidi.a" ]; then
+
+            if [ ! -f /opt/static-text/lib/libfribidi.a ]; then
               curl -sSL -o /tmp/fb.tar.xz \
                 https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
               tar -C /tmp -xf /tmp/fb.tar.xz
               meson setup /tmp/fb-build /tmp/fribidi-1.0.16 \
-                --default-library=static --buildtype=release --prefix=/usr/local \
-                -Ddocs=false -Dtests=false
+                --default-library=static --buildtype=release \
+                --prefix=/opt/static-text --libdir=lib -Ddocs=false -Dtests=false
               ninja -C /tmp/fb-build
               sudo ninja -C /tmp/fb-build install
             fi
-            sudo ldconfig
-            ls -l "$(pkg-config --variable=libdir harfbuzz)/libharfbuzz.a" \
-                  "$(pkg-config --variable=libdir fribidi)/libfribidi.a"
+
+            ls -l /opt/static-text/lib/libharfbuzz.a /opt/static-text/lib/libfribidi.a
+
+            # From here on every step resolves harfbuzz/fribidi to the static
+            # copies, which is what makes STATIC_HB work in the Makefile.
+            echo "PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+
+            libdir=$(PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig pkg-config --variable=libdir harfbuzz)
+            echo "resolved harfbuzz libdir: $libdir"
+            test "$libdir" = "/opt/static-text/lib"
           ) >> "$log" 2>&1 || status=$?
+
           if [ "$status" -ne 0 ]; then
             echo "::error::static HarfBuzz/FriBidi build failed (status $status)"
             tail -30 "$log" | while IFS= read -r line; do echo "::error::${line:0:300}"; done
