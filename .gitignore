@@ -8,8 +8,8 @@ build/
 build-*/
 
 # Local build dirs (raylib source checkouts during manual experiments)
-raylib/
-raylib-install/
+/raylib/
+/raylib-install/
 
 # Editor / OS
 .vscode/
