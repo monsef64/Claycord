@@ -85,8 +85,13 @@ jobs:
               grep -nE "error:|undefined reference|cannot find|No such file|collect2:|make: \*|In file included|fatal error" claycord-build.log | head -150
               echo '```'
             } > /tmp/comment.md
-            gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
-              -f "body=@/tmp/comment.md" || true
+            python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
+            curl -sS -w "\nHTTP_CODE:%{http_code}\n" -X POST \
+              "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @/tmp/comment.json || true
             exit 1
           fi
           cp claycord "claycord-${{ matrix.label }}${{ matrix.ext }}"
