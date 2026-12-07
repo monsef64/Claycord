@@ -79,7 +79,8 @@ ifeq ($(STATIC_HB),1)
   HB_STATIC_DEPS := $(shell pkg-config --libs --static harfbuzz fribidi 2>/dev/null \
                       | tr ' ' '\n' | grep -v -e '^-lharfbuzz$$' -e '^-lfribidi$$' \
                       | tr '\n' ' ')
-  HB_LIBS := -Wl,-Bstatic -lharfbuzz -lfribidi -Wl,-Bdynamic $(HB_STATIC_DEPS) -lm
+  HB_LIBS := -L$(HB_LIBDIR) -Wl,-Bstatic -lharfbuzz -L$(FB_LIBDIR) -lfribidi \
+             -Wl,-Bdynamic $(HB_STATIC_DEPS) -lm
 endif
 
 # Application include paths. -Isrc must come first so our config.h wins over any

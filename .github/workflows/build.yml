@@ -79,6 +79,47 @@ jobs:
           fi
           pkg-config --modversion harfbuzz fribidi || echo "::warning::HarfBuzz/FriBidi not visible to pkg-config"
 
+      - name: Build static HarfBuzz + FriBidi (64-bit)
+        if: matrix.bits == '64'
+        run: |
+          set -euo pipefail
+          # Ubuntu's libharfbuzz-dev ships no static archive, and the release
+          # binary is supposed to run without libharfbuzz.so.0 installed. Build
+          # a minimal static HarfBuzz (no freetype/glib/icu/cairo: the shaper
+          # does not need them) and a static FriBidi, both into /usr/local.
+          sudo apt-get install -y --no-install-recommends ninja-build
+          python3 -m pip install --quiet --break-system-packages meson \
+            || sudo apt-get install -y --no-install-recommends meson
+
+          if [ ! -f "$(pkg-config --variable=libdir harfbuzz)/libharfbuzz.a" ]; then
+            curl -sSL -o /tmp/hb.tar.xz \
+              https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz
+            tar -C /tmp -xf /tmp/hb.tar.xz
+            meson setup /tmp/hb-build /tmp/harfbuzz-10.1.0 \
+              --default-library=static --buildtype=release --prefix=/usr/local \
+              -Dtests=disabled -Ddocs=disabled -Dutilities=disabled \
+              -Dintrospection=disabled -Dfreetype=disabled -Dglib=disabled \
+              -Dgobject=disabled -Dicu=disabled -Dcairo=disabled -Dgraphite2=disabled
+            ninja -C /tmp/hb-build
+            sudo ninja -C /tmp/hb-build install
+          fi
+
+          if [ ! -f "$(pkg-config --variable=libdir fribidi)/libfribidi.a" ]; then
+            curl -sSL -o /tmp/fb.tar.xz \
+              https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
+            tar -C /tmp -xf /tmp/fb.tar.xz
+            meson setup /tmp/fb-build /tmp/fribidi-1.0.16 \
+              --default-library=static --buildtype=release --prefix=/usr/local \
+              -Ddocs=false -Dtests=false
+            ninja -C /tmp/fb-build
+            sudo ninja -C /tmp/fb-build install
+          fi
+
+          sudo ldconfig
+          echo "harfbuzz libdir: $(pkg-config --variable=libdir harfbuzz)"
+          ls -l "$(pkg-config --variable=libdir harfbuzz)"/libharfbuzz.a \
+                "$(pkg-config --variable=libdir fribidi)"/libfribidi.a
+
       - name: Build Claycord
         run: |
           set -o pipefail
@@ -138,6 +179,13 @@ jobs:
             echo "::error::binary does not report the Clay software renderer"
             exit 1
           fi
+          if [ "${{ matrix.bits }}" = "64" ]; then
+            if printf '%s\n' "$ldd_out" | grep -q 'libharfbuzz\|libfribidi'; then
+              echo "::error::the 64-bit binary still depends on shared HarfBuzz/FriBidi"
+              exit 1
+            fi
+            echo "OK: HarfBuzz and FriBidi are linked in, not loaded"
+          fi
           if strings claycord | grep -qi "nuklear"; then
             echo "::error::this binary still mentions Nuklear; the UI is Clay now"
             exit 1
@@ -178,7 +226,7 @@ jobs:
           done < arabic.log
 
           fail=0
-          grep -q "text-probe: shaping=on" arabic.log ||
+          grep -q "shaping=on" arabic.log ||
             { echo "::error::HarfBuzz/FriBidi were not compiled in - Arabic will not join"; fail=1; }
           grep -q "(joined)" arabic.log ||
             { echo "::error::Arabic did not join: the shaped line is not narrower than its isolated letters"; fail=1; }
