@@ -72,9 +72,76 @@ static void init_super(void) {
                   strlen(SUPER_PROPERTIES), g_super_hdr + off);
 }
 
+/* Discord tokens are copied by hand, so they arrive with all sorts of baggage:
+ * trailing newlines, surrounding quotes, a "Bearer "/"Bot " prefix, or a stray
+ * space from a wrapped terminal. Every one of those makes the Authorization
+ * header invalid and Discord answers 401 - which looks exactly like a bad
+ * token. Strip them before the token is used. */
+static void normalize_token(const char *in, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!in) return;
+
+    const char *p = in;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '"' || *p == '\'') {
+        char quote = *p++;
+        size_t n = 0;
+        while (p[n] && p[n] != quote && n + 1 < out_sz) { out[n] = p[n]; n++; }
+        out[n] = '\0';
+    } else {
+        size_t n = 0;
+        while (p[n] && n + 1 < out_sz) { out[n] = p[n]; n++; }
+        out[n] = '\0';
+    }
+
+    /* Drop a trailing CR/LF/spaces. */
+    size_t len = strlen(out);
+    while (len > 0) {
+        char c = out[len - 1];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') out[--len] = '\0';
+        else break;
+    }
+
+    /* Drop an "Authorization:"/"Bearer "/"Bot "/"token " prefix. */
+    for (;;) {
+        if (strncasecmp(out, "authorization:", 14) == 0) {
+            memmove(out, out + 14, strlen(out + 14) + 1);
+        } else if (strncasecmp(out, "bearer ", 7) == 0) {
+            memmove(out, out + 7, strlen(out + 7) + 1);
+        } else if (strncasecmp(out, "bot ", 4) == 0) {
+            memmove(out, out + 4, strlen(out + 4) + 1);
+        } else if (strncasecmp(out, "token ", 6) == 0) {
+            memmove(out, out + 6, strlen(out + 6) + 1);
+        } else {
+            break;
+        }
+        while (*out == ' ' || *out == '\t') memmove(out, out + 1, strlen(out + 1) + 1);
+    }
+}
+
 static void set_auth(const char *token) {
-    str_cpy(g_app.token, sizeof g_app.token, token);
-    snprintf(g_auth_hdr, sizeof g_auth_hdr, "Authorization: %s", token);
+    char clean[TOKEN_MAX];
+    normalize_token(token, clean, sizeof clean);
+    str_cpy(g_app.token, sizeof g_app.token, clean);
+    snprintf(g_auth_hdr, sizeof g_auth_hdr, "Authorization: %s", clean);
+
+    /* Stderr breadcrumbs: the token itself is never printed, only its shape. */
+    size_t raw_len = token ? strlen(token) : 0;
+    size_t len = strlen(clean);
+    if (len != raw_len)
+        fprintf(stderr, "claycord: token normalised before use (%zu -> %zu chars)\n",
+                raw_len, len);
+    else
+        fprintf(stderr, "claycord: using token of %zu chars\n", len);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)clean[i];
+        if (c == ' ' || c == '\t' || c < 33 || c > 126) {
+            fprintf(stderr, "claycord: warning - token contains a %s at offset %zu\n",
+                    c == ' ' ? "space" : (c == '\t' ? "tab" : "non-ASCII byte"), i);
+            break;
+        }
+    }
 }
 
 static int build_headers(char **hdrs, int max, bool with_auth) {
@@ -85,20 +152,47 @@ static int build_headers(char **hdrs, int max, bool with_auth) {
     return n;
 }
 
-static bool rest_get_json(const char *url, cJSON **out) {
-    *out = NULL;
+/* Like rest_get_json(), but keeps the HTTP status and a short excerpt of the
+ * response body so callers can tell "bad token" from "no network", "rate
+ * limited" or "Cloudflare said no". */
+static bool rest_get_json_code(const char *url, cJSON **out, long *code,
+                               char *note, size_t note_sz) {
+    if (out) *out = NULL;
+    if (code) *code = -1;
+    if (note && note_sz) note[0] = '\0';
+
     char *hdrs[8];
     int n = build_headers(hdrs, 8, true);
     HttpResponse r;
-    if (!http_request("GET", url, NULL, (const char **)hdrs, n, &r))
+    if (!http_request("GET", url, NULL, (const char **)hdrs, n, &r)) {
+        if (note && note_sz) str_cpy(note, note_sz, "no HTTP response (network/TLS failure)");
         return false;
+    }
+
     bool ok = false;
+    if (code) *code = r.code;
     if (r.body) {
         cJSON *parsed = cJSON_Parse(r.body);
-        if (parsed) { *out = parsed; ok = true; }
+        if (parsed) { if (out) *out = parsed; ok = true; }
+    }
+    if (note && note_sz) {
+        if (r.body && r.body[0]) {
+            /* Discord answers {"message": "...", "code": 0} */
+            cJSON *j = cJSON_Parse(r.body);
+            const char *msg = j ? j_get_str(j, "message") : NULL;
+            if (msg) str_cpy(note, note_sz, msg);
+            else snprintf(note, note_sz, "%.200s", r.body);
+            if (j) cJSON_Delete(j);
+        } else {
+            str_cpy(note, note_sz, "empty response body");
+        }
     }
     http_response_free(&r);
     return ok;
+}
+
+static bool rest_get_json(const char *url, cJSON **out) {
+    return rest_get_json_code(url, out, NULL, NULL, 0);
 }
 
 /* ---- REST endpoints ------------------------------------------------------ */
@@ -135,11 +229,51 @@ static bool get_gateway_url(char *out, size_t out_sz) {
     return true;
 }
 
+/* Turn an HTTP status into something a user can act on. Before this, every
+ * failure - DNS, TLS, 429, 403 - was reported as "Invalid token". */
+static void auth_error_message(long code, const char *note) {
+    switch (code) {
+        case 200:
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Discord sent a response Claycord cannot parse: see the terminal");
+            break;
+        case 401:
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Discord rejected the token: invalid or expired (HTTP 401)");
+            break;
+        case 403:
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Discord refused the request (HTTP 403): see the terminal");
+            break;
+        case 429:
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Rate limited by Discord (HTTP 429): retry in a minute");
+            break;
+        case -1:
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "Cannot reach discord.com (network/TLS): see the terminal");
+            break;
+        default:
+            snprintf(g_app.error, sizeof g_app.error,
+                     "Discord returned HTTP %ld: %.120s", code,
+                     (note && note[0]) ? note : "no details");
+            break;
+    }
+}
+
 static bool get_me(void) {
     char url[512];
     snprintf(url, sizeof url, "%s/users/@me", DISCORD_API_BASE);
     cJSON *j = NULL;
-    if (!rest_get_json(url, &j)) return false;
+    long code = -1;
+    char note[512];
+    if (!rest_get_json_code(url, &j, &code, note, sizeof note) ||
+        !j || code != 200) {
+        fprintf(stderr, "claycord: GET /users/@me -> HTTP %ld  %s\n", code, note);
+        auth_error_message(code, note);
+        if (j) cJSON_Delete(j);
+        return false;
+    }
     j_copy_str(j, "id", g_app.user_id, sizeof g_app.user_id);
     const char *global = j_get_str(j, "global_name");
     j_copy_str(j, global ? "global_name" : "username", g_app.user_name,
@@ -463,7 +597,7 @@ static void *net_thread(void *arg) {
      * the click handler froze the window - the "not responding" symptom. */
     if (!get_me()) {
         if (!g_app.error[0])
-            str_cpy(g_app.error, sizeof g_app.error, "Invalid or expired token");
+            str_cpy(g_app.error, sizeof g_app.error, "Token check failed");
         g_app.logged_in = false;
         g_app.connecting = false;
         g_running = false;
@@ -567,6 +701,69 @@ static bool start_session(const char *token) {
     /* Detached: a failed login can be retried without leaking the old thread. */
     pthread_detach(thread);
     return true;
+}
+
+bool discord_check_token(const char *token) {
+    char clean[TOKEN_MAX];
+    normalize_token(token, clean, sizeof clean);
+
+    size_t len = strlen(clean);
+    bool has_space = false, has_non_ascii = false;
+    for (const char *p = clean; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t') has_space = true;
+        else if (c < 33 || c > 126) has_non_ascii = true;
+    }
+
+    printf("token: %zu characters, embedded whitespace: %s, non-ASCII: %s\n",
+           len, has_space ? "yes" : "no", has_non_ascii ? "yes" : "no");
+    if (token && strcmp(clean, token) != 0)
+        printf("token: normalised (trimmed whitespace/quotes/prefix before use)\n");
+    if (len == 0) {
+        printf("token: empty\n");
+        return false;
+    }
+    if (len < 50)
+        printf("token: note - Discord user tokens are usually 59-80 characters\n");
+    if (strncmp(clean, "mfa.", 4) == 0)
+        printf("token: note - this looks like a 2FA ticket, not an account token\n");
+    if (has_space || has_non_ascii)
+        printf("token: note - stray characters will be stripped before the request\n");
+
+    printf("checking %s/users/@me ...\n", DISCORD_API_BASE);
+    fflush(stdout);
+
+    init_super();
+    set_auth(clean);
+
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me", DISCORD_API_BASE);
+
+    cJSON *j = NULL;
+    long code = -1;
+    char note[512];
+    bool parsed = rest_get_json_code(url, &j, &code, note, sizeof note);
+
+    printf("HTTP status: %ld\n", code);
+    if (note[0]) printf("Discord says: %s\n", note);
+
+    bool ok = parsed && j && (code == 200);
+    if (ok) {
+        char name[USERNAME_MAX] = "";
+        j_copy_str(j, "username", name, sizeof name);
+        printf("result: token accepted (logged in as %s)\n", name);
+    } else {
+        auth_error_message(code, note);
+        printf("result: %s\n", g_app.error);
+        if (code == 403)
+            printf("        (a token from a browser session is refused if the account\n"
+                   "         is flagged, or if Cloudflare wants a human check)\n");
+        if (code == -1)
+            printf("        (nothing reached discord.com - check DNS, proxy and the\n"
+                   "         CA bundle; CLAYCORD_INSECURE=1 skips certificate checks)\n");
+    }
+    if (j) cJSON_Delete(j);
+    return ok;
 }
 
 bool discord_login_token(const char *token) {

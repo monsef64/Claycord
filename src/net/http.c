@@ -142,8 +142,9 @@ bool http_request(const char *method, const char *url, const char *body,
 #define APP(...) do { off += snprintf(req + off, req_cap - off, __VA_ARGS__); } while (0)
     APP("%s %s HTTP/1.1\r\n", method, path);
     APP("Host: %s\r\n", host);
-    APP("User-Agent: Claycord/%s (Linux; x64)\r\n", CLAYCORD_VERSION);
+    APP("User-Agent: %s\r\n", DISCORD_USER_AGENT);
     APP("Accept: */*\r\n");
+    APP("Accept-Language: %s\r\n", DISCORD_ACCEPT_LANGUAGE);
     APP("Connection: close\r\n");
     if (body) {
         APP("Content-Type: application/json\r\n");

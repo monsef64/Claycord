@@ -171,6 +171,7 @@ static void print_usage(void) {
     printf("  --fps N              frame rate cap (default 60; lower it if the\n");
     printf("                       window feels sluggish on a slow X server)\n");
     printf("  --debug-input        print mouse/keyboard state once a second\n");
+    printf("  --check-token TOKEN  check a token against Discord and exit\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
@@ -186,6 +187,7 @@ int main(int argc, char **argv) {
     float scale = 0.0f;             /* 0 = derive from the window height */
     int fps = 60;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
+    const char *check_token = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
@@ -203,6 +205,12 @@ int main(int argc, char **argv) {
             fps = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--debug-input") == 0) {
             debug_input = true;
+        } else if (strcmp(argv[i], "--check-token") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "claycord: --check-token needs a token\n");
+                return 2;
+            }
+            check_token = argv[++i];
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -218,6 +226,9 @@ int main(int argc, char **argv) {
 
     if (width < 320) width = 320;
     if (height < 240) height = 240;
+
+    /* Token check: no window, no raylib, just the HTTP round trip. */
+    if (check_token) return discord_check_token(check_token) ? 0 : 1;
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(width, height, "Claycord");

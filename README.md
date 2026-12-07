@@ -94,6 +94,44 @@ If `textEvents` stays 0, the X input method is not delivering characters and
 claycord falls back to mapping key codes to US-layout characters, so typing
 still works.
 
+### When the token is rejected
+
+A "token rejected" message used to cover every possible failure, including a
+machine with no network. Claycord now reports what actually happened, both in
+the window and on stderr:
+
+| Message | Meaning |
+| --- | --- |
+| `invalid or expired (HTTP 401)` | Discord got the request and refused the token |
+| `refused the request (HTTP 403)` | token blocked, or a Cloudflare/human check |
+| `rate limited (HTTP 429)` | too many attempts, wait a minute |
+| `cannot reach discord.com` | DNS, TLS handshake or timeout - nothing reached Discord |
+| `HTTP 5xx` / `HTTP 000` | Discord is down or answered with a non-JSON body |
+
+To check a token without opening a window:
+
+```sh
+./claycord --check-token <YOUR_DISCORD_TOKEN>
+```
+
+```
+token: 72 characters, embedded whitespace: no, non-ASCII: no
+checking https://discord.com/api/v10/users/@me ...
+HTTP status: 200
+result: token accepted (logged in as alice)
+```
+
+The check also prints a warning when the token is shorter than the usual
+59-80 characters (a paste that lost its tail), when it looks like an `mfa.`
+ticket, and when stray whitespace, quotes, or a `Bearer `/`Bot ` prefix had to
+be stripped. Those are stripped automatically before the request is sent, since
+any of them would otherwise produce a genuine 401.
+
+If the terminal shows `connect failed` or `TLS handshake failed`, the problem is
+the network, not the token. `CLAYCORD_INSECURE=1` skips certificate
+verification for a proxy that re-signs traffic, and `HTTPS_PROXY` is not used -
+Claycord connects to discord.com directly.
+
 ### Text size and sharpness
 
 The layout is authored for a ~620px-tall window and scaled with the window

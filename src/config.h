@@ -11,6 +11,12 @@
 #define DISCORD_API_BASE "https://discord.com/api/v10"
 #define DISCORD_CDN_BASE "https://cdn.discordapp.com"
 #define DISCORD_GATEWAY_PATH "/gateway" /* user-account gateway */
+/* Discord's API answers 403/400 to clients that do not look like a browser, so
+ * send the same user agent the X-Super-Properties below claims to be. */
+#define DISCORD_USER_AGENT                                                     \
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "   \
+    "Chrome/120.0.0.0 Safari/537.36"
+#define DISCORD_ACCEPT_LANGUAGE "en-US,en;q=0.9" 
 #define WS_HANDSHAKE_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /* ---- Discord gateway intents (user account) ----------------------------- */

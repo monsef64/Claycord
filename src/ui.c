@@ -309,10 +309,12 @@ static void build_login_screen(void) {
                                                               : login_hint);
                 CLAY_AUTO_ID({ .layout = { .sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                    .padding = CLAY_PADDING_ALL(ui_f(4)) } }) {
+                    /* Wrapped: error messages now carry the HTTP status and
+                     * Discord's own wording, which does not fit on one line. */
                     CLAY_TEXT(CSTR(msg),
-                              TXT(13, err ? C(COLOR_RED)
-                                          : (g_app.status_text[0] ? C(COLOR_GREEN)
-                                                                  : C(COLOR_TEXT_MUTED))));
+                              TXT_WRAP(13, err ? C(COLOR_RED)
+                                               : (g_app.status_text[0] ? C(COLOR_GREEN)
+                                                                       : C(COLOR_TEXT_MUTED))));
                 }
             }
         }
