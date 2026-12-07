@@ -79,15 +79,25 @@
      // NOTE: Some OpenGL context attributes must be set before window creation
      // Check selection OpenGL version
      RGFW_glHints *hints = RGFW_getGlobalHints_OpenGL();
-@@ -1805,6 +1824,7 @@
+@@ -1805,8 +1824,17 @@
      }
      if (FLAG_IS_SET(CORE.Window.flags, FLAG_MSAA_4X_HINT)) hints->samples = 4;
      RGFW_setGlobalHints_OpenGL(hints);
 +#endif
  
++#if defined(RAYLIB_RGFW_NO_GL)
++    // Claycord patch: without a GL backend there is no context behind
++    // RGFW_windowOpenGL, and RGFW would defer window creation to that context
++    // (leaving an invalid window). Let RGFW/X11 create a plain window instead;
++    // rlsw blits its framebuffer into it.
++    platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags);
++#else
      platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags | RGFW_windowOpenGL);
++#endif
  
-@@ -1818,7 +1838,9 @@
+ #ifndef PLATFORM_WEB_RGFW
+     i32 screenSizeWidth;
+@@ -1818,7 +1846,9 @@
      CORE.Window.display.width = CORE.Window.screen.width;
      CORE.Window.display.height = CORE.Window.screen.height;
  #endif
@@ -97,7 +107,7 @@
  
      // Check surface and context activation
      if (platform.window != NULL)
-@@ -1839,7 +1861,9 @@
+@@ -1839,7 +1869,9 @@
      // NOTE: RGFW's exit key is distinct from raylib's exit key and
      // must be set to NULL to not interfere
      RGFW_window_setExitKey(platform.window, RGFW_keyNULL);
@@ -107,7 +117,7 @@
  
      //----------------------------------------------------------------------------
  
-@@ -1933,7 +1957,9 @@
+@@ -1933,7 +1965,9 @@
      // Load OpenGL extensions
      // NOTE: GL procedures address loader is required to load extensions
      //----------------------------------------------------------------------------

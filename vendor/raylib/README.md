@@ -38,12 +38,14 @@ Every other raylib file is byte-for-byte upstream 6.2.
 > selected. That pulls in `libGL`/Mesa and fails on machines without a GL
 > driver, which defeats the purpose of software rendering.
 
-The patch compiles RGFW without `RGFW_OPENGL` in software mode and guards the
+The patch compiles RGFW without `RGFW_OPENGL` in software mode, guards the
 handful of GL-only call sites (`swapInterval`, GL hints/AA, `makeCurrent`,
-`rlLoadExtensions`). rlsw then presents its CPU framebuffer through an RGFW
-surface (`RGFW_window_blitSurface`), so the resulting binary has **no GL
-symbols at all** – `ldd` shows only libX11/libXrandr/libXi/libXcursor, libssl
-and libc.
+`rlLoadExtensions`) and drops the `RGFW_windowOpenGL` flag at window creation
+(with that flag RGFW delegates window creation to a GL context that no longer
+exists, so it would never create the window). rlsw then presents its CPU
+framebuffer through an RGFW surface (`RGFW_window_blitSurface`), so the
+resulting binary has **no GL symbols at all** – `ldd` shows only
+libX11/libXrandr/libXi/libXcursor, libssl and libc.
 
 ## Refreshing
 

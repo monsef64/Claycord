@@ -17,6 +17,7 @@ jobs:
   build-linux:
     name: Build (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -113,12 +114,28 @@ jobs:
 
       - name: Windowed render test (Xvfb)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           sudo apt-get install -y --no-install-recommends xvfb
-          xvfb-run -a -s "-screen 0 1280x800x24" \
+          status=0
+          timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" \
             ./claycord --width 1280 --height 800 --frames 10 \
-            --screenshot build/window.png | tee window.log
-          grep -q "renderer: raylib rlsw (software)" window.log
+            --screenshot build/window.png > window.log 2>&1 || status=$?
+          cat window.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::windowed render test exited with status $status"
+            tail -30 window.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$status"
+          fi
+          if ! grep -q "renderer: raylib rlsw (software)" window.log; then
+            echo "::error::windowed binary is not running on rlsw"
+            exit 1
+          fi
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' window.log)
+          echo "distinct colours sampled: ${colours:-0}"
+          if [ "${colours:-0}" -lt 4 ]; then
+            echo "::error::the windowed software renderer produced a blank frame"
+            exit 1
+          fi
 
       - name: Upload build log (Linux)
         if: failure()

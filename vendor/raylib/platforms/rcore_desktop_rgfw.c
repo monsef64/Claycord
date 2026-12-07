@@ -1826,7 +1826,15 @@ int InitPlatform(void)
     RGFW_setGlobalHints_OpenGL(hints);
 #endif
 
+#if defined(RAYLIB_RGFW_NO_GL)
+    // Claycord patch: without a GL backend there is no context behind
+    // RGFW_windowOpenGL, and RGFW would defer window creation to that context
+    // (leaving an invalid window). Let RGFW/X11 create a plain window instead;
+    // rlsw blits its framebuffer into it.
+    platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags);
+#else
     platform.window = RGFW_createWindow((CORE.Window.title != 0)? CORE.Window.title : " ", 0, 0, CORE.Window.screen.width, CORE.Window.screen.height, flags | RGFW_windowOpenGL);
+#endif
 
 #ifndef PLATFORM_WEB_RGFW
     i32 screenSizeWidth;
