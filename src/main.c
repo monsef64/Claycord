@@ -91,14 +91,22 @@ static int captured_color_count(const Image *image) {
  * If the UI thread stops producing frames, report it on stderr together with
  * the phase it is stuck in. A stalled software-rendered window otherwise just
  * looks "frozen" and there is nothing to go on. */
-enum { STAGE_IDLE = 0, STAGE_UI = 1, STAGE_PRESENT = 2 };
+enum { STAGE_IDLE = 0, STAGE_UI, STAGE_PRESENT, STAGE_SHUTDOWN, STAGE_CLOSE };
+
+static const char *const STAGE_NAMES[] = {
+    "waiting for the next frame",
+    "inside ui_frame()",
+    "presenting the frame",
+    "shutting down the network thread",
+    "closing the window",
+};
 
 static volatile unsigned g_heartbeat;
 static volatile int      g_stage;
+static volatile unsigned g_frames_drawn;
 
 static void *watchdog_thread(void *arg) {
     (void)arg;
-    static const char *stages[] = { "idle", "inside ui_frame()", "presenting the frame" };
     unsigned seen = 0;
     int stalled = 0;
 
@@ -112,9 +120,9 @@ static void *watchdog_thread(void *arg) {
         stalled++;
         if (stalled == 5 || (stalled % 15) == 0) {
             int stage = g_stage;
-            if (stage < 0 || stage > STAGE_PRESENT) stage = STAGE_IDLE;
-            fprintf(stderr, "claycord: UI thread stalled for %ds (%s)\n",
-                    stalled, stages[stage]);
+            if (stage < STAGE_IDLE || stage > STAGE_CLOSE) stage = STAGE_IDLE;
+            fprintf(stderr, "claycord: UI thread stalled for %ds (%s), %u frames drawn\n",
+                    stalled, STAGE_NAMES[stage], g_frames_drawn);
         }
     }
     return NULL;
@@ -123,6 +131,28 @@ static void *watchdog_thread(void *arg) {
 static void start_watchdog(void) {
     pthread_t thread;
     if (pthread_create(&thread, NULL, watchdog_thread, NULL) == 0)
+        pthread_detach(thread);
+}
+
+/* ---- exit guard ----------------------------------------------------------
+ * Closing the window tears down XIM, the clipboard hand-over and the whole X
+ * connection inside RGFW; any of those can wedge against a hung input method
+ * or a busy X server, and then claycord stays alive with a dead window on
+ * screen - which is exactly what "frozen / not responding" looks like. Give
+ * the real teardown two seconds, then leave regardless. */
+static void *exit_guard_thread(void *arg) {
+    (void)arg;
+    struct timespec ts = { 2, 0 };
+    nanosleep(&ts, NULL);
+
+    fprintf(stderr, "claycord: window teardown is taking too long, exiting anyway\n");
+    fflush(NULL);
+    _Exit(0); /* nothing left to save: the OS reclaims sockets, threads, memory */
+}
+
+static void start_exit_guard(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, exit_guard_thread, NULL) == 0)
         pthread_detach(thread);
 }
 
@@ -138,6 +168,9 @@ static void print_usage(void) {
     printf("  --token TOKEN        log in with an access token\n");
     printf("  --width W            window width  (default 1280)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
+    printf("  --fps N              frame rate cap (default 60; lower it if the\n");
+    printf("                       window feels sluggish on a slow X server)\n");
+    printf("  --debug-input        print mouse/keyboard state once a second\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --frames N           render N frames and exit (testing)\n");
     printf("  --screenshot FILE    write a PNG of the last frame (testing)\n");
@@ -151,6 +184,8 @@ int main(int argc, char **argv) {
     const char *screenshot = NULL;
     const char *token = NULL;
     float scale = 0.0f;             /* 0 = derive from the window height */
+    int fps = 60;
+    bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--software") == 0) {
@@ -164,6 +199,10 @@ int main(int argc, char **argv) {
             height = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             scale = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            fps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--debug-input") == 0) {
+            debug_input = true;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -200,7 +239,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    SetTargetFPS(60);
+    if (fps < 1) fps = 1;
+    if (fps > 240) fps = 240;
+    SetTargetFPS(fps);
 
     if (scale > 0.0f) {
         if (scale < UI_SCALE_MIN) scale = UI_SCALE_MIN;
@@ -209,6 +250,10 @@ int main(int argc, char **argv) {
     }
 
     printf("Claycord %s - renderer: %s\n", CLAYCORD_VERSION, renderer_name());
+    printf("claycord: token screen is focused - type or Ctrl+V, Enter logs in; "
+           "arrow keys move between guilds/channels\n");
+    printf("claycord: run with --debug-input to print mouse/keyboard state\n");
+    fflush(stdout);
     start_watchdog();
 
     /* ---- Clay initialisation ---- */
@@ -247,8 +292,22 @@ int main(int argc, char **argv) {
         EndDrawing();
         g_stage = STAGE_IDLE;
         g_heartbeat++;
+        g_frames_drawn = (unsigned)drawn + 1u;
+        drawn++;
 
-        if (frames > 0 && ++drawn >= frames) break;
+        if (debug_input && (drawn % (unsigned)fps) == 0) {
+            UiInputStats stats;
+            ui_input_stats(&stats);
+            fprintf(stderr,
+                    "claycord: input mouse=(%.0f,%.0f) mouseDown=%d windowFocused=%d "
+                    "field=%d hovers=%u clicks=%u chars=%u keys=%u textEvents=%d\n",
+                    stats.mouse.x, stats.mouse.y, stats.mouseDown,
+                    stats.windowFocused, stats.focusedField,
+                    stats.hovers, stats.clicks, stats.chars, stats.keys,
+                    stats.textEventsWork);
+        }
+
+        if (frames > 0 && drawn >= frames) break;
     }
 
     if (screenshot) {
@@ -266,8 +325,17 @@ int main(int argc, char **argv) {
         UnloadImage(shot);
     }
 
+    printf("claycord: closing after %d frames\n", drawn);
+    fflush(stdout);
+
+    g_stage = STAGE_SHUTDOWN;
     discord_shutdown();
+
+    g_stage = STAGE_CLOSE;
+    start_exit_guard();
     CloseWindow();
     free(arenaMem);
+
+    g_stage = STAGE_IDLE;
     return 0;
 }

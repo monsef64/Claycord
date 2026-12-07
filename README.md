@@ -61,8 +61,38 @@ make M32=1      # 32-bit build
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
+./claycord --fps 30                          # cap the frame rate (default 60)
 ./claycord --help
 ```
+
+### Keyboard
+
+The token field (or email field) has focus as soon as the window opens, shown by
+a blinking caret, so typing works immediately:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+V` | paste the token from the clipboard |
+| `Ctrl+U` | clear the focused input |
+| `Tab` | switch between the email / password fields |
+| `Enter` | log in (or send, in the message composer) |
+| `Left` / `Right` | previous / next guild |
+| `Up` / `Down` | previous / next channel |
+| `Backspace` | delete the last character |
+
+If a window ever receives no pointer events, the arrow keys still navigate the
+guild and channel lists. `--debug-input` prints the mouse position, button
+state, window focus and how many hover/click/key/text events reached the UI
+once a second - that distinguishes "the window gets no events" from "events
+arrive but nothing reacts":
+
+```
+claycord: input mouse=(640,400) mouseDown=0 windowFocused=1 field=6 hovers=12 clicks=1 chars=24 keys=24 textEvents=1
+```
+
+If `textEvents` stays 0, the X input method is not delivering characters and
+claycord falls back to mapping key codes to US-layout characters, so typing
+still works.
 
 ### Text size and sharpness
 
@@ -127,8 +157,14 @@ If the UI thread ever stops producing frames for five seconds, claycord prints
 the phase it is stuck in on stderr, e.g.
 
 ```
-claycord: UI thread stalled for 5s (inside ui_frame())
+claycord: UI thread stalled for 5s (inside ui_frame()), 214 frames drawn
 ```
+
+Closing the window tears down XIM, the clipboard hand-over and the X connection
+inside RGFW; any of those can wedge against a hung input method or a busy X
+server, which leaves a dead window on screen that looks exactly like a frozen
+app. Teardown therefore runs behind a two-second guard: if it does not finish,
+claycord prints `window teardown is taking too long, exiting anyway` and exits.
 
 ### Supported flows
 
