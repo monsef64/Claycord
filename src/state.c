@@ -149,40 +149,99 @@ Channel *state_add_channel(const char *guild_id, const char *id,
     return c;
 }
 
-void state_add_message(const char *channel_id, const Message *m) {
-    if (!channel_id || !channel_id[0] || !m) return;
-    state_lock();
-    Channel *c = find_channel_locked(channel_id);
-    if (!c) { state_unlock(); return; }
-
-    MessageList *ml = &c->messages;
-    /* Deduplicate by id (history fetch + live events can overlap). */
+/* One place that knows how a message goes into a channel: ignore ids we already
+ * hold (history pages and live events overlap), keep the list in time order
+ * whatever order the pages arrive in, and grow/trim the array. Caller holds the
+ * lock. */
+static void message_insert_locked(MessageList *ml, const Message *m) {
     if (m->id[0]) {
         for (size_t i = 0; i < ml->count; i++) {
-            if (strcmp(ml->items[i].id, m->id) == 0) {
-                state_unlock();
-                return;
-            }
+            if (strcmp(ml->items[i].id, m->id) == 0) return;
         }
     }
     if (ml->count >= ml->cap) {
         size_t ncap = ml->cap ? ml->cap * 2 : 64;
         if (ncap > MAX_MESSAGES) ncap = MAX_MESSAGES;
         Message *nm = realloc(ml->items, ncap * sizeof(Message));
-        if (!nm) { state_unlock(); return; }
+        if (!nm) return;
         ml->items = nm;
         ml->cap = ncap;
     }
-    if (ml->count >= MAX_MESSAGES) {
-        /* Drop the oldest message (shift left by one). */
-        memmove(&ml->items[0], &ml->items[1],
-                (MAX_MESSAGES - 1) * sizeof(Message));
-        ml->count = MAX_MESSAGES - 1;
+
+    /* Where does it belong? Discord timestamps are ISO-8601 in UTC, so the
+     * string comparison is the date comparison. Messages without one are the
+     * newest we know of and go at the end. */
+    size_t at = ml->count;
+    if (m->timestamp[0]) {
+        for (size_t i = 0; i < ml->count; i++) {
+            if (!ml->items[i].timestamp[0] ||
+                strcmp(m->timestamp, ml->items[i].timestamp) < 0) {
+                at = i;
+                break;
+            }
+        }
     }
-    ml->items[ml->count++] = *m;
+
+    if (ml->count >= MAX_MESSAGES) {
+        /* Full: drop the end that is furthest from what just arrived, so a
+         * reader walking backwards keeps their page and a live message keeps
+         * the present. */
+        if (at == ml->count) {
+            memmove(&ml->items[0], &ml->items[1],
+                    (MAX_MESSAGES - 1) * sizeof(Message));
+            ml->count = MAX_MESSAGES - 1;
+            at = ml->count;
+        } else {
+            ml->count = MAX_MESSAGES - 1;
+        }
+    }
+    if (at < ml->count)
+        memmove(&ml->items[at + 1], &ml->items[at],
+                (ml->count - at) * sizeof(Message));
+    ml->items[at] = *m;
+    ml->count++;
+}
+
+void state_add_message(const char *channel_id, const Message *m) {
+    if (!channel_id || !channel_id[0] || !m) return;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (!c) { state_unlock(); return; }
+    message_insert_locked(&c->messages, m);
     g_app.auto_scroll = true;
     g_version++;
     state_unlock();
+}
+
+void state_add_older_message(const char *channel_id, const Message *m) {
+    if (!channel_id || !channel_id[0] || !m) return;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (!c) { state_unlock(); return; }
+    message_insert_locked(&c->messages, m);
+    /* Deliberately no g_app.auto_scroll: that would yank the view to the
+     * bottom of a channel the user is scrolling *up* through. */
+    g_version++;
+    state_unlock();
+}
+
+void state_set_history_end(const char *channel_id, bool end) {
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c && c->history_end != end) {
+        c->history_end = end;
+        g_version++;
+    }
+    state_unlock();
+}
+
+bool state_history_end(const char *channel_id) {
+    if (!channel_id || !channel_id[0]) return true;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    bool end = c ? c->history_end : true;
+    state_unlock();
+    return end;
 }
 
 /* ---- readers ------------------------------------------------------------- */
@@ -275,6 +334,23 @@ size_t state_guild_count(void) {
     size_t n = g_app.guild_count;
     state_unlock();
     return n;
+}
+
+bool state_oldest_message_id(const char *channel_id, char *out, size_t out_sz) {
+    if (out && out_sz) out[0] = '\0';
+    if (!channel_id || !channel_id[0] || !out || out_sz == 0) return false;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    bool ok = c && c->messages.count > 0 && c->messages.items[0].id[0];
+    if (ok) str_cpy(out, out_sz, c->messages.items[0].id);
+    state_unlock();
+    return ok;
+}
+
+bool state_selected_oldest_message_id(char *out, size_t out_sz) {
+    char cid[32];
+    state_selected_channel_id(cid, sizeof cid);
+    return state_oldest_message_id(cid, out, out_sz);
 }
 
 size_t state_selected_message_count(void) {
@@ -403,6 +479,34 @@ bool state_select_dm(void) {
     }
     state_unlock();
     return false;
+}
+
+static char g_failed_send[CONTENT_MAX];
+static bool g_failed_send_set;
+
+void state_note_failed_send(const char *text) {
+    state_lock();
+    str_cpy(g_failed_send, sizeof g_failed_send, text ? text : "");
+    g_failed_send_set = g_failed_send[0] != '\0';
+    state_unlock();
+}
+
+bool state_take_failed_send(char *out, size_t out_sz) {
+    state_lock();
+    bool had = g_failed_send_set;
+    if (had) str_cpy(out, out_sz, g_failed_send);
+    else if (out_sz) out[0] = '\0';
+    g_failed_send_set = false;
+    state_unlock();
+    return had;
+}
+
+bool state_selected_is_dm(void) {
+    state_lock();
+    Guild *g = selected_guild_locked();
+    bool dm = g && g->is_dm;
+    state_unlock();
+    return dm;
 }
 
 bool state_take_auto_scroll(void) {

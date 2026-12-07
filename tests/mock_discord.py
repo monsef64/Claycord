@@ -11,6 +11,8 @@ Usage: mock_discord.py --port N --cert cert.pem --key key.pem
 import base64
 import hashlib
 import json
+import re
+import urllib.parse
 import zlib
 import ssl
 import struct
@@ -58,6 +60,21 @@ MESSAGES = [
         {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001F44D"}},
      ]},
 ]
+
+
+# A channel long enough to need several pages: 120 filler messages (ids
+# 100..219) *before* the two interesting ones. The client asks for history with
+# ?before=<id>&limit=50, so walking to the top takes three requests and the last
+# one is short - which is exactly how "there is nothing older" is detected.
+OLDER = [
+    {"id": str(100 + i), "channel_id": "200",
+     "content": "older message %d" % i,
+     "timestamp": "2026-12-07T13:%02d:%02d.000000+00:00" % (i // 60, i % 60),
+     "author": {"id": "1", "username": "ada", "global_name": "ada",
+                "discriminator": "0", "avatar": "avhash1"}}
+    for i in range(120)
+]
+HISTORY = OLDER + MESSAGES
 
 
 def _png(w, h, pixel):
@@ -166,6 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v10/users/@me/guilds": GUILDS,
             "/api/v10/guilds/100/channels": CHANNELS,
             "/api/v10/channels/200/messages": MESSAGES,
+            "/api/v10/channels/900/messages": [],
             "/api/v10/users/@me/channels": DMS,
         }
         # The client is pointed at us with CLAYCORD_CDN_BASE, so avatar and
@@ -185,6 +203,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path in ("/api/v10/channels/200/messages", "/api/v10/channels/900/messages"):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            limit = int(q.get("limit", ["50"])[0])
+            before = (q.get("before") or [None])[0]
+            items = HISTORY if path.endswith("/200/messages") else []
+            if before:
+                idx = next((i for i, m in enumerate(items) if m["id"] == before),
+                           len(items))
+                items = items[:idx]
+            page = items[-limit:]
+            sys.stderr.write("mock: history before=%s limit=%d -> %d message(s)\n"
+                             % (before, limit, len(page)))
+            # Discord answers newest-first; the client reverses the page.
+            self.send_chunked(200, list(reversed(page)))
             return
 
         if path in routes:
@@ -246,8 +280,41 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        body = self.rfile.read(length) if length else b""
+        path = self.path.split("?")[0]
+
+        # Sending a message: /channels/<id>/messages. The client adds the
+        # message it gets back to the model (and dedupes the gateway echo), so
+        # answering with the created object is what makes "sent" visible.
+        if path.startswith("/api/v10/channels/") and path.endswith("/messages"):
+            parts = path.split("/")
+            cid = parts[4] if len(parts) > 5 else "?"
+            content = ""
+            try:
+                j = json.loads(body.decode("utf-8", "replace"))
+                content = j.get("content") or ""
+            except Exception:
+                # multipart: the text lives in the payload_json part
+                m = re.search(r'"content"\s*:\s*"([^"]*)"',
+                              body.decode("utf-8", "replace"))
+                content = m.group(1) if m else ""
+            # A message containing "fail" is refused, so the client's failure
+            # path (error line + the text handed back to the composer) can be
+            # exercised without a second account.
+            if "fail" in content:
+                sys.stderr.write("mock: refusing a message in channel=%s\n" % cid)
+                self.send_chunked(403, {"message": "Missing Access", "code": 50001})
+                return
+            has_files = b"Content-Disposition: form-data; name=\"files[" in body
+            sys.stderr.write("mock: POST message channel=%s files=%s content=%s\n"
+                             % (cid, "yes" if has_files else "no", content))
+            self.send_chunked(200, {
+                "id": "9001", "channel_id": cid, "content": content,
+                "timestamp": "2026-12-07T16:00:00.000000+00:00",
+                "author": ME,
+            })
+            return
+
         self.send_chunked(404, {"message": "404: Not Found", "code": 0})
 
 

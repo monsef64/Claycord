@@ -1,19 +1,18 @@
-name: Build, Test & Release
+name: Build & Test
 
-# Three ways in:
-#   * every pull request is built, rendered and end-to-end tested;
-#   * every merge to main does the same and then cuts a release (v0.2.<run>),
-#     so `main` always has a downloadable binary;
-#   * pushing a v* tag releases that tag.
+# Manual only, on purpose.
+#
+#   * It does not run on pull requests, on merges, or on tags.
+#   * It publishes nothing: no release, no attached binaries, no artifacts.
+#     Binaries are built on the developer's machine (`make`, `make headless`);
+#     see the README.
+#   * Start it from the Actions tab ("Run workflow") when you want a second
+#     opinion from a clean Ubuntu container: both bitnesses, the self-tests,
+#     the offline end-to-end test, and a windowed Xvfb render.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-    paths-ignore:
-      - '**.md'
-  pull_request:
   workflow_dispatch:
 
+# Nothing is written anywhere, so read-only is all the workflow needs.
 permissions:
   contents: read
 
@@ -324,7 +323,7 @@ jobs:
             { echo "::error::the Latin word is not first in the visual order (bidi reordering is wrong)"; fail=1; }
           [ "$fail" -eq 0 ] || exit 1
 
-          # The demo has the same mixed line; keep the PNG as an artifact.
+          # The demo has the same mixed line; render it and check the frame.
           CLAYCORD_DEMO=1 ./build/claycord-headless --width 1280 --height 800 \
             --frames 6 --screenshot build/arabic.png | tee -a arabic.log
           test -s build/arabic.png || { echo "::error::no Arabic screenshot"; exit 1; }
@@ -413,108 +412,15 @@ jobs:
             exit 1
           fi
 
-      - name: Upload build log (Linux)
+      # No artifacts: on failure the logs are printed into the run itself, so
+      # the answer is readable without downloading anything.
+      - name: Show logs (only on failure)
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: claycord-build-log-${{ matrix.label }}
-          path: claycord-build.log
-
-      - name: Upload render artefacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: claycord-render-${{ matrix.label }}
-          path: |
-            build/smoke.png
-            build/window.png
-            build/arabic.png
-            build/demo-dark.png
-            build/demo-light.png
-            build/settings.png
-            build/fade-mid.png
-            selftest.log
-            e2e.log
-            arabic.log
-            gdb.log
-            window.log
-            smoke.log
-          if-no-files-found: warn
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: claycord-${{ matrix.label }}
-          path: claycord-${{ matrix.label }}
-          if-no-files-found: error
-
-  # --------------------------------------------------------------- Release
-  # Runs on every merge to main (auto-tag v0.2.<run number>) and on any v* tag.
-  release:
-    name: Release
-    needs: [build-linux]
-    if: >-
-      always() && needs.build-linux.result == 'success' &&
-      (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release
-
-      - name: Collect release assets
         run: |
-          set -e
-          mkdir -p assets
-          for d in release/claycord-linux-*; do
-            [ -d "$d" ] && cp "$d"/* assets/ 2>/dev/null || true
+          for f in claycord-build.log selftest.log smoke.log window.log \
+                   e2e.log arabic.log fade.log gdb.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            tail -n 200 "$f"
+            echo "::endgroup::"
           done
-          chmod +x assets/claycord-linux-* || true
-          ls -la assets/
-
-      - name: Work out the version
-        id: ver
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
-            # One release per merge: the run number only ever goes up.
-            tag="v0.2.${GITHUB_RUN_NUMBER}"
-            name="Claycord ${tag}"
-            body="Automatic release for merge ${GITHUB_SHA:0:7} on main."
-          else
-            tag="${GITHUB_REF_NAME}"
-            name="Claycord ${tag}"
-            body="Release ${tag}."
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
-          echo "body=${body}" >> "$GITHUB_OUTPUT"
-          echo "releasing ${tag}"
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: ${{ steps.ver.outputs.name }}
-          body: |
-            ${{ steps.ver.outputs.body }}
-
-            Built from `${{ github.sha }}` with Clay layout, the CPU rasteriser
-            and HarfBuzz + FriBidi text shaping (Arabic joins and reads right to
-            left). The 64-bit binary links HarfBuzz and FriBidi statically, so it
-            runs without extra packages.
-          files: |
-            assets/claycord-linux-64
-            assets/claycord-linux-32
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

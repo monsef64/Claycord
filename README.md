@@ -14,6 +14,12 @@ presented through **OpenGL** when the X server offers GLX.
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
   bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+- **Sending**: one text box at the bottom of the conversation - `Enter` posts to
+  whatever is open, a server channel or a direct message. The message appears
+  the moment Discord answers, and a rejected send says why instead of losing
+  the text.
+- **History on demand**: 50 messages arrive with the channel; scrolling to the
+  top asks for the page before it, and the line you were reading stays put.
 - **Attachments**: drag a file onto the window, click the paperclip, or paste a
   path with Ctrl+V; files upload with the message as a multipart POST.
 - **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
@@ -22,7 +28,8 @@ presented through **OpenGL** when the X server offers GLX.
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events,
   including DMs and servers fetched after `READY`.
-- **A release per merge**: every merge to `main` is built, tested and published.
+- **Nothing is built for you**: no CI on commits, no releases, no attached
+  binaries - `make` on your machine is the way to get a binary.
 
 ## How a frame gets on screen
 
@@ -48,8 +55,8 @@ OpenGL is **detected, never required**:
 * at run time a display without GLX (a bare `Xvfb`, an old server, a remote
   session without the extension) falls back to the `XPutImage` blitter and says
   so on stderr;
-* CI asserts the OpenGL path when the display advertises a renderer and the
-  fallback otherwise, so both are exercised.
+* the CI job (started by hand) asserts the OpenGL path when the display
+  advertises a renderer and the fallback otherwise, so both are exercised.
 
 `ldd claycord` shows `libX11`, `libGL`, `libssl`, `libcrypto` and libc (the
 release build also has HarfBuzz and FriBidi linked statically) - and no widget
@@ -83,7 +90,7 @@ sudo apt install build-essential libssl-dev libx11-dev libharfbuzz-dev libfribid
 (text still draws, but Arabic is shown as isolated, unreordered letters and the
 startup line says `Arabic shaping off`), `make HARFBUZZ=1` makes a missing
 library a hard error, and `make STATIC_HB=1` links the two libraries statically
-for a release binary that runs anywhere.
+for a binary that runs anywhere.
 
 ## Build
 
@@ -308,6 +315,11 @@ the real binary against it. The mock behaves like Discord's edge: TLS,
 check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
 session screen actually renders content.
 
+It also sends messages (in a server channel and in a direct message, including a
+rejected one that has to put the text back) and pages back through a
+122-message channel until the beginning is reached, checking that the line being
+read stays where it was.
+
 It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
 so avatars and guild icons are really downloaded and PNG-decoded offline. Run
 `make e2e` and read its last line; each clause is a check that failed at least
@@ -372,6 +384,37 @@ and clamps the offset, its result is read back as the target, and the offset
 that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
 constant). Repeated notches accumulate onto the target rather than the lagging
 drawn value, so a fast scroll does not stutter, and drag momentum still works.
+
+## Sending, and scrolling back
+
+The composer is one text field under the message list and it is the same box in
+a server channel and in a direct message - nothing about sending depends on
+where you are. `Enter` posts the text (and any attachments) to the channel that
+is open. Focus is in the box from the moment a conversation opens, so typing
+works without clicking first.
+
+The box is cleared when the message is handed to the network thread, and the
+reply body comes back from `POST /channels/{id}/messages` and is added to the
+list straight away; the gateway echoes the same message a moment later and the
+duplicate is dropped by id, so nothing shows twice. If the POST fails the text
+is put back in the box, the caret goes to the end, and the reason appears above
+it ("Message not sent: Missing Access", for example) - a send that reached
+nobody must not look like a send, and must not eat what was typed either.
+
+History is fetched lazily. Opening a channel asks for the newest 50
+(`?limit=50`); when the list is scrolled to the top, `history_step()` in
+`ui.c` asks the network thread for the page before the oldest message it has
+(`?before=<id>`). Discord answers newest-first and the client inserts the page
+in front, sorted by timestamp, so a slow page cannot land out of order.
+
+The page arriving must not throw the reader back to the top of the channel: the
+height the list grew by is measured from the scroll container's content
+dimensions, and the offset is shifted down by exactly that much before the next
+frame is drawn (`scroll_shift()`), which is why the line you were reading stays
+under the pointer. A short page (fewer than 50) means the beginning of the
+channel; from then on no more requests are made. Rows are only built for what
+is visible, so measuring the content - rather than the position of a particular
+row - is what makes this work with the message list virtualisation.
 
 ## Emoji, reactions and replies
 
@@ -530,8 +573,8 @@ text-probe: isolated width 153.4 px (joined)
 CI requires `shaping=on`, `(joined)`, `base direction RTL` and the Latin word
 first in the visual order — i.e. the whole pipeline, not just "it compiled".
 
-The release binary is supposed to run on a machine with no HarfBuzz installed,
-so the 64-bit build links both libraries statically. Ubuntu's
+A binary built with `STATIC_HB=1` is meant to run on a machine with no HarfBuzz
+installed, so the 64-bit CI target links both libraries statically. Ubuntu's
 `libharfbuzz-dev` ships no static archive, so CI builds a minimal one (no
 freetype, glib, icu or cairo — the shaper needs none of them) plus a static
 FriBidi into a prefix under `$RUNNER_TEMP`, and points `PKG_CONFIG_PATH` at it
@@ -548,10 +591,16 @@ PKG_CONFIG_PATH=/opt/static-text/lib/pkgconfig make STATIC_HB=1
 `verify` in CI fails if `ldd claycord-linux-64` mentions `libharfbuzz` or
 `libfribidi` at all, so a silent fallback to the shared library cannot ship.
 
-## Continuous Integration & Releases
+## Continuous integration
 
-`.github/workflows/build.yml` builds **two** Linux targets on every push / PR
-and produces a GitHub Release on version tags (`v*`):
+`.github/workflows/build.yml` is **manual only**: it runs when someone starts
+it from the Actions tab, and at no other time - not on pull requests, not on
+merges to `main`, not on tags. It also **publishes nothing**: no GitHub
+Release, no attached binaries, no downloadable artifacts. Build the binary on
+your own machine (`make`, or `make headless` for the render tests); that is the
+supported way to get one.
+
+When you do run it, it builds **two** Linux targets from a clean container:
 
 | Target | Runner | Renderer | Text |
 | --- | --- | --- | --- |
@@ -564,25 +613,30 @@ Each job:
    TrueType font, a colour emoji font and the GL/GLX headers — no graphics
    toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
-3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
-   `libglfw`, `libraylib`), and checks that the software renderer string is
+3. Fails if the binary links somebody else's renderer or GUI (`libEGL`,
+   `libSDL2`, `libglfw`, `libraylib`) - `libGL` is allowed and expected, it
+   uploads the frame we drew - and checks that the software renderer string is
    compiled in.
 4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
-   JSON helpers, emoji decoding, and a UI self-test that drives a real headless
-   surface through clicking, typing, replying and attaching), the headless
-   render self-test, the offline end-to-end test against a mock Discord
-   (`tests/e2e.sh`, which now also checks that a custom emoji is fetched and
-   decoded), and a windowed `Xvfb` render test that asserts the frame is neither
-   blank nor missing a colour channel - and that the OpenGL present path is used
-   when the display offers GLX.
-5. Uploads the binary as a release artifact.
+   JSON helpers, emoji decoding, the saved-login store, and a UI self-test that
+   drives a real headless surface through logging in, clicking, typing,
+   replying, attaching and previewing), the headless render self-test, the
+   offline end-to-end test against a mock Discord (`tests/e2e.sh`, which also
+   checks the encrypted saved login), and a windowed `Xvfb` render test that
+   asserts the frame is neither blank nor missing a colour channel - and that
+   the OpenGL present path is used when the display offers GLX.
+5. Prints the interesting logs into the run when something fails, so a red run
+   can be read without downloading anything.
 
-### A release per merge
+### Building a binary yourself
 
-Every merge to `main` is published automatically as `v0.2.<run number>` with
-`claycord-linux-64` and `claycord-linux-32` attached, so `main` always has a
-downloadable build and old builds stay available. The 64-bit binary links
-HarfBuzz and FriBidi **statically**, so it runs without installing anything.
+```sh
+git clone https://github.com/monsef64/Claycord && cd Claycord
+make -j"$(nproc)"          # ./claycord
+make headless              # ./build/claycord-headless (no X server needed)
+sudo ./claycord            # needs X11; libGL is optional
+```
 
-Pushing a tag instead (`git tag v0.2.10 && git push origin v0.2.10`) releases
-that exact tag, which is the way to publish a hand-picked build.
+`make` links HarfBuzz and FriBidi when the dev packages are installed (Arabic
+joins and reads right to left), and quietly builds without them when they are
+not. Nothing is downloaded at run time.

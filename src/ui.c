@@ -157,6 +157,20 @@ static bool g_login_capture;
 static char g_preview[ATTACH_PATH_MAX];
 /* True while a drag hovers the window, so the list can show where it lands. */
 static bool g_drop_hint;
+static bool g_test_sent;
+
+/* ---- history pagination -------------------------------------------------
+ * Scrolling to the top asks the network thread for the page before the oldest
+ * message we hold. While that page is in flight we remember how tall the list
+ * was, so when the older messages are inserted in front the view can be
+ * shifted down by exactly the height they added - the reading position stays
+ * put instead of the list jumping up a page. */
+static char   g_hist_channel[32];   /* channel the bookkeeping belongs to */
+static bool   g_older_pending;      /* a page has been asked for */
+static double g_older_since;        /* ... at this time (g_time) */
+static size_t g_older_count;        /* message count when it was asked for */
+static float  g_older_content_h;    /* list height when it was asked for */
+static bool   g_anchor_wait;        /* waiting to shift the view */
 
 /* Remove a file:// prefix and the percent escapes a file manager leaves in
  * the URI form, so both spellings point at the same file. */
@@ -226,6 +240,9 @@ static char g_reply_author[USERNAME_MAX];
  * first few frames, so the scroll smoothing can be screenshotted and checked
  * without a real mouse. */
 static float g_test_wheel;
+static int   g_test_wheel_limit = 6;
+static char  g_test_send[CONTENT_MAX];
+static bool  g_test_send_dm;
 static int g_test_wheel_frames;
 static bool g_test_wheel_done;
 
@@ -452,11 +469,41 @@ static void scroll_step(Platform *p, float dt) {
     }
 }
 
+/* True once the container has been laid out at least once, so its offset can be
+ * read: an untouched one reports 0, which is not the same as "at the top". */
+static bool scroll_ready(Clay_ElementId id) {
+    for (int i = 0; i < g_scroll_count; i++)
+        if (g_scroll[i].id.id == id.id) return g_scroll[i].init;
+    return false;
+}
+
 /* The offset currently drawn for a scroll container (0 at the top). */
 static float scroll_value(Clay_ElementId id) {
     for (int i = 0; i < g_scroll_count; i++)
         if (g_scroll[i].id.id == id.id && g_scroll[i].init) return g_scroll[i].value;
     return 0.0f;
+}
+
+/* Shift the message list by `dy` pixels without animating: both the drawn
+ * offset and the target move, and Clay's own scroll position is updated so the
+ * next layout starts from the corrected value. */
+static void scroll_shift(Clay_ElementId id, float dy) {
+    if (dy == 0.0f) return;
+    for (int i = 0; i < g_scroll_count; i++) {
+        if (g_scroll[i].id.id != id.id) continue;
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(g_scroll[i].id);
+        if (!d.found || !d.scrollPosition) return;
+        float max = d.contentDimensions.height - d.scrollContainerDimensions.height;
+        float min = max > 0.0f ? -max : 0.0f;
+        g_scroll[i].value += dy;
+        g_scroll[i].target += dy;
+        if (g_scroll[i].value > 0.0f) g_scroll[i].value = 0.0f;
+        if (g_scroll[i].value < min) g_scroll[i].value = min;
+        if (g_scroll[i].target > 0.0f) g_scroll[i].target = 0.0f;
+        if (g_scroll[i].target < min) g_scroll[i].target = min;
+        d.scrollPosition->y = g_scroll[i].value;
+        return;
+    }
 }
 
 /* Put a container straight at its bottom (used when a channel opens). */
@@ -1811,7 +1858,10 @@ static void apply_actions(void) {
         if (g_composer[0] || g_attach_count > 0) {
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
-            if (cid[0]) {
+            if (!cid[0]) {
+                /* Nothing is open: keep what was typed instead of eating it. */
+                str_cpy(g_app.error, sizeof g_app.error, "Open a channel first");
+            } else {
                 if (g_attach_count > 0) {
                     const char *paths[ATTACH_MAX];
                     for (int i = 0; i < g_attach_count; i++) paths[i] = g_attach[i];
@@ -1823,12 +1873,12 @@ static void apply_actions(void) {
                 } else {
                     discord_send_message(cid, g_composer);
                 }
+                g_composer[0] = '\0';
+                tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+                g_reply_to[0] = '\0';
+                g_reply_author[0] = '\0';
+                attach_clear();
             }
-            g_composer[0] = '\0';
-            tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
-            g_reply_to[0] = '\0';
-            g_reply_author[0] = '\0';
-            attach_clear();
         }
     }
     if (g_submit_requested && !g_app.connecting && !g_app.logged_in) {
@@ -1911,6 +1961,14 @@ bool ui_init(Platform *p) {
 
     const char *wheel = getenv("CLAYCORD_UI_WHEEL");
     if (wheel && wheel[0]) g_test_wheel = (float)atof(wheel);
+    /* How many frames the injected wheel keeps turning; the paging test keeps
+     * scrolling up long enough for a page to arrive, land, and be asked for
+     * again. */
+    const char *wheel_n = getenv("CLAYCORD_UI_WHEEL_FRAMES");
+    if (wheel_n && wheel_n[0]) {
+        g_test_wheel_limit = atoi(wheel_n);
+        if (g_test_wheel_limit <= 0) g_test_wheel_limit = 1;
+    }
 
     const char *sheet = getenv("CLAYCORD_UI_SETTINGS");
     if (sheet && sheet[0] && sheet[0] != '0') g_settings_open = true;
@@ -1927,6 +1985,16 @@ bool ui_init(Platform *p) {
             attach_add(one);
         fprintf(stderr, "claycord: %d file(s) attached from CLAYCORD_UI_ATTACH\n",
                 g_attach_count);
+    }
+    /* Screenshot/testing hook: put text in the composer and send it, on the
+     * first frame after login. Exercises the same path Enter takes. */
+    const char *send_env = getenv("CLAYCORD_UI_SEND");
+    if (send_env && send_env[0]) {
+        str_cpy(g_test_send, sizeof g_test_send, send_env);
+        const char *dm_env = getenv("CLAYCORD_UI_SEND_DM");
+        g_test_send_dm = dm_env && dm_env[0] && dm_env[0] != '0';
+        fprintf(stderr, "claycord: will send '%s' after login%s\n", g_test_send,
+                g_test_send_dm ? " (in a direct message)" : "");
     }
     const char *preview_env = getenv("CLAYCORD_UI_PREVIEW");
     if (preview_env && preview_env[0] && preview_env[0] != '0') {
@@ -1946,6 +2014,80 @@ void ui_shutdown(void) {
     image_shutdown();
     free(g_clay_mem);
     g_clay_mem = NULL;
+}
+
+/* One history step per frame, after the layout: boxes for the rows are fresh,
+ * which is what makes the anchor correction exact. */
+static void history_step(void) {
+    char cid[32];
+    state_selected_channel_id(cid, sizeof cid);
+
+    if (strcmp(cid, g_hist_channel) != 0) {
+        /* Different conversation: forget the page that was in flight for the
+         * old one. */
+        str_cpy(g_hist_channel, sizeof g_hist_channel, cid);
+        g_older_pending = false;
+        g_anchor_wait = false;
+    }
+    if (!cid[0] || !g_app.logged_in || !discord_running()) {
+        g_older_pending = false;
+        g_anchor_wait = false;
+        return;
+    }
+
+    size_t count = state_selected_message_count();
+
+    /* One page at a time: while one is in flight nothing else happens, so a
+     * fast scroll cannot ask for the same page twice. */
+    if (g_older_pending) {
+        if (count > g_older_count) {
+            g_older_pending = false;
+            g_anchor_wait = true;      /* pin the view next frame */
+            g_older_since = g_time;
+        } else if (g_time - g_older_since > 4.0) {
+            fprintf(stderr, "claycord: history: no page for %s after 4s, stopping\n",
+                    cid);
+            g_older_pending = false;
+        }
+        return;
+    }
+
+    /* The page has landed: the rows above the anchor grew by some height, so
+     * move the scroll offset by the same amount and the anchor stays where the
+     * reader left it. */
+    if (g_anchor_wait) {
+        /* Everything that arrived is above what is on screen, so the view has
+         * to move down by exactly the height the list grew. Rows are only built
+         * for what is visible, so measuring the content is the reliable way. */
+        float delta = 0.0f;
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(CLAY_ID("Messages"));
+        if (d.found) delta = d.contentDimensions.height - g_older_content_h;
+        if (delta > 0.0f) scroll_shift(CLAY_ID("Messages"), -delta);
+        fprintf(stderr, "claycord: history: kept the view (shifted %.0f px, "
+                        "%zu -> %zu messages)\n", -delta, g_older_count, count);
+        g_older_count = count;
+        g_anchor_wait = false;
+        return;                        /* let the shift settle for a frame */
+    }
+
+    /* Ask for more when the list is at (or very near) the top and we know the
+     * channel has older messages. */
+    if (state_history_end(cid)) return;
+    if (!scroll_ready(CLAY_ID("Messages"))) return;   /* not laid out yet */
+    if (scroll_value(CLAY_ID("Messages")) < -ui_f(48)) return;  /* mid-page */
+
+    char oldest[32];
+    if (!state_selected_oldest_message_id(oldest, sizeof oldest)) return;
+
+    Clay_ScrollContainerData d = Clay_GetScrollContainerData(CLAY_ID("Messages"));
+    g_older_content_h = d.found ? d.contentDimensions.height : 0.0f;
+
+    g_older_pending = true;
+    g_older_since = g_time;
+    g_older_count = count;
+    fprintf(stderr, "claycord: history: loading older messages before %s in %s\n",
+            oldest, cid);
+    discord_fetch_older(cid, oldest);
 }
 
 static void cache_boxes(void) {
@@ -2132,7 +2274,7 @@ void ui_frame(Platform *p, float dt) {
 
     /* The wheel only reaches the container under the pointer, so the test hook
      * parks the pointer over the middle of the window first. */
-    if (g_test_wheel != 0.0f && g_test_wheel_frames < 6) {
+    if (g_test_wheel != 0.0f && g_test_wheel_frames < g_test_wheel_limit) {
         p->mouse_x = (float)p->width * 0.6f;
         p->mouse_y = (float)p->height * 0.5f;
         p->wheel = g_test_wheel;
@@ -2163,6 +2305,14 @@ void ui_frame(Platform *p, float dt) {
     handle_shortcuts();
     handle_keys();
 
+    /* Entering a channel - by click, by keyboard, or by logging in - puts the
+     * caret in the message box. Without this the first keystroke after signing
+     * in went into the token field, which is not even on screen. */
+    if (g_app.logged_in && !g_settings_open && g_focus != F_COMPOSER) {
+        g_focus = F_COMPOSER;
+        g_focus_requested = true;
+    }
+
     strpool_reset();
     g_img_count = 0;
     g_msg_count = 0;
@@ -2179,9 +2329,14 @@ void ui_frame(Platform *p, float dt) {
     cache_boxes();
     draw_images();
     draw_fields();
-
-    /* Auto-scroll the message list to the bottom when a channel opens. */
+    /* Auto-scroll the message list to the bottom when a channel opens, before
+     * asking for history: a fresh list sitting at 0 for one frame is not the
+     * reader scrolling to the top. */
     if (state_take_auto_scroll()) scroll_to_bottom(CLAY_ID("Messages"));
+
+    /* After the layout (the rows have boxes) and after the snap: a page that
+     * just arrived can be pinned to where the reader was. */
+    if (g_app.logged_in) history_step();
 
     apply_actions();
 
@@ -2206,6 +2361,33 @@ void ui_frame(Platform *p, float dt) {
         }
     } else if (!g_app.logged_in) {
         was_logged_in = false;
+    }
+
+    /* A send the server rejected: put the text back rather than lose it. */
+    if (g_app.logged_in) {
+        char back[CONTENT_MAX];
+        if (state_take_failed_send(back, sizeof back) && back[0] && !g_composer[0]) {
+            str_cpy(g_composer, sizeof g_composer, back);
+            tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+            tf_set_caret(&g_tf_composer, (int)strlen(g_composer), false);
+            g_focus = F_COMPOSER;
+            fprintf(stderr, "claycord: put the unsent text back in the box\n");
+        }
+    }
+
+    /* CLAYCORD_UI_SEND: type it and press Enter, once a channel is open. */
+    if (g_test_send[0] && !g_test_sent && g_app.logged_in) {
+        /* In a DM run keep asking for the DM list: it arrives after READY. */
+        if (g_test_send_dm) state_select_dm();
+        char cid[32];
+        state_selected_channel_id(cid, sizeof cid);
+        if (cid[0] && (!g_test_send_dm || state_selected_is_dm())) {
+            g_test_sent = true;
+            str_cpy(g_composer, sizeof g_composer, g_test_send);
+            tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+            g_send_requested = true;
+            fprintf(stderr, "claycord: sending '%s' to %s\n", g_test_send, cid);
+        }
     }
 
     /* Lazy history: the moment a channel is on screen with nothing in it, ask

@@ -103,6 +103,62 @@ mode=$(stat -c '%a' "$STORE" 2>/dev/null || echo "")
 [ "$mode" = "600" ] || fail "the saved-login store is not private (mode $mode)"
 grep -q "image: loaded\|channel maxima" "$SESSION_LOG" || true
 
+# 2c. Sending: the client posts to the channel that is open, and shows its own
+# message straight away (the REST answer is added to the model instead of being
+# dropped, so the sender does not wait for the gateway echo).
+mark=$(wc -l < "$MOCK_LOG")
+CLAYCORD_UI_GUILD=0 CLAYCORD_UI_SEND="hello from claycord" "$BIN" \
+    --token mocktoken123 --frames 120 --fps 30 --screenshot "$TMP/send.png" \
+    >"$TMP/send.log" 2>&1 || fail "send run exited non-zero"
+sent_log=$(tail -n +"$((mark + 1))" "$MOCK_LOG")
+printf '%s\n' "$sent_log" | grep -q "mock: POST message channel=200" ||
+    fail "the client never posted a message"
+printf '%s\n' "$sent_log" | grep -q "content=hello from claycord" ||
+    fail "the sent text did not reach the server"
+grep -q "claycord: sent message" "$TMP/send.log" ||
+    fail "the client did not add its own message to the view"
+
+# 2c-2. The same box in a direct message: no server, same path.
+mark=$(wc -l < "$MOCK_LOG")
+CLAYCORD_UI_SEND="hi from a dm" CLAYCORD_UI_SEND_DM=1 "$BIN" \
+    --token mocktoken123 --frames 240 --fps 60 --screenshot "$TMP/send-dm.png" \
+    >"$TMP/send-dm.log" 2>&1 || fail "dm send run exited non-zero"
+dm_posted=$(tail -n +"$((mark + 1))" "$MOCK_LOG")
+printf '%s\n' "$dm_posted" | grep -q "mock: POST message channel=900" ||
+    fail "no message was sent from a DM"
+grep -q "claycord: sent message" "$TMP/send-dm.log" ||
+    fail "the DM message was not added to the view"
+
+# 2c-3. A refused send: the reason is shown, the text is not lost.
+CLAYCORD_UI_GUILD=0 CLAYCORD_UI_SEND="please fail" "$BIN" \
+    --token mocktoken123 --frames 150 --fps 60 --screenshot "$TMP/send-fail.png" \
+    >"$TMP/send-fail.log" 2>&1 || fail "failed-send run exited non-zero"
+grep -q "send to 200 failed (HTTP 403: Missing Access)" "$TMP/send-fail.log" ||
+    fail "a refused send was not reported"
+grep -q "put the\|unsent text back" "$TMP/send-fail.log" ||
+    fail "the refused text was not handed back to the composer"
+grep -q 'the window says "Message not sent: Missing Access"' "$TMP/send-fail.log" ||
+    fail "the window never showed why the message was not sent"
+
+# 2d. Scrolling up walks back through the channel: a page per request, older
+# messages inserted in front, and the reading position kept where it was.
+mark=$(wc -l < "$MOCK_LOG")
+CLAYCORD_UI_GUILD=0 CLAYCORD_UI_WHEEL=1 CLAYCORD_UI_WHEEL_FRAMES=600 "$BIN" \
+    --token mocktoken123 --width 900 --height 300 --frames 240 --fps 30 \
+    --screenshot "$TMP/history.png" >"$TMP/history.log" 2>&1 ||
+    fail "history run exited non-zero"
+history_log=$(tail -n +"$((mark + 1))" "$MOCK_LOG")
+printf '%s\n' "$history_log" | grep -q "mock: history before=" ||
+    fail "no older page was requested when the list reached the top"
+pages=$(printf '%s\n' "$history_log" | grep -c "mock: history before=" || true)
+[ "${pages:-0}" -ge 2 ] || fail "paging stopped after ${pages:-0} page(s)"
+grep -q "claycord: history: loading older messages before" "$TMP/history.log" ||
+    fail "the client never asked for older messages"
+grep -q "(beginning of channel)" "$TMP/history.log" ||
+    fail "paging never reached the start of the channel"
+grep -q "claycord: history: kept the view" "$TMP/history.log" ||
+    fail "older messages arrived without pinning the reading position"
+
 # 3. The light palette and the appearance sheet: both are pure UI, but a
 # broken one renders as an empty window, so check the colour count.
 CLAYCORD_THEME=light CLAYCORD_UI_SETTINGS=1 "$BIN" --token mocktoken123 \
@@ -138,4 +194,4 @@ if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
 fi
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, encrypted saved login, light theme, smooth scroll, theme fade, $colours colours)"
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, sending, history paging, encrypted saved login, light theme, smooth scroll, theme fade, $colours colours)"

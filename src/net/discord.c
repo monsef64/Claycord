@@ -49,12 +49,17 @@ typedef struct {
     char channel_id[32];
     char content[CONTENT_MAX];
     char reply_to[32];   /* message id being answered, empty when not a reply */
+    char before[32];     /* history cursor: fetch the page older than this id */
     int attach_count;
     char attach[4][512]; /* file paths to upload with this message */
 } NetCmd;
 static NetCmd        g_queue[QMAX];
 static int           g_q_head = 0, g_q_tail = 0;
 static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* History page size: the limit Discord's REST endpoint takes, and the number
+ * that tells us whether there is more to fetch (a short page is the start). */
+#define HISTORY_PAGE 50
 
 #define NETCMD_FETCH 1
 #define NETCMD_SEND  2
@@ -378,24 +383,50 @@ static void message_from_json(cJSON *m, Message *msg) {
     }
 }
 
-static void get_messages(const char *channel_id) {
+/* One page of history. With `before` set the page is the chunk *older* than
+ * that message id, which is how the UI walks back through a channel; without
+ * it this is the first load, and the newest page comes back. */
+static void get_messages(const char *channel_id, const char *before) {
     if (!channel_id || !channel_id[0]) return;
-    char url[640];
-    snprintf(url, sizeof url, "%s/channels/%s/messages?limit=50",
-             DISCORD_API_BASE, channel_id);
+    bool older = before && before[0];
+
+    char url[700];
+    snprintf(url, sizeof url, "%s/channels/%s/messages?limit=%d%s%s",
+             DISCORD_API_BASE, channel_id, HISTORY_PAGE,
+             older ? "&before=" : "", older ? before : "");
+
     cJSON *j = NULL;
-    if (!rest_get_json(url, &j)) return;
+    if (!rest_get_json(url, &j)) {
+        fprintf(stderr, "claycord: history %s%s%s failed\n", channel_id,
+                older ? " before " : "", older ? before : "");
+        if (j) cJSON_Delete(j);
+        /* Let the UI try again instead of waiting forever for a page that
+         * never arrives. */
+        state_set_history_end(channel_id, false);
+        return;
+    }
     if (!cJSON_IsArray(j)) { cJSON_Delete(j); return; }
+
     /* API returns newest-first; add oldest-first so display order is correct. */
     int arrlen = cJSON_GetArraySize(j);
+    int added = 0;
     for (int i = arrlen - 1; i >= 0; i--) {
         cJSON *m = cJSON_GetArrayItem(j, i);
         if (!cJSON_IsObject(m)) continue;
         Message msg;
         message_from_json(m, &msg);
-        state_add_message(channel_id, &msg);
+        if (older) state_add_older_message(channel_id, &msg);
+        else state_add_message(channel_id, &msg);
+        added++;
     }
     cJSON_Delete(j);
+
+    /* Discord answers with a full page while there is more history; a short
+     * page means we have reached the beginning of the channel. */
+    state_set_history_end(channel_id, arrlen < HISTORY_PAGE);
+    fprintf(stderr, "claycord: history %s%s%s -> %d message(s)%s\n", channel_id,
+            older ? " before " : "", older ? before : "", added,
+            arrlen < HISTORY_PAGE ? " (beginning of channel)" : "");
 }
 
 /* Only READY's guild list is guaranteed to arrive; GUILD_CREATE carries the
@@ -475,6 +506,47 @@ static unsigned char *read_whole(const char *path, size_t *out_len) {
     return buf;
 }
 
+/* The send did not just disappear into the network: whatever Discord answered
+ * is reported, and a successful POST is put into the model straight away - the
+ * gateway echo can lag, and the sender should see their own message the moment
+ * the server accepted it. (state_add_message() deduplicates by id, so the echo
+ * changes nothing when it arrives.) */
+static void finish_send(const char *channel_id, const char *text, HttpResponse *r) {
+    if (!r || !r->ok || r->code < 200 || r->code >= 300) {
+        char why[256] = "";
+        if (r && r->body) {
+            cJSON *j = cJSON_Parse(r->body);
+            if (j) {
+                const char *m = j_get_str(j, "message");
+                if (m) str_cpy(why, sizeof why, m);
+                cJSON_Delete(j);
+            }
+        }
+        fprintf(stderr, "claycord: send to %s failed (HTTP %ld%s%s)\n", channel_id,
+                r ? r->code : -1L, why[0] ? ": " : "", why);
+        snprintf(g_app.error, sizeof g_app.error, "Message not sent%s%s",
+                 why[0] ? ": " : "", why);
+        fprintf(stderr, "claycord: the window says \"%s\"\n", g_app.error);
+        /* Give the text back: the composer was cleared when this was queued. */
+        state_note_failed_send(text);
+        return;
+    }
+    g_app.error[0] = '\0';
+    if (r->body) {
+        cJSON *j = cJSON_Parse(r->body);
+        if (j) {
+            Message m;
+            message_from_json(j, &m);
+            if (m.id[0]) {
+                state_add_message(channel_id, &m);
+                fprintf(stderr, "claycord: sent message %s to %s (%zu chars)\n",
+                        m.id, channel_id, strlen(m.content));
+            }
+            cJSON_Delete(j);
+        }
+    }
+}
+
 /* POST one message, with or without files. With files the body is
  * multipart/form-data: a payload_json part carrying the text (and the reply
  * reference) and one files[n] part per attachment, which is what Discord
@@ -520,6 +592,7 @@ static void post_message(const char *channel_id, const char *content,
 
     if (nfiles == 0) {
         http_request("POST", url, body_str, (const char **)hdrs, n, &r);
+        finish_send(channel_id, content, &r);
         http_response_free(&r);
         free(body_str);
         return;
@@ -570,7 +643,10 @@ static void post_message(const char *channel_id, const char *content,
         mhdrs[mn++] = cth;
         http_request_n("POST", url, mb.data, mb.len, ctype,
                        (const char **)mhdrs, mn, &r);
+        finish_send(channel_id, content, &r);
         http_response_free(&r);
+    } else {
+        str_cpy(g_app.error, sizeof g_app.error, "Attachment could not be read");
     }
     free(mb.data);
     free(body_str);
@@ -578,7 +654,8 @@ static void post_message(const char *channel_id, const char *content,
 
 /* ---- queue --------------------------------------------------------------- */
 static void enqueue_ex(int type, const char *channel_id, const char *content,
-                       const char *reply_to, const char *const *paths, int npaths) {
+                       const char *reply_to, const char *const *paths, int npaths,
+                       const char *before) {
     pthread_mutex_lock(&g_q_mutex);
     int next = (g_q_tail + 1) % QMAX;
     if (next == g_q_head) { /* full: drop */ pthread_mutex_unlock(&g_q_mutex); return; }
@@ -600,6 +677,10 @@ static void enqueue_ex(int type, const char *channel_id, const char *content,
         }
     }
     g_queue[g_q_tail].attach_count = na;
+    if (before)
+        str_cpy(g_queue[g_q_tail].before, sizeof g_queue[g_q_tail].before, before);
+    else
+        g_queue[g_q_tail].before[0] = '\0';
     g_queue[g_q_tail].type = type;
     g_q_tail = next;
     pthread_mutex_unlock(&g_q_mutex);
@@ -611,7 +692,7 @@ static void process_queue(void) {
         NetCmd cmd = g_queue[g_q_head];
         g_q_head = (g_q_head + 1) % QMAX;
         pthread_mutex_unlock(&g_q_mutex);
-        if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id);
+        if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id, cmd.before);
         else if (cmd.type == NETCMD_SEND)
             post_message(cmd.channel_id, cmd.content, cmd.reply_to, &cmd);
         else if (cmd.type == NETCMD_CHANNELS) fetch_channels(cmd.channel_id);
@@ -621,24 +702,31 @@ static void process_queue(void) {
 }
 
 void discord_fetch_messages(const char *channel_id) {
-    if (g_running) enqueue_ex(NETCMD_FETCH, channel_id, NULL, NULL, NULL, 0);
+    if (g_running) enqueue_ex(NETCMD_FETCH, channel_id, NULL, NULL, NULL, 0, NULL);
+}
+void discord_fetch_older(const char *channel_id, const char *before_id) {
+    if (!channel_id || !channel_id[0] || !before_id || !before_id[0]) return;
+    if (g_running)
+        enqueue_ex(NETCMD_FETCH, channel_id, NULL, NULL, NULL, 0, before_id);
 }
 void discord_fetch_channels(const char *guild_id) {
-    if (g_running) enqueue_ex(NETCMD_CHANNELS, guild_id, NULL, NULL, NULL, 0);
+    if (g_running) enqueue_ex(NETCMD_CHANNELS, guild_id, NULL, NULL, NULL, 0, NULL);
 }
 void discord_send_message(const char *channel_id, const char *content) {
-    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, NULL, NULL, 0);
+    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, NULL, NULL, 0, NULL);
 }
 
 void discord_send_reply(const char *channel_id, const char *content,
                         const char *reply_to_id) {
-    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, NULL, 0);
+    if (g_running)
+        enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, NULL, 0, NULL);
 }
 
 void discord_send_attachments(const char *channel_id, const char *content,
                               const char *reply_to_id, const char *const *paths,
                               int npaths) {
-    if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, paths, npaths);
+    if (g_running)
+        enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, paths, npaths, NULL);
 }
 
 /* ---- gateway frame sending ---------------------------------------------- */
