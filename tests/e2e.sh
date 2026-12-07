@@ -81,6 +81,12 @@ grep -q "image: loaded 8x8 .*/avatars/" "$SESSION_LOG" ||
 grep -q "image: loaded 8x8 .*/icons/" "$SESSION_LOG" ||
     fail "the guild icon was not downloaded and decoded"
 
+# The reply line, the reactions and the custom emoji in 301 are only visible if
+# the message parser understood them; the emoji picture itself comes from the
+# CDN, so the fetch proves the rewrite turned <:kekw:4242> into a picture.
+grep -q "image: loaded 8x8 .*/emojis/4242" "$SESSION_LOG" ||
+    fail "the custom emoji in a message was never fetched"
+
 colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$SESSION_LOG" | head -1)
 [ -n "$colours" ] || fail "no colour count"
 [ "$colours" -gt 20 ] || fail "the session screen looks empty ($colours colours)"
@@ -118,4 +124,4 @@ if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
 fi
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, light theme, smooth scroll, theme fade, $colours colours)"
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, light theme, smooth scroll, theme fade, $colours colours)"

@@ -13,6 +13,7 @@
  * and font_shaping_available() tells the caller to warn.
  */
 #include "font.h"
+#include "emoji.h"
 #include "util.h"
 
 #include <math.h>
@@ -399,7 +400,7 @@ static int shape_text(const char *s, int len, int px, ShapedGlyph *out, int cap)
 
 /* ---- measuring & drawing ------------------------------------------------ */
 
-float font_measure(int px, const char *s, int len) {
+static float font_measure_plain(int px, const char *s, int len) {
     if (!s || !s[0] || px <= 0) return 0.0f;
     if (!g_font.ready) return 0.0f;
     if (len < 0) len = (int)strlen(s);
@@ -432,8 +433,8 @@ float font_measure(int px, const char *s, int len) {
     return w;
 }
 
-void font_draw(Surface *surf, float x, float baseline, int px, Color c,
-               const char *s, int len) {
+static void font_draw_plain(Surface *surf, float x, float baseline, int px, Color c,
+                            const char *s, int len) {
     if (!surf || !s || !s[0] || px <= 0 || !g_font.ready || c.a == 0) return;
     if (len < 0) len = (int)strlen(s);
 
@@ -451,6 +452,142 @@ void font_draw(Surface *surf, float x, float baseline, int px, Color c,
                      g->w, g->h, ATLAS_W, mask, c);
         }
         pen += glyphs[i].xa;
+    }
+}
+
+/* ---- emoji ------------------------------------------------------------- */
+
+/* Emoji are drawn as pictures, so they cannot go through the shaper: the face
+ * in use has no glyph for them, and a shaped notdef box would measure wrong on
+ * top of looking wrong. Split the string into runs of text and single emoji
+ * pictures, then measure and draw each kind on its own. */
+
+typedef struct {
+    int start, len;
+    uint32_t cp;
+    bool emoji;
+} TextSeg;
+
+#define MAX_SEGS 96
+
+static int utf8_next(const char *s, int len, uint32_t *out) {
+    const unsigned char *p = (const unsigned char *)s;
+    if (len <= 0) return 0;
+    if (p[0] < 0x80) { *out = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0 && len >= 2) {
+        *out = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+        return 2;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && len >= 3) {
+        *out = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) |
+               (p[2] & 0x3F);
+        return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && len >= 4) {
+        *out = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+               ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        return 4;
+    }
+    *out = p[0];
+    return 1;
+}
+
+static bool emoji_drawable(uint32_t cp) {
+    if (!emoji_has_picture(cp)) return false;
+    if (emoji_is_custom(cp)) return true;   /* the picture comes from the CDN */
+    return emoji_available();               /* otherwise we need the font */
+}
+
+static bool is_emoji_modifier(uint32_t cp) {
+    return cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+}
+
+static int split_segments(const char *s, int len, TextSeg *out, int cap) {
+    int n = 0, i = 0, text_start = 0;
+    while (i < len && n < cap - 1) {
+        uint32_t cp = 0;
+        int step = utf8_next(s + i, len - i, &cp);
+        if (step <= 0) break;
+        if (!emoji_drawable(cp)) {
+            i += step;
+            continue;
+        }
+        if (i > text_start) {
+            out[n].start = text_start;
+            out[n].len = i - text_start;
+            out[n].emoji = false;
+            out[n].cp = 0;
+            n++;
+        }
+        /* Absorb the modifiers that belong to this picture: the variation
+         * selector that asks for the colour form, a skin tone, a keycap, and
+         * anything a ZWJ joins on. The joined code points have no advance of
+         * their own - one emoji is one picture. */
+        int j = i + step;
+        while (j < len) {
+            uint32_t nc = 0;
+            int st = utf8_next(s + j, len - j, &nc);
+            if (st <= 0) break;
+            if (is_emoji_modifier(nc)) { j += st; continue; }
+            if (nc == 0x200D) {
+                uint32_t next = 0;
+                int st2 = utf8_next(s + j + st, len - j - st, &next);
+                if (st2 > 0 && emoji_has_picture(next)) { j += st + st2; continue; }
+            }
+            break;
+        }
+        out[n].start = i;
+        out[n].len = j - i;
+        out[n].emoji = true;
+        out[n].cp = cp;
+        n++;
+        i = text_start = j;
+    }
+    if (len > text_start && n < cap) {
+        out[n].start = text_start;
+        out[n].len = len - text_start;
+        out[n].emoji = false;
+        out[n].cp = 0;
+        n++;
+    }
+    return n;
+}
+
+float font_measure(int px, const char *s, int len) {
+    if (!s || !s[0] || px <= 0 || !g_font.ready) return 0.0f;
+    if (len < 0) len = (int)strlen(s);
+
+    TextSeg segs[MAX_SEGS];
+    int n = split_segments(s, len, segs, MAX_SEGS);
+    float w = 0.0f;
+    for (int i = 0; i < n; i++) {
+        if (segs[i].emoji) w += emoji_advance(px);
+        else w += font_measure_plain(px, s + segs[i].start, segs[i].len);
+    }
+    return w;
+}
+
+void font_draw(Surface *surf, float x, float baseline, int px, Color c,
+               const char *s, int len) {
+    if (!surf || !s || !s[0] || px <= 0 || !g_font.ready) return;
+    if (len < 0) len = (int)strlen(s);
+
+    TextSeg segs[MAX_SEGS];
+    int n = split_segments(s, len, segs, MAX_SEGS);
+    float pen = x;
+    for (int i = 0; i < n; i++) {
+        if (!segs[i].emoji) {
+            font_draw_plain(surf, pen, baseline, px, c, s + segs[i].start, segs[i].len);
+            pen += font_measure_plain(px, s + segs[i].start, segs[i].len);
+            continue;
+        }
+        EmojiPixels pic;
+        if (emoji_pixels(segs[i].cp, px, &pic)) {
+            float h = (float)px * 1.0f;
+            float w = pic.h > 0 ? h * (float)pic.w / (float)pic.h : h;
+            gfx_image(surf, pen, baseline - h, w, h, pic.rgba, pic.w, pic.h, 0.0f);
+        }
+        pen += emoji_advance(px);
     }
 }
 

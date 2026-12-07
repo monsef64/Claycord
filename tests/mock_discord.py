@@ -37,13 +37,26 @@ DMS = [
     {"id": "901", "type": 3, "name": "study group", "recipients": [
         {"id": "3", "username": "dmfriend"}, {"id": "4", "username": "ada"}]},
 ]
+# 301 is a reply to 300 and carries two reactions (one custom emoji, one
+# unicode), so the reply line, the reaction chips and the custom-emoji picture
+# fetch are all exercised by the end-to-end run.
 MESSAGES = [
     {"id": "300", "channel_id": "200", "content": "hello from the mock", "timestamp": "2026-12-07T15:00:00.000000+00:00",
      "author": {"id": "1", "username": "ada", "global_name": "ada", "discriminator": "0",
                 "avatar": "avhash1"}},
-    {"id": "301", "channel_id": "200", "content": "the body is no longer empty", "timestamp": "2026-12-07T15:01:00.000000+00:00",
+    {"id": "301", "channel_id": "200", "content": "the body is no longer empty <:kekw:4242>",
+     "timestamp": "2026-12-07T15:01:00.000000+00:00",
+     "type": 19,
      "author": {"id": "2", "username": "linus", "global_name": "linus", "discriminator": "0",
-                "avatar": "avhash2"}},
+                "avatar": "avhash2"},
+     "referenced_message": {
+        "id": "300", "channel_id": "200", "content": "hello from the mock",
+        "author": {"id": "1", "username": "ada", "global_name": "ada"},
+     },
+     "reactions": [
+        {"count": 3, "me": False, "emoji": {"id": "4242", "name": "kekw"}},
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001F44D"}},
+     ]},
 ]
 
 
@@ -67,6 +80,8 @@ def _png(w, h, pixel):
 # right picture" are both checkable by eye in the screenshot.
 AVATAR_PNG = _png(8, 8, lambda y: bytes([255, (y * 32) & 0xFF, 60, 255]))
 ICON_PNG = _png(8, 8, lambda y: bytes([60, (y * 30) & 0xFF, 255, 255]))
+# A custom emoji picture: yellow, so it stands out in a screenshot.
+EMOJI_PNG = _png(8, 8, lambda y: bytes([255, 210, (y * 5) & 0xFF, 255]))
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PORT = [8443]  # set by main(); the gateway URL has to point back at us
@@ -156,8 +171,14 @@ class Handler(BaseHTTPRequestHandler):
         # The client is pointed at us with CLAYCORD_CDN_BASE, so avatar and
         # icon URLs land here: /avatars/<id>/<hash>.png?size=64 and
         # /icons/<id>/<hash>.png?size=64.
-        if path.startswith("/avatars/") or path.startswith("/icons/"):
-            body = ICON_PNG if path.startswith("/icons/") else AVATAR_PNG
+        if path.startswith("/avatars/") or path.startswith("/icons/") or \
+                path.startswith("/emojis/"):
+            if path.startswith("/icons/"):
+                body = ICON_PNG
+            elif path.startswith("/emojis/"):
+                body = EMOJI_PNG
+            else:
+                body = AVATAR_PNG
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(body)))

@@ -84,6 +84,17 @@ void platform_shutdown(Platform *p);
 double platform_time(void);
 void platform_sleep_ms(int ms);
 
+/* File picking and drag-and-drop.
+ *
+ * platform_pick_files asks the desktop for files (zenity, or the command in
+ * CLAYCORD_FILE_DIALOG) and writes up to `max` paths into `out`, returning how
+ * many it filled; 0 means "nothing chosen" or "no dialog available".
+ *
+ * platform_take_drop pops one path from the queue of files dropped onto the
+ * window (XDND). Call it until it returns false. */
+int platform_pick_files(Platform *p, char (*out)[512], int max);
+bool platform_take_drop(Platform *p, char *out, size_t out_sz);
+
 /* Clipboard text (Ctrl+C/V). */
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz);
 bool platform_clipboard_set(Platform *p, const char *text, size_t len);

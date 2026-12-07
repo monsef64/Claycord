@@ -19,6 +19,7 @@
 
 #include "config.h"
 #include "font.h"
+#include "emoji.h"
 #include "gfx.h"
 #include "imagecache.h"
 #include "pixfmt.h"
@@ -265,6 +266,8 @@ int main(int argc, char **argv) {
          * any TrueType file. Without one the drawing checks are skipped. */
         if (font_init()) {
             ok = font_selftest() && ok;
+            emoji_init(NULL);
+            ok = emoji_selftest() && ok;
         } else {
             fprintf(stderr, "self-test: no font found, text checks skipped "
                             "(set CLAYCORD_FONT)\n");
@@ -330,6 +333,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     state_init();
+    /* Colour emoji: optional. Without a font the text still lays out right,
+     * it just does not draw the pictures. */
+    if (!emoji_init(NULL) && getenv("CLAYCORD_EMOJI_FONT"))
+        fprintf(stderr, "claycord: CLAYCORD_EMOJI_FONT did not load\n");
+
     if (!ui_init(&app)) {
         fprintf(stderr, "claycord: UI initialisation failed (no font?)\n");
         platform_shutdown(&app);

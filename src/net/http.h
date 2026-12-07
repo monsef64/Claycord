@@ -32,6 +32,13 @@ void http_global_init(void);
 bool http_request(const char *method, const char *url, const char *body,
                   const char **headers, int nheaders, HttpResponse *out);
 
+/* Same, but the body is length-delimited and the caller picks the content
+ * type. Multipart uploads need both: the parts are binary and the header is
+ * not JSON. */
+bool http_request_n(const char *method, const char *url, const void *body,
+                    size_t body_len, const char *content_type,
+                    const char **headers, int nheaders, HttpResponse *out);
+
 void http_response_free(HttpResponse *r);
 
 /* Checks the response-body machinery (header lookup, chunked framing,

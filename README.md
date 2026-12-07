@@ -1,13 +1,21 @@
 # Claycord
 
 A **native Discord client written in pure C**, laid out with
-[Clay](https://github.com/nicbarker/clay) and rasterised entirely on the CPU.
+[Clay](https://github.com/nicbarker/clay), drawn by our own rasteriser and
+presented through **OpenGL** when the X server offers GLX.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
 - **Clay layout** (guild rail, channel list, chat view, composer) with a small
-  renderer of our own on top: rounded rectangles, borders, clips and glyph
-  masks straight into an RGBA buffer that Xlib blits with `XPutImage`.
-- **Software rendering only** — no OpenGL, no GPU, no widget toolkit.
+  renderer of our own on top: rounded rectangles, borders, clips, glyph masks
+  and bitmaps into an RGBA buffer, which goes to the GPU as **one texture** per
+  frame (`platform_present()`), with a plain `XPutImage` blit as the fallback
+  on a server without GLX.
+- **No widget toolkit**: no raylib, no SDL, no GLFW, no Qt/GTK. Clay is the
+  layout engine and the drawing is ours.
+- **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
+  bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+- **Attachments**: drag a file onto the window, click the paperclip, or paste a
+  path with Ctrl+V; files upload with the message as a multipart POST.
 - **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
   line is ordered right to left, and Latin words or numbers inside Arabic stay
   left to right (see [Text](#text-arabic-and-rtl)).
@@ -16,23 +24,36 @@ A **native Discord client written in pure C**, laid out with
   including DMs and servers fetched after `READY`.
 - **A release per merge**: every merge to `main` is built, tested and published.
 
-## Why software rendering?
+## How a frame gets on screen
 
 Clay computes the layout and hands back a list of render commands; `src/render.c`
 turns those into primitives from `src/gfx.c`, which fills rounded rectangles,
-draws borders, applies the scissor stack and blits glyph masks with plain
-integer/float loops into a malloc'd RGBA array. `src/platform_x11.c` hands that
-array to the X server with a single `XPutImage` per frame (converting to the
-server's TrueColor layout, including 16-bit 5:6:5 and 30-bit visuals). Nothing
-in the stack needs a GPU, a GL driver, a compositor with acceleration, or even a
-working `/dev/dri` — Claycord runs the same way in a VM, over SSH-forwarded X,
-inside a container and in CI.
+draws borders, applies the scissor stack and blits glyph masks and bitmaps into a
+malloc'd RGBA array. That part is CPU work and stays CPU work: it is a few
+milliseconds at 1280x800, and it is what makes the headless screenshot path
+(`--screenshot`) draw exactly the same pixels as the window.
 
-There is **no graphics-toolkit dependency at all** — `ldd claycord` shows only
-`libX11`, `libssl`, `libcrypto` and libc (the release build also has HarfBuzz
-and FriBidi linked statically). The window, the input method, the clipboard and
-the rasteriser are the only platform-specific parts, and they all live in one
-file.
+The *presenting* is where the GPU comes in. `src/platform_x11.c` used to convert
+every pixel of that buffer into the server's TrueColor layout and push it
+through `XPutImage` - a million-pixel conversion plus a multi-megabyte copy over
+the X socket, sixty times a second. That is gone: when the server offers GLX,
+`platform_present()` uploads the buffer as a texture (`glTexSubImage2D`) and
+draws it as a single quad, so the conversion loop and the socket copy disappear
+and the pixels are moved by the driver instead of by a `for` loop.
+
+OpenGL is **detected, never required**:
+
+* the `Makefile` compiles and links a two-line probe; only when that succeeds
+  does it define `CLAYCORD_OPENGL` and add `-lGL`;
+* at run time a display without GLX (a bare `Xvfb`, an old server, a remote
+  session without the extension) falls back to the `XPutImage` blitter and says
+  so on stderr;
+* CI asserts the OpenGL path when the display advertises a renderer and the
+  fallback otherwise, so both are exercised.
+
+`ldd claycord` shows `libX11`, `libGL`, `libssl`, `libcrypto` and libc (the
+release build also has HarfBuzz and FriBidi linked statically) - and no widget
+toolkit.
 
 The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
 X session has one. A palette-mode server cannot show the UI's colours, so
@@ -299,6 +320,48 @@ that actually gets drawn eases towards it (`util_scroll_ease()`, ~55 ms time
 constant). Repeated notches accumulate onto the target rather than the lagging
 drawn value, so a fast scroll does not stutter, and drag momentum still works.
 
+## Emoji, reactions and replies
+
+Discord writes its own emoji into message text as `<:name:id>` (or `<a:name:id>`
+for animated ones). `src/emoji.c` rewrites those tokens once, when the message
+arrives, into a private-use code point that names a slot in a small table; from
+then on the text pipeline treats a custom emoji like any other character - it
+measures as one emoji and draws as one picture, which is fetched from
+`/emojis/<id>.png` through the same image cache the avatars use. Reaction chips
+and the "replying to" line go through exactly the same path, so a custom emoji
+looks the same everywhere.
+
+Unicode emoji (👍 😀 ✨) are ordinary code points, and the text face has no glyph
+for them. `src/emoji.c` therefore carries a reader for the **CBDT** table of a
+colour emoji font - the PNG-per-glyph format Noto Color Emoji uses - and pulls
+the picture out, scales it once to the size it is drawn at and caches it. If no
+such font is installed the client says so once and lays the text out correctly
+anyway; nothing crashes and nothing disappears from the line.
+
+Reactions come from the `reactions` array in a message and from
+`MESSAGE_REACTION_ADD` / `_REMOVE` on the gateway, and are drawn as chips under
+the message (accent-coloured when it was you who reacted). Clicking a message
+sets it as the reply target: a strip appears above the composer, and Send posts
+`message_reference` with the text. A message that is itself a reply shows the
+parent's author and the start of its text on one quiet line above the body.
+
+## Attachments
+
+Three ways in, one list out:
+
+* **drag and drop** - the window advertises `XdndAware` and reads `text/uri-list`
+  on drop (XDND, in `platform_x11.c`), so a file manager can hand files over;
+* **paperclip** - the `+` button next to the input runs `zenity` (or whatever
+  `CLAYCORD_FILE_DIALOG` points at) and takes the paths it prints;
+* **Ctrl+V** - if the clipboard holds a path or a `file://` URI instead of text,
+  it becomes an attachment instead of being typed into the message.
+
+Files show as chips above the input with their own remove button. Send posts
+them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
+8 MB per file, four files), with `src/net/http.c` writing a length-delimited body
+so binary parts survive. A file that cannot be read is reported and dropped
+rather than failing the whole message.
+
 ## How it works
 
 | Area | File |
@@ -424,21 +487,26 @@ and produces a GitHub Release on version tags (`v*`):
 
 | Target | Runner | Renderer | Text |
 | --- | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | Clay + CPU rasteriser | HarfBuzz + FriBidi, linked statically |
-| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + CPU rasteriser | HarfBuzz + FriBidi when the 32-bit packages exist |
+| Linux 64-bit | `ubuntu-latest` | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi, linked statically |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi when the 32-bit packages exist |
 
 Each job:
 
-1. Installs `libx11-dev`, `libssl-dev`, `libharfbuzz-dev`, `libfribidi-dev` and a
-   TrueType font — no GL and no graphics toolkit.
+1. Installs `libx11-dev`, `libssl-dev`, `libharfbuzz-dev`, `libfribidi-dev`, a
+   TrueType font, a colour emoji font and the GL/GLX headers — no graphics
+   toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
 3. Fails if the binary links a graphics library (`libGL`, `libEGL`, `libSDL`,
    `libglfw`, `libraylib`), and checks that the software renderer string is
    compiled in.
 4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
-   JSON helpers), the headless render self-test, the offline end-to-end test
-   against a mock Discord (`tests/e2e.sh`), and a windowed `Xvfb` render test
-   that asserts the frame is neither blank nor missing a colour channel.
+   JSON helpers, emoji decoding, and a UI self-test that drives a real headless
+   surface through clicking, typing, replying and attaching), the headless
+   render self-test, the offline end-to-end test against a mock Discord
+   (`tests/e2e.sh`, which now also checks that a custom emoji is fetched and
+   decoded), and a windowed `Xvfb` render test that asserts the frame is neither
+   blank nor missing a colour channel - and that the OpenGL present path is used
+   when the display offers GLX.
 5. Uploads the binary as a release artifact.
 
 ### A release per merge

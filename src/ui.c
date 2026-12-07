@@ -18,6 +18,7 @@
 #include "discord.h"
 #include "font.h"
 #include "gfx.h"
+#include "emoji.h"
 #include "imagecache.h"
 #include "render.h"
 #include "state.h"
@@ -31,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 /* Which input has the keyboard. */
 #define F_NONE     0
@@ -106,6 +108,95 @@ static UIImageSlot g_img[IMG_MAX];
 static int g_img_count;
 
 static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
+
+/* ---- message rows -------------------------------------------------------
+ * Each rendered row gets a stable Clay id and a slot here, so a click can be
+ * turned back into "which message did the pointer land on" after the layout
+ * has run. Clay keeps the bounding boxes, including the scroll offset, which
+ * is what makes the hit test agree with what is on screen. */
+#define MSG_SLOTS 256
+
+typedef struct {
+    Clay_ElementId id;
+    char id_str[32];
+    char author[USERNAME_MAX];
+    char snippet[80];
+} MsgSlot;
+
+static MsgSlot g_msg[MSG_SLOTS];
+static int g_msg_count;
+
+/* ---- attachments --------------------------------------------------------
+ * Up to four local files ride along with the next message. They come from the
+ * paperclip button, from Ctrl+V of a path (or of file:// text a file manager
+ * put on the clipboard), and from a drag-and-drop onto the window; all three
+ * end up in the same list, which the composer shows above the input. */
+#define ATTACH_MAX 4
+#define ATTACH_PATH_MAX 512
+
+static char g_attach[ATTACH_MAX][ATTACH_PATH_MAX];
+static int g_attach_count;
+
+/* Remove a file:// prefix and the percent escapes a file manager leaves in
+ * the URI form, so both spellings point at the same file. */
+static void attach_normalise(const char *in, char *out, size_t cap) {
+    while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+    if (strncmp(in, "file://", 7) == 0) {
+        in += 7;
+        if (strncmp(in, "localhost/", 10) == 0) in += 9;
+    }
+    size_t o = 0;
+    for (; *in && o + 1 < cap; in++) {
+        if (*in == '%' && in[1] && in[2]) {
+            char hex[3] = {in[1], in[2], 0};
+            char *end = NULL;
+            long v = strtol(hex, &end, 16);
+            if (end && *end == 0) {
+                out[o++] = (char)v;
+                in += 2;
+                continue;
+            }
+        }
+        if (*in == '\r' || *in == '\n') break;
+        out[o++] = *in;
+    }
+    while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '\r' || out[o - 1] == '\n'))
+        o--;
+    out[o] = 0;
+}
+
+/* Add one path if it is a readable regular file we do not already hold. */
+static bool attach_add(const char *raw) {
+    if (!raw || !raw[0] || g_attach_count >= ATTACH_MAX) return false;
+    char path[ATTACH_PATH_MAX];
+    attach_normalise(raw, path, sizeof path);
+    if (path[0] != '/') return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    for (int i = 0; i < g_attach_count; i++)
+        if (strcmp(g_attach[i], path) == 0) return true;
+    snprintf(g_attach[g_attach_count], ATTACH_PATH_MAX, "%s", path);
+    g_attach_count++;
+    return true;
+}
+
+static void attach_remove(int idx) {
+    if (idx < 0 || idx >= g_attach_count) return;
+    for (int i = idx; i + 1 < g_attach_count; i++)
+        memcpy(g_attach[i], g_attach[i + 1], ATTACH_PATH_MAX);
+    g_attach_count--;
+}
+
+static void attach_clear(void) { g_attach_count = 0; }
+
+static const char *attach_label(int idx) {
+    const char *slash = strrchr(g_attach[idx], '/');
+    return slash ? slash + 1 : g_attach[idx];
+}
+
+/* The message the composer is answering (empty: a plain message). */
+static char g_reply_to[32];
+static char g_reply_author[USERNAME_MAX];
 
 /* Headless testing hook: CLAYCORD_UI_WHEEL=n injects n wheel notches for the
  * first few frames, so the scroll smoothing can be screenshotted and checked
@@ -782,6 +873,19 @@ static void build_channel_rows(void) {
 
 /* ---- messages ------------------------------------------------------------ */
 
+/* "👍 3" for a unicode reaction, or the CDN picture's code point followed by
+ * the count for a custom one. Both are ordinary text to the renderer, so a
+ * custom emoji in a chip is drawn by the same code that draws it in a message. */
+static const char *reaction_label(const Reaction *r) {
+    if (r->emoji_id[0]) {
+        char token[80], pic[16];
+        snprintf(token, sizeof token, "<:%s:%s>", r->emoji, r->emoji_id);
+        emoji_rewrite(token, pic, (int)sizeof pic);
+        return fs("%s %d", pic, r->count);
+    }
+    return fs("%s %d", r->emoji[0] ? r->emoji : "?", r->count);
+}
+
 static void message_row(const Message *m, void *ud) {
     (void)ud;
     char timebuf[16];
@@ -796,7 +900,19 @@ static void message_row(const Message *m, void *ud) {
     bool have_px = img_ready(avatar_url);
     Clay_ElementId bubble = img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
 
-    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+    Clay_ElementId row_id = Clay_GetElementIdWithIndex(CLAY_STRING("MsgRow"), 0);
+    if (g_msg_count < MSG_SLOTS) {
+        MsgSlot *slot = &g_msg[g_msg_count];
+        slot->id = Clay_GetElementIdWithIndex(CLAY_STRING("MsgRow"),
+                                              (uint32_t)g_msg_count);
+        row_id = slot->id;
+        str_cpy(slot->id_str, sizeof slot->id_str, m->id);
+        str_cpy(slot->author, sizeof slot->author, m->author_name);
+        str_cpy(slot->snippet, sizeof slot->snippet, m->content);
+        g_msg_count++;
+    }
+
+    CLAY(row_id, {.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                              .childGap = (uint16_t)ui_f(12),
                              .padding = {ui_f(16), ui_f(16), ui_f(4), ui_f(4)},
                              .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP}}}) {
@@ -826,6 +942,30 @@ static void message_row(const Message *m, void *ud) {
                         {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
                 }
             }
+            if (m->has_reply) {
+                /* The answered message as one quiet line: a short rule, the
+                 * author, then as much of their text as fits. The full parent
+                 * is normally a few rows above anyway. */
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                         .childGap = (uint16_t)ui_f(6),
+                                         .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                            CLAY_ALIGN_Y_CENTER}}}) {
+                    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(2)),
+                                                        CLAY_SIZING_FIXED(ui_f(12))}},
+                                  .backgroundColor = slot(T_TEXT_MUTED)}) {
+                    }
+                    CLAY_TEXT(DSTR(fs("%s", m->reply_author[0] ? m->reply_author
+                                                              : "a message")),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                .textColor = slot(T_ACCENT_SOFT)}));
+                    if (m->reply_content[0]) {
+                        CLAY_TEXT(DSTR(fs("%s", m->reply_content)),
+                                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                    .textColor = slot(T_TEXT_MUTED),
+                                                    .wrapMode = CLAY_TEXT_WRAP_NONE}));
+                    }
+                }
+            }
             if (m->content[0]) {
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
                                                     CLAY_SIZING_FIT()}}}) {
@@ -833,6 +973,31 @@ static void message_row(const Message *m, void *ud) {
                         {.fontSize = (uint16_t)ui_f(15),
                          .textColor = slot(T_TEXT_NORMAL),
                          .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+                }
+            }
+            if (m->reaction_count > 0) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                                         .childGap = (uint16_t)ui_f(4),
+                                         .padding = {0, 0, ui_f(4), 0},
+                                         .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                            CLAY_ALIGN_Y_CENTER}}}) {
+                    for (int r = 0; r < m->reaction_count; r++) {
+                        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(),
+                                                            CLAY_SIZING_FIT()},
+                                                 .padding = {ui_f(7), ui_f(7),
+                                                             ui_f(2), ui_f(2)}},
+                                      .backgroundColor = slot(m->reactions[r].me
+                                                                  ? T_ACCENT_SOFT
+                                                                  : T_BG_INPUT),
+                                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+                                      .border = {.width = {1, 1, 1, 1},
+                                                 .color = slot(T_DIVIDER)}}) {
+                            CLAY_TEXT(DSTR(reaction_label(&m->reactions[r])),
+                                      CLAY_TEXT_CONFIG(
+                                          {.fontSize = (uint16_t)ui_f(13),
+                                           .textColor = slot(T_TEXT_NORMAL)}));
+                        }
+                    }
                 }
             }
         }
@@ -884,7 +1049,78 @@ static void build_chat(void) {
             state_for_each_message(message_row, NULL);
         }
 
-        /* Composer */
+        /* Files waiting to be sent, one chip each with its own remove box. */
+        if (g_attach_count > 0) {
+            CLAY(CLAY_ID("AttachStrip"), {
+                .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(30))},
+                           .padding = {ui_f(16), ui_f(12), 0, 0},
+                           .childGap = (uint16_t)ui_f(6),
+                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = slot(T_BG_INPUT)}) {
+                for (int i = 0; i < g_attach_count; i++) {
+                    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("AttachChip"),
+                                                    (uint32_t)i), {
+                        .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                                   .padding = {ui_f(8), ui_f(6), ui_f(2), ui_f(2)},
+                                   .childGap = (uint16_t)ui_f(6),
+                                   .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                      CLAY_ALIGN_Y_CENTER}},
+                        .backgroundColor = slot(T_BG_CHAT),
+                        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(9)),
+                        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+                        CLAY_TEXT(DSTR(fs("%s", attach_label(i))), CLAY_TEXT_CONFIG(
+                            {.fontSize = (uint16_t)ui_f(12),
+                             .textColor = slot(T_TEXT_NORMAL)}));
+                        CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("AttachRemove"),
+                                                        (uint32_t)i), {
+                            .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                                       .padding = {ui_f(4), ui_f(4), 0, 0}},
+                            .backgroundColor = slot(T_BG_INPUT),
+                            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(7))}) {
+                            CLAY_TEXT(CLAY_STRING("x"), CLAY_TEXT_CONFIG(
+                                {.fontSize = (uint16_t)ui_f(11),
+                                 .textColor = slot(T_TEXT_BRIGHT)}));
+                        }
+                    }
+                }
+            }
+        }
+
+        /* "Replying to ..." sits directly above the input, the way Discord
+         * shows it, and has its own dismiss button. */
+        if (g_reply_to[0]) {
+            CLAY(CLAY_ID("ReplyStrip"), {
+                .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(26))},
+                           .padding = {ui_f(16), ui_f(12), 0, 0},
+                           .childGap = (uint16_t)ui_f(8),
+                           .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = slot(T_BG_INPUT)}) {
+                CLAY_TEXT(DSTR(fs("Replying to %s",
+                                  g_reply_author[0] ? g_reply_author : "a message")),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                            .textColor = slot(T_TEXT_MUTED)}));
+                CLAY(CLAY_ID("ReplyCancel"), {
+                    .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                               .padding = {ui_f(6), ui_f(6), ui_f(1), ui_f(1)}},
+                    .backgroundColor = slot(T_BG_CHAT),
+                    .cornerRadius = CLAY_CORNER_RADIUS(ui_f(9))}) {
+                    CLAY_TEXT(CLAY_STRING("x"),
+                              CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                .textColor = slot(T_TEXT_BRIGHT)}));
+                }
+            }
+        }
+
+        /* Composer row: the input box takes the width, the paperclip button
+         * sits to its right. The button is a plain "+" tile rather than a
+         * glyph, because a paperclip needs an emoji font that may not be
+         * installed and a missing glyph would leave an empty box. */
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                            CLAY_SIZING_FIXED(ui_f(52))},
+                                 .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
+                                 .childGap = (uint16_t)ui_f(6),
+                                 .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                    CLAY_ALIGN_Y_CENTER}}}) {
         CLAY(CLAY_ID("composer_field"), {
             .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(52))},
                        .padding = {ui_f(12), ui_f(12), ui_f(8), ui_f(8)},
@@ -897,6 +1133,17 @@ static void build_chat(void) {
                 CLAY_TEXT(CLAY_STRING("|"), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_ACCENT_SOFT)}));
             }
+        }
+        CLAY(CLAY_ID("AttachButton"), {
+            .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(30)),
+                                  CLAY_SIZING_FIXED(ui_f(30))},
+                       .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_INPUT),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
+            .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+            CLAY_TEXT(CLAY_STRING("+"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(18), .textColor = slot(T_TEXT_MUTED)}));
+        }
         }
     }
 }
@@ -1027,6 +1274,9 @@ static void handle_shortcuts(void) {
         if (platform_key_pressed(p, 'v')) {
             char pasted[2048];
             if (platform_clipboard_get(p, pasted, sizeof pasted)) {
+                /* A copied file arrives as a path or as a file:// URI. Paste
+                 * that as an attachment; anything else is text. */
+                if (attach_add(pasted)) return;
                 /* Keep only printable characters: a token or a message line
                  * cannot contain newlines from a multi-line copy. */
                 char clean[2048];
@@ -1109,8 +1359,70 @@ static void handle_click(void) {
             if (idx >= 0 && (size_t)idx < state_selected_channel_count()) {
                 g_pick_channel = idx;
                 g_focus = F_COMPOSER;
+                return;
             }
         }
+    }
+
+    /* Paperclip: ask the desktop for a file. */
+    {
+        Clay_ElementData btn = Clay_GetElementData(CLAY_ID("AttachButton"));
+        if (btn.found && p->mouse_x >= btn.boundingBox.x &&
+            p->mouse_x <= btn.boundingBox.x + btn.boundingBox.width &&
+            p->mouse_y >= btn.boundingBox.y &&
+            p->mouse_y <= btn.boundingBox.y + btn.boundingBox.height) {
+            char picked[4][ATTACH_PATH_MAX];
+            int n = platform_pick_files(p, picked, 4);
+            for (int i = 0; i < n; i++) attach_add(picked[i]);
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* A chip's remove box. */
+    for (int i = 0; i < g_attach_count; i++) {
+        Clay_ElementData d =
+            Clay_GetElementData(Clay_GetElementIdWithIndex(CLAY_STRING("AttachRemove"),
+                                                           (uint32_t)i));
+        if (!d.found) continue;
+        if (p->mouse_x >= d.boundingBox.x &&
+            p->mouse_x <= d.boundingBox.x + d.boundingBox.width &&
+            p->mouse_y >= d.boundingBox.y &&
+            p->mouse_y <= d.boundingBox.y + d.boundingBox.height) {
+            attach_remove(i);
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* Reply strip: its dismiss button is a fixed box of its own. */
+    if (g_reply_to[0]) {
+        Clay_ElementData cancel = Clay_GetElementData(CLAY_ID("ReplyCancel"));
+        if (cancel.found && p->mouse_x >= cancel.boundingBox.x &&
+            p->mouse_x <= cancel.boundingBox.x + cancel.boundingBox.width &&
+            p->mouse_y >= cancel.boundingBox.y &&
+            p->mouse_y <= cancel.boundingBox.y + cancel.boundingBox.height) {
+            g_reply_to[0] = '\0';
+            g_reply_author[0] = '\0';
+            g_focus = F_COMPOSER;
+            return;
+        }
+    }
+
+    /* A click on a message row answers it. Clay's bounding boxes already have
+     * the scroll offset applied, so this agrees with what is on screen. */
+    for (int i = 0; i < g_msg_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(g_msg[i].id);
+        if (!d.found || !g_msg[i].id_str[0]) continue;
+        if (p->mouse_x < d.boundingBox.x ||
+            p->mouse_x > d.boundingBox.x + d.boundingBox.width ||
+            p->mouse_y < d.boundingBox.y ||
+            p->mouse_y > d.boundingBox.y + d.boundingBox.height)
+            continue;
+        str_cpy(g_reply_to, sizeof g_reply_to, g_msg[i].id_str);
+        str_cpy(g_reply_author, sizeof g_reply_author, g_msg[i].author);
+        g_focus = F_COMPOSER;
+        return;
     }
 }
 
@@ -1231,14 +1543,34 @@ static void apply_actions(void) {
             if (cid[0]) discord_fetch_messages(cid);
         }
     }
+    {
+        /* Files dropped on the window since the last frame. */
+        char drop[ATTACH_PATH_MAX];
+        while (platform_take_drop(g_pl, drop, sizeof drop)) attach_add(drop);
+    }
     if (g_send_requested) {
         g_send_requested = false;
-        if (g_composer[0]) {
+        if (g_composer[0] || g_attach_count > 0) {
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
-            if (cid[0]) discord_send_message(cid, g_composer);
+            if (cid[0]) {
+                if (g_attach_count > 0) {
+                    const char *paths[ATTACH_MAX];
+                    for (int i = 0; i < g_attach_count; i++) paths[i] = g_attach[i];
+                    discord_send_attachments(cid, g_composer,
+                                             g_reply_to[0] ? g_reply_to : NULL,
+                                             paths, g_attach_count);
+                } else if (g_reply_to[0]) {
+                    discord_send_reply(cid, g_composer, g_reply_to);
+                } else {
+                    discord_send_message(cid, g_composer);
+                }
+            }
             g_composer[0] = '\0';
             tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+            g_reply_to[0] = '\0';
+            g_reply_author[0] = '\0';
+            attach_clear();
         }
     }
     if (g_submit_requested && !g_app.connecting && !g_app.logged_in) {
@@ -1249,9 +1581,24 @@ static void apply_actions(void) {
 
 /* ---- frame --------------------------------------------------------------- */
 
+/* Custom emoji pictures are fetched through the same cache as avatars. The
+ * emoji module only asks; it never owns a socket or a lock of its own. */
+static bool emoji_image_provider(const char *url, EmojiPixels *out) {
+    ImageId id = image_request(url);
+    if (id <= 0) return false;
+    int w = 0, h = 0;
+    const unsigned char *px = image_pixels(id, &w, &h);
+    if (!px || w <= 0 || h <= 0) return false;
+    out->rgba = px;
+    out->w = w;
+    out->h = h;
+    return true;
+}
+
 bool ui_init(Platform *p) {
     g_pl = p;
     image_init();
+    emoji_set_image_provider(emoji_image_provider);
     /* Order matters: the palette from --theme / CLAYCORD_THEME wins, otherwise
      * the one last picked in the settings sheet is restored. Either way the
      * first frame is already the right colour - no fade on startup. */
@@ -1468,6 +1815,7 @@ void ui_frame(Platform *p, float dt) {
 
     strpool_reset();
     g_img_count = 0;
+    g_msg_count = 0;
     Clay_BeginLayout();
     if (g_app.logged_in) build_main();
     else build_login();
@@ -1610,7 +1958,98 @@ bool ui_selftest(void) {
         }
     }
 
-    /* 6. A palette switch has to start a fade and finish on the palette. */
+    /* 6. A click on a message row has to become a reply target, and the
+     * attachment list has to accept a real file, ignore a duplicate and drop
+     * it again. */
+    /* Back to the demo channel: the rail test above may have left the
+     * selection on a server with no messages. */
+    state_select_guild(1);
+    state_select_channel(0);
+    ui_frame(&p, dt);
+    ui_frame(&p, dt);
+
+    if (g_msg_count > 0) {
+        Clay_ElementData row = Clay_GetElementData(g_msg[g_msg_count - 1].id);
+        if (!row.found) {
+            fprintf(stderr, "ui: the last message row has no box\n");
+            ok = false;
+        } else {
+            p.mouse_x = row.boundingBox.x + row.boundingBox.width * 0.5f;
+            p.mouse_y = row.boundingBox.y + row.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (!g_reply_to[0]) {
+                fprintf(stderr, "ui: clicking a message did not set a reply\n");
+                ok = false;
+            }
+            if (g_reply_to[0]) {
+                Clay_ElementData cancel = Clay_GetElementData(CLAY_ID("ReplyCancel"));
+                if (cancel.found) {
+                    p.mouse_x = cancel.boundingBox.x + 2.0f;
+                    p.mouse_y = cancel.boundingBox.y + 2.0f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
+                    if (g_reply_to[0]) {
+                        fprintf(stderr, "ui: the reply strip would not close\n");
+                        ok = false;
+                    }
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "ui: no message rows were laid out\n");
+        ok = false;
+    }
+
+    {
+        const char *tmp = "/tmp/claycord-selftest-attach.txt";
+        FILE *f = fopen(tmp, "w");
+        if (f) {
+            fputs("attachment", f);
+            fclose(f);
+        }
+        if (!attach_add(tmp) || g_attach_count != 1) {
+            fprintf(stderr, "ui: a real file was not attached\n");
+            ok = false;
+        }
+        attach_add(tmp); /* duplicate: must not count twice */
+        if (g_attach_count != 1) {
+            fprintf(stderr, "ui: the same file attached twice (%d)\n", g_attach_count);
+            ok = false;
+        }
+        char uri[600];
+        snprintf(uri, sizeof uri, "file://%s", tmp);
+        attach_add(uri); /* the same file as a URI */
+        if (g_attach_count != 1) {
+            fprintf(stderr, "ui: a file:// URI was not recognised as the same file\n");
+            ok = false;
+        }
+        if (attach_add("/tmp/claycord-selftest-missing.txt")) {
+            fprintf(stderr, "ui: a missing file was attached\n");
+            ok = false;
+        }
+        ui_frame(&p, dt);
+        if (!Clay_GetElementData(CLAY_ID("AttachStrip")).found) {
+            fprintf(stderr, "ui: the attachment strip was not drawn\n");
+            ok = false;
+        }
+        attach_remove(0);
+        if (g_attach_count != 0) {
+            fprintf(stderr, "ui: removing the attachment left %d\n", g_attach_count);
+            ok = false;
+        }
+        remove(tmp);
+    }
+
+    /* 7. A palette switch has to start a fade and finish on the palette. */
     if (theme_set("light")) {
         if (!theme_transition_active()) {
             fprintf(stderr, "ui: switching to light did not start a fade\n");
@@ -1632,7 +2071,8 @@ bool ui_selftest(void) {
     g_focus = F_TOKEN;
 
     if (ok)
-        printf("ui self-test: ok (click, type, backspace, rail, settings, fade)\n");
+        printf("ui self-test: ok (click, type, backspace, rail, settings, reply, "
+               "attach, fade)\n");
     return ok;
 }
 

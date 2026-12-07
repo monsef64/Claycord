@@ -132,8 +132,9 @@ static BodyStatus body_dechunk(const char *in, size_t in_len, char **out, size_t
     }
 }
 
-bool http_request(const char *method, const char *url, const char *body,
-                  const char **headers, int nheaders, HttpResponse *out) {
+bool http_request_n(const char *method, const char *url, const void *body,
+                    size_t body_len, const char *content_type,
+                    const char **headers, int nheaders, HttpResponse *out) {
     http_global_init();
     memset(out, 0, sizeof(*out));
     out->code = -1;
@@ -190,9 +191,10 @@ bool http_request(const char *method, const char *url, const char *body,
         return false;
     }
 
-    /* Build the request. */
-    size_t body_len = body ? strlen(body) : 0;
-    size_t req_cap = 1024 + (body ? body_len : 0) + (size_t)(nheaders * 128);
+    /* Build the request. The body is length-delimited, so arbitrary bytes -
+     * a PNG inside a multipart upload - survive. */
+    if (!content_type) content_type = "application/json";
+    size_t req_cap = 1024 + body_len + (size_t)(nheaders * 128);
     char *req = malloc(req_cap);
     if (!req) { BIO_free_all(bio); SSL_CTX_free(ctx); return false; }
     int off = 0;
@@ -206,16 +208,20 @@ bool http_request(const char *method, const char *url, const char *body,
     APP("Accept-Encoding: identity\r\n");
     APP("Connection: close\r\n");
     if (body) {
-        APP("Content-Type: application/json\r\n");
+        APP("Content-Type: %s\r\n", content_type);
         APP("Content-Length: %zu\r\n", body_len);
     }
     for (int i = 0; i < nheaders; i++)
         APP("%s\r\n", headers[i]);
     APP("\r\n");
-    if (body) APP("%s", body);
 #undef APP
+    size_t req_len = strlen(req);
+    if (body) {
+        memcpy(req + req_len, body, body_len);
+        req_len += body_len;
+    }
 
-    if (BIO_write(bio, req, (int)strlen(req)) <= 0) {
+    if (BIO_write(bio, req, (int)req_len) <= 0) {
         fprintf(stderr, "[http] write failed\n");
         free(req); BIO_free_all(bio); SSL_CTX_free(ctx);
         return false;
@@ -425,6 +431,12 @@ bool http_selftest(void) {
 
     if (ok) printf("http self-test: ok (header lookup, chunked, content-length)\n");
     return ok;
+}
+
+bool http_request(const char *method, const char *url, const char *body,
+                  const char **headers, int nheaders, HttpResponse *out) {
+    return http_request_n(method, url, body, body ? strlen(body) : 0, NULL,
+                          headers, nheaders, out);
 }
 
 void http_response_free(HttpResponse *r) {

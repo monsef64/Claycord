@@ -61,6 +61,16 @@ typedef struct {
     bool have_selection;
     char selection[8192];
 
+    /* Drag and drop (XDND): the source window of the drag in progress and the
+     * files it handed over, waiting for the UI to pick them up. */
+    Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop,
+         xdnd_finished, xdnd_selection, xdnd_type_list, xdnd_action_copy,
+         xdnd_drop_prop;
+    Window xdnd_source;
+    Window drop_owner;
+    char drops[8][512];
+    int drop_head, drop_tail;
+
 #ifdef CLAYCORD_OPENGL
     GLXContext gl_ctx;
     GLuint gl_tex;
@@ -391,6 +401,24 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
 
     x->gc = XCreateGC(x->dpy, x->win, 0, NULL);
 
+    /* Announce that this window takes drops, so a file manager will offer
+     * them. Version 5 is what every current toolkit speaks. */
+    x->xdnd_aware = intern(x->dpy, "XdndAware");
+    x->xdnd_enter = intern(x->dpy, "XdndEnter");
+    x->xdnd_position = intern(x->dpy, "XdndPosition");
+    x->xdnd_status = intern(x->dpy, "XdndStatus");
+    x->xdnd_drop = intern(x->dpy, "XdndDrop");
+    x->xdnd_finished = intern(x->dpy, "XdndFinished");
+    x->xdnd_selection = intern(x->dpy, "XdndSelection");
+    x->xdnd_type_list = intern(x->dpy, "text/uri-list");
+    x->xdnd_action_copy = intern(x->dpy, "XdndActionCopy");
+    x->xdnd_drop_prop = intern(x->dpy, "CLAYCORD_DROP");
+    {
+        Atom version = 5;
+        XChangeProperty(x->dpy, x->win, x->xdnd_aware, XA_ATOM, 32,
+                        PropModeReplace, (unsigned char *)&version, 1);
+    }
+
     /* Input method: needed for anything beyond plain ASCII. Failure is fine. */
     XSetLocaleModifiers("");
     x->im = XOpenIM(x->dpy, NULL, NULL, NULL);
@@ -437,6 +465,169 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     return true;
 }
 
+/* ---- drag and drop (XDND) ------------------------------------------------
+ * A file manager asks the window whether it takes drops (the XdndAware
+ * property), sends XdndPosition while the pointer is over it and XdndDrop when
+ * the button is released. The payload arrives as text/uri-list through the
+ * XdndSelection, which is a normal X selection conversion, so it is read in the
+ * SelectionNotify that follows. Paths are queued; the UI drains the queue once
+ * per frame with platform_take_drop(). */
+
+static void xdnd_status(X11 *x, Window source, bool accept) {
+    XEvent reply;
+    memset(&reply, 0, sizeof reply);
+    reply.xclient.type = ClientMessage;
+    reply.xclient.window = source;
+    reply.xclient.message_type = x->xdnd_status;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long)x->win;
+    reply.xclient.data.l[1] = accept ? 1 : 0;
+    reply.xclient.data.l[4] = accept ? (long)x->xdnd_action_copy : 0;
+    XSendEvent(x->dpy, source, False, NoEventMask, &reply);
+    XFlush(x->dpy);
+}
+
+static void xdnd_finished(X11 *x, bool ok) {
+    if (!x->drop_owner) return;
+    XEvent reply;
+    memset(&reply, 0, sizeof reply);
+    reply.xclient.type = ClientMessage;
+    reply.xclient.window = x->drop_owner;
+    reply.xclient.message_type = x->xdnd_finished;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long)x->win;
+    reply.xclient.data.l[1] = ok ? 1 : 0;
+    reply.xclient.data.l[2] = ok ? (long)x->xdnd_action_copy : 0;
+    XSendEvent(x->dpy, x->drop_owner, False, NoEventMask, &reply);
+    XFlush(x->dpy);
+    x->drop_owner = 0;
+}
+
+static void drop_push(X11 *x, const char *uri_list) {
+    const char *p = uri_list;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
+        if (len > 7 && strncmp(p, "file://", 7) == 0) {
+            const char *path = p + 7;
+            size_t plen = len - 7;
+            if (plen > 9 && strncmp(path, "localhost/", 10) == 0) {
+                path += 9;
+                plen -= 9;
+            }
+            int next = (x->drop_tail + 1) % 8;
+            if (next != x->drop_head) {
+                char *out = x->drops[x->drop_tail];
+                size_t o = 0;
+                for (size_t i = 0; i < plen && o + 1 < 512; i++) {
+                    if (path[i] == '%' && i + 2 < plen) {
+                        char hex[3] = {path[i + 1], path[i + 2], 0};
+                        char *end = NULL;
+                        long v = strtol(hex, &end, 16);
+                        if (end && *end == 0) {
+                            out[o++] = (char)v;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    out[o++] = path[i];
+                }
+                out[o] = '\0';
+                if (o > 0) x->drop_tail = next;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
+    if (ev->message_type == x->xdnd_enter) {
+        x->xdnd_source = (Window)ev->data.l[0];
+        /* data.l[1] is the version in the high byte; only version 3+ sends
+         * the list in l[2..4], which we do not need - we ask for the URI list
+         * directly on drop. */
+    } else if (ev->message_type == x->xdnd_position) {
+        Window source = (Window)ev->data.l[0];
+        xdnd_status(x, source, true);
+    } else if (ev->message_type == x->xdnd_drop) {
+        Window source = (Window)ev->data.l[0];
+        x->drop_owner = source;
+        XConvertSelection(x->dpy, x->xdnd_selection, x->xdnd_type_list,
+                          x->xdnd_drop_prop, x->win, CurrentTime);
+    } else if (ev->message_type == x->xdnd_finished) {
+        /* Not for us: we are the target. */
+    }
+}
+
+static void xdnd_selection_notify(X11 *x, XSelectionEvent *ev) {
+    if (ev->property != x->xdnd_drop_prop) return;
+    if (ev->property == None) {
+        xdnd_finished(x, false);
+        return;
+    }
+    Atom type = None;
+    int format = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(x->dpy, x->win, x->xdnd_drop_prop, 0, 65536, True,
+                           AnyPropertyType, &type, &format, &n, &after,
+                           &data) == Success &&
+        data) {
+        drop_push(x, (const char *)data);
+        XFree(data);
+    }
+    xdnd_finished(x, true);
+}
+
+/* ---- file dialog --------------------------------------------------------- */
+
+int platform_pick_files(Platform *p, char (*out)[512], int max) {
+    X11 *x = p ? p->impl : NULL;
+    if (!x || !out || max <= 0) return 0;
+
+    /* CLAYCORD_FILE_DIALOG lets a test (or a user without zenity) supply the
+     * command; it must print one path per line on stdout. */
+    const char *custom = getenv("CLAYCORD_FILE_DIALOG");
+    const char *cmd = custom && custom[0]
+                          ? custom
+                          : "zenity --file-selection --multiple --separator='\\n' "
+                            "2>/dev/null";
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+
+    int n = 0;
+    char line[512];
+    while (n < max && fgets(line, sizeof line, fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (len == 0) continue;
+        snprintf(out[n], 512, "%s", line);
+        n++;
+    }
+    int status = pclose(fp);
+    if (n == 0) {
+        if (status == 0)
+            fprintf(stderr, "claycord: the file dialog returned nothing\\n");
+        else if (!custom)
+            fprintf(stderr, "claycord: no file dialog (install zenity or set "
+                            "CLAYCORD_FILE_DIALOG)\\n");
+        return 0;
+    }
+    return n;
+}
+
+bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
+    X11 *x = p ? p->impl : NULL;
+    if (!x || !out || out_sz == 0) return false;
+    if (x->drop_head == x->drop_tail) return false;
+    snprintf(out, out_sz, "%s", x->drops[x->drop_head]);
+    x->drop_head = (x->drop_head + 1) % 8;
+    return true;
+}
+
 bool platform_poll(Platform *p) {
     X11 *x = p->impl;
     if (!x) return false;
@@ -461,17 +652,25 @@ bool platform_poll(Platform *p) {
                 break; /* the whole window is repainted every frame */
 
             case ClientMessage:
-                if ((Atom)ev.xclient.data.l[0] == x->wm_delete) p->quit = true;
+                if (ev.xclient.message_type == x->xdnd_enter ||
+                    ev.xclient.message_type == x->xdnd_position ||
+                    ev.xclient.message_type == x->xdnd_drop ||
+                    ev.xclient.message_type == x->xdnd_finished) {
+                    xdnd_client_message(x, &ev.xclient);
+                } else if ((Atom)ev.xclient.data.l[0] == x->wm_delete) {
+                    p->quit = true;
+                }
+                break;
+
+            case SelectionNotify:
+                xdnd_selection_notify(x, &ev.xselection);
                 break;
 
             case ConfigureNotify: {
                 int nw = ev.xconfigure.width;
                 int nh = ev.xconfigure.height;
                 if (nw != p->width || nh != p->height) {
-                    bool ok_resize = false;
-                    if (x->gl_ok) ok_resize = alloc_framebuffer(p, x, nw, nh);
-                    else ok_resize = make_image(p, x, nw, nh);
-                    if (ok_resize) p->resized = true;
+                    if (fb_resize(p, x, nw, nh)) p->resized = true;
                 }
             } break;
 
@@ -668,6 +867,14 @@ static bool gl_present(Platform *p, X11 *x) {
     return true;
 }
 #endif /* CLAYCORD_OPENGL */
+
+/* Resize whichever present path is in use. */
+static bool fb_resize(Platform *p, X11 *x, int w, int h) {
+#ifdef CLAYCORD_OPENGL
+    if (x->gl_ok) return alloc_framebuffer(p, x, w, h);
+#endif
+    return make_image(p, x, w, h);
+}
 
 void platform_present(Platform *p) {
     X11 *x = p->impl;

@@ -57,6 +57,7 @@ jobs:
             libharfbuzz-dev
             libfribidi-dev
             fonts-dejavu-core
+            fonts-noto-color-emoji
             libgl1-mesa-dev
           )
           if [ "${{ matrix.bits }}" = "32" ]; then
@@ -205,14 +206,15 @@ jobs:
           set -euo pipefail
           ldd_out=$(ldd claycord 2>&1 || true)
           printf '%s\n' "$ldd_out"
-          # The whole UI stack is compiled into the binary; linking any of these
-          # would mean the "CPU only" promise is broken. Match on the library
-          # name at the start of an ldd line so that e.g. "linux-vdso" or a path
-          # that merely contains "libGL" cannot trip it.
-          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*(libraylib|libGL|libEGL|libSDL2?|libglfw)[^[:alnum:]]'; then
-            printf '%s\n' "$ldd_out" | grep -E '^[[:space:]]*(libraylib|libGL|libEGL|libSDL2?|libglfw)' \
-              | while IFS= read -r line; do echo "::error::graphics library linked: $line"; done
-            echo "::error::claycord links a graphics library; it must stay CPU-only"
+          # The layout and the rasteriser are ours; libGL is the only graphics
+          # library allowed in, and only to present the finished frame as a
+          # texture. Any widget/engine toolkit would mean the layout is not
+          # Clay's. Match on the library name at the start of an ldd line so
+          # that e.g. "linux-vdso" cannot trip it.
+          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*(libraylib|libEGL|libSDL2?|libglfw)[^[:alnum:]]'; then
+            printf '%s\n' "$ldd_out" | grep -E '^[[:space:]]*(libraylib|libEGL|libSDL2?|libglfw)' \
+              | while IFS= read -r line; do echo "::error::graphics toolkit linked: $line"; done
+            echo "::error::claycord links a toolkit/engine; the UI must stay Clay + our rasteriser"
             exit 1
           fi
           if ! printf '%s\n' "$ldd_out" | grep -q 'libX11'; then
@@ -234,7 +236,12 @@ jobs:
             echo "::error::this binary still mentions Nuklear; the UI is Clay now"
             exit 1
           fi
-          echo "OK: Clay + software rasteriser compiled in, no graphics library linkage"
+          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*libGL[^[:alnum:]]'; then
+            echo "OK: presenting through OpenGL (libGL linked for the texture upload)"
+          else
+            echo "::warning::libGL is not linked; this build presents through XPutImage"
+          fi
+          echo "OK: Clay + our rasteriser compiled in, no widget toolkit"
 
       - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |
@@ -245,6 +252,15 @@ jobs:
           grep -q "image self-test: ok" selftest.log
           grep -q "ui self-test: ok" selftest.log
           grep -q "font self-test: ok" selftest.log
+          # Colour emoji need a CBDT font; the package above provides one. If a
+          # runner image ever stops shipping it, that is a warning (the client
+          # still runs, emoji just stay blank), not a failure.
+          if fc-list 2>/dev/null | grep -qi "emoji"; then
+            grep -q "emoji self-test: ok" selftest.log ||
+              { echo "::error::a colour emoji font is installed but the emoji decoder failed"; exit 1; }
+          else
+            echo "::warning::no colour emoji font on this runner; emoji decode not tested"
+          fi
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
           grep -q "renderer: Clay + software rasteriser" smoke.log

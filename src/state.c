@@ -182,6 +182,47 @@ void state_add_message(const char *channel_id, const Message *m) {
 
 /* ---- readers ------------------------------------------------------------- */
 
+void state_update_reaction(const char *channel_id, const char *message_id,
+                           const char *emoji, const char *emoji_id, int delta,
+                           bool me) {
+    if (!channel_id || !message_id) return;
+    if (!emoji || (!emoji[0] && (!emoji_id || !emoji_id[0]))) return;
+    const char *id = emoji_id ? emoji_id : "";
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (!c) { state_unlock(); return; }
+    MessageList *ml = &c->messages;
+    for (size_t i = 0; i < ml->count; i++) {
+        Message *m = &ml->items[i];
+        if (strcmp(m->id, message_id) != 0) continue;
+        for (int k = 0; k < m->reaction_count; k++) {
+            Reaction *r = &m->reactions[k];
+            if (strcmp(r->emoji, emoji ? emoji : "") == 0 &&
+                strcmp(r->emoji_id, id) == 0) {
+                r->count += delta;
+                if (r->count < 0) r->count = 0;
+                if (me && delta > 0) r->me = true;
+                if (me && delta < 0) r->me = false;
+                state_unlock();
+                return;
+            }
+        }
+        if (delta <= 0 || m->reaction_count >= MAX_REACTIONS) {
+            state_unlock();
+            return;
+        }
+        Reaction *r = &m->reactions[m->reaction_count++];
+        memset(r, 0, sizeof *r);
+        str_cpy(r->emoji, sizeof r->emoji, emoji ? emoji : "");
+        str_cpy(r->emoji_id, sizeof r->emoji_id, id);
+        r->count = delta;
+        r->me = me;
+        state_unlock();
+        return;
+    }
+    state_unlock();
+}
+
 void state_for_each_guild(StateGuildFn fn, void *userdata) {
     if (!fn) return;
     state_lock();
@@ -384,11 +425,12 @@ void state_seed_demo(void) {
     state_add_channel("g2", "c4", "c11", 0, "ISO/IEC 9899:2011");
 
     const struct { const char *chan, *author, *text; } demo[] = {
-        { "c1", "ada", "Morning! Did anyone else try the new build?" },
-        { "c1", "linus", "Yes - it renders the whole window with the CPU now, "
-                         "no GPU or OpenGL involved at all. The text is baked from "
-                         "a TrueType font once and then blitted glyph by glyph." },
-        { "c1", "ada", "Nice. Scrolling feels smoother too." },
+        { "c1", "ada", "Morning! Did anyone else try the new build? \xF0\x9F\x8E\x89" },
+        { "c1", "linus", "Yes - the frame goes to the GPU as one texture now, so "
+                         "the window no longer converts a million pixels per frame. "
+                         "Clay still lays out and our rasteriser still draws, which "
+                         "is what keeps the screenshots honest. \xF0\x9F\x91\x8D" },
+        { "c1", "ada", "Nice. Scrolling feels smoother too. \xE2\x9C\xA8" },
         { "c1", "grace", "The login screen now says why a token was rejected "
                          "instead of calling every failure an invalid token." },
         /* Arabic, with a Latin word and a number in the middle: the demo needs
@@ -412,6 +454,30 @@ void state_seed_demo(void) {
         str_cpy(m.content, sizeof m.content, demo[i].text);
         m.is_self = (i == 2);
         state_add_message(demo[i].chan, &m);
+    }
+
+    /* A reply and a couple of reactions, so the demo shows what a real channel
+     * looks like instead of only plain text rows. */
+    {
+        Message r;
+        memset(&r, 0, sizeof r);
+        snprintf(r.id, sizeof r.id, "m%zu", sizeof demo / sizeof demo[0] + 1);
+        str_cpy(r.author_id, sizeof r.author_id, "grace");
+        str_cpy(r.author_name, sizeof r.author_name, "grace");
+        snprintf(r.timestamp, sizeof r.timestamp, "2026-12-07T09:30:00.000000+00:00");
+        str_cpy(r.content, sizeof r.content,
+                "Seconded. The channel list stopped jumping as well.");
+        r.has_reply = true;
+        str_cpy(r.reply_author, sizeof r.reply_author, "ada");
+        str_cpy(r.reply_content, sizeof r.reply_content,
+                "Nice. Scrolling feels smoother too.");
+        r.reactions[0].count = 3;
+        str_cpy(r.reactions[0].emoji, sizeof r.reactions[0].emoji, "\xF0\x9F\x91\x8D");
+        r.reactions[1].count = 1;
+        r.reactions[1].me = true;
+        str_cpy(r.reactions[1].emoji, sizeof r.reactions[1].emoji, "\xE2\x9C\xA8");
+        r.reaction_count = 2;
+        state_add_message("c1", &r);
     }
 
     state_select_guild(1);

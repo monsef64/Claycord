@@ -73,6 +73,19 @@ void platform_sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
+int platform_pick_files(Platform *p, char (*out)[512], int max) {
+    (void)p;
+    (void)out;
+    (void)max;
+    return 0;
+}
+
+bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
+    (void)p;
+    if (out && out_sz) out[0] = '\0';
+    return false;
+}
+
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
     (void)p;
     if (out && out_sz) out[0] = '\0';

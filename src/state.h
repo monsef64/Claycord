@@ -18,6 +18,18 @@
 #include <stddef.h>
 #include "config.h"
 
+#define MAX_REACTIONS 4
+
+/* One reaction on a message. `emoji` is the unicode emoji when `emoji_id` is
+ * empty (custom emoji live on the CDN by id), `count` is what Discord last
+ * told us, `me` whether the logged-in user reacted. */
+typedef struct {
+    char emoji[32];
+    char emoji_id[24];
+    int count;
+    bool me;
+} Reaction;
+
 typedef struct {
     char id[32];
     char content[CONTENT_MAX];
@@ -29,6 +41,17 @@ typedef struct {
     char timestamp[64];
     bool is_self;
     bool bot;
+
+    /* A reply: Discord includes the message being answered as
+     * "referenced_message" on MESSAGE_CREATE and in the REST history. We keep
+     * only enough of it to show the "author: snippet" line above the message -
+     * the full parent is usually already in the list. */
+    bool has_reply;
+    char reply_author[USERNAME_MAX];
+    char reply_content[128];
+
+    Reaction reactions[MAX_REACTIONS];
+    int reaction_count;
 } Message;
 
 typedef struct {
@@ -125,6 +148,13 @@ void state_for_each_message(StateMessageFn fn, void *userdata);
 
 size_t state_guild_count(void);
 size_t state_selected_message_count(void);
+
+/* Apply one reaction add/remove to a message we already hold: create the
+ * entry if this emoji is new, then move its count. Missing messages (an event
+ * for a channel we have not loaded) are ignored. */
+void state_update_reaction(const char *channel_id, const char *message_id,
+                           const char *emoji, const char *emoji_id, int delta,
+                           bool me);
 size_t state_selected_channel_count(void);
 int    state_selected_guild(void);
 int    state_selected_channel(void);
