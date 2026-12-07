@@ -80,6 +80,14 @@ typedef struct {
 #endif
 } X11;
 
+#ifdef CLAYCORD_OPENGL
+/* Defined further down, next to the present path they belong to; platform_open()
+ * needs the first of them before the window is mapped. */
+static bool gl_start(Platform *p, X11 *x);
+static void gl_stop(X11 *x);
+static bool gl_present(Platform *p, X11 *x);
+#endif
+
 static bool visual_is_truecolor(Visual *vis, int depth) {
     if (vis->class != TrueColor) return false;
     if (!vis->red_mask || !vis->green_mask || !vis->blue_mask) return false;
