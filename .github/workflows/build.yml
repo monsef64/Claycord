@@ -1,27 +1,37 @@
-name: Build & Test
+name: Build
 
-# Manual only, on purpose.
+# Builds both binaries on a clean Ubuntu container and hands you the tarball:
 #
-#   * It does not run on pull requests, on merges, or on tags.
-#   * It publishes nothing: no release, no attached binaries, no artifacts.
-#     Binaries are built on the developer's machine (`make`); see the README.
-#   * Start it from the Actions tab ("Run workflow") when you want a second
-#     opinion from a clean Ubuntu container: the Slint build, the engine checks,
-#     the offline end-to-end test, and a windowed run under Xvfb.
+#   build/claycord         the client (Slint window)
+#   build/claycord-engine  the engine with no UI, for checks and --probe
+#
+# Runs on every push to main and on every pull request, and can be started by
+# hand from the Actions tab. Pushing a tag `v*` also attaches the tarball to a
+# release.
+
 on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   SLINT_VERSION: "1.19.1"
+  SLINT_SUFFIX: "Linux-x86_64"
 
 jobs:
   build-linux:
     name: Build & test (linux-64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 22.04 on purpose: it is what Slint's release archive is built against.
+    # On 24.04 the link fails - the archive references libinput symbols
+    # (libinput_event_touch_get_time_usec) that libinput 1.25 removed, so the
+    # binary would only be usable through a tighten-belt linker flag.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -35,41 +45,69 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
               build-essential libssl-dev pkg-config python3 xvfb \
+              libinput10 libudev1 libseat1 libwayland-client0 \
+              x11-apps imagemagick \
               libfontconfig1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
               libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
               libxkbcommon0 libgl1-mesa-dri libegl1 libglib2.0-0
 
-      # The C++ library ships as a release archive; the same archive carries the
-      # slint-compiler that turns ui/*.slint into C++.
-      - name: Fetch Slint (C++ release archive)
+      # The C++ library and the markup compiler ship as release archives. Older
+      # releases carried the compiler inside the C++ archive, newer ones publish
+      # it separately - so take it from the C++ archive when it is there and
+      # fetch it otherwise.
+      - name: Fetch Slint (C++ library and markup compiler)
         run: |
           set -euo pipefail
+          base="https://github.com/slint-ui/slint/releases/download/v${SLINT_VERSION}"
           curl -sSL -o /tmp/slint-cpp.tar.gz \
-            "https://github.com/slint-ui/slint/releases/download/v${SLINT_VERSION}/Slint-cpp-${SLINT_VERSION}-Linux-x86_64.tar.gz"
+            "$base/Slint-cpp-${SLINT_VERSION}-${SLINT_SUFFIX}.tar.gz"
           mkdir -p "$HOME/slint"
           tar xzf /tmp/slint-cpp.tar.gz -C "$HOME/slint" --strip-components=1
-          ls "$HOME/slint"
-          echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
 
-      - name: Compiler version
+          if [ ! -x "$HOME/slint/bin/slint-compiler" ]; then
+              curl -sSL -o /tmp/slint-compiler.tar.gz \
+                "$base/slint-compiler-${SLINT_SUFFIX}.tar.gz"
+              tar xzf /tmp/slint-compiler.tar.gz -C "$HOME/slint/bin"
+          fi
+
+          # The layout goes into an annotation: it is readable even when the
+          # step log is not.
+          echo "::notice title=Slint layout::$(cd "$HOME/slint" && ls bin lib include 2>/dev/null | tr '\n' ' ')"
+          echo "::notice title=Slint headers::$(cd "$HOME/slint" && find . -name 'slint.h' | tr '\n' ' ')"
+
+          if [ ! -f "$HOME/slint/include/slint/slint.h" ] && [ ! -f "$HOME/slint/include/slint.h" ]; then
+              echo "::error title=Slint::no slint.h in the archive"
+              exit 1
+          fi
+
+          echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
+          echo "SLINT_COMPILER=$HOME/slint/bin/slint-compiler" >> "$GITHUB_ENV"
+
+      - name: Toolchain versions
         run: |
           set -euo pipefail
           g++ --version | head -1
-          "$SLINT_DIR/bin/slint-compiler" --version
+          ldconfig -p | grep -E "libinput|libudev" || true
+          "$SLINT_COMPILER" --version
+          openssl version
 
-      - name: Build the engine (no Slint needed)
+      - name: Build the engine (needs no Slint)
         run: make -j"$(nproc)" build/claycord-engine
 
       - name: Engine checks
         run: ./build/claycord-engine --self-test
 
       - name: Build the client
-        run: make -j"$(nproc)" SLINT_DIR="$SLINT_DIR"
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
 
-      # Runs slint-compiler on the markup and compares the generated C++ with
-      # every property and callback the bridge uses.
+      # Runs slint-compiler on ui/*.slint and compares the generated C++ with
+      # every property, callback and row field the bridge uses.
       - name: Markup and bridge agree
-        run: make check-ui SLINT_DIR="$SLINT_DIR"
+        run: |
+          set -o pipefail
+          make check-ui 2>&1 | tee check-ui.log
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
@@ -83,23 +121,72 @@ jobs:
           Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
           sleep 2
           export DISPLAY=:99
-          # SAMPLE: start the client with the demo data, let it draw for a few
-          # seconds, and make sure it is still alive and has not fallen over.
           ./build/claycord --demo >windowed.log 2>&1 &
           CLIENT=$!
-          sleep 6
+          sleep 8
           if ! kill -0 "$CLIENT" 2>/dev/null; then
               cat windowed.log
               echo "the client exited on its own"
               exit 1
           fi
+          # A picture of what it actually drew, kept with the artifact.
+          xwd -root -display :99 > /tmp/shot.xwd
+          convert /tmp/shot.xwd screenshot.png
           kill "$CLIENT" 2>/dev/null || true
           wait "$CLIENT" 2>/dev/null || true
           cat windowed.log
+          ls -l screenshot.png
 
-      - name: Show logs (only on failure)
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/claycord
+          cp build/claycord build/claycord-engine dist/claycord/
+          cp "$SLINT_DIR/lib/libslint_cpp.so"* dist/claycord/
+          cp README.md dist/claycord/
+          [ -f screenshot.png ] && cp screenshot.png dist/claycord/
+          tar czf "claycord-linux-x86_64.tar.gz" -C dist claycord
+          ls -l claycord-linux-x86_64.tar.gz
+
+      # A failing step's log is not always reachable from outside, so the
+      # interesting lines are turned into annotations: they show up on the
+      # check run itself (and in `gh api .../check-runs/<id>/annotations`).
+      - name: Surface the failure
         if: failure()
         run: |
-          for f in e2e.log windowed.log; do
-            [ -f "$f" ] && { echo "---- $f"; cat "$f"; }
+          set -u
+          for f in build.log check-ui.log e2e.log windowed.log; do
+            [ -f "$f" ] || continue
+            echo "---- $f"
+            tail -n 40 "$f"
+            grep -nEi "error|undefined reference|cannot find|No rule to make|fatal" "$f" \
+              | tail -n 12 \
+              | while IFS= read -r line; do
+                  msg=$(printf '%s' "$line" | tr -d '\r' | cut -c1-900)
+                  msg=${msg//'%'/'%25'}
+                  echo "::error title=$f::$msg"
+                done
           done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claycord-linux-x86_64
+          path: |
+            claycord-linux-x86_64.tar.gz
+            screenshot.png
+          if-no-files-found: error
+
+  release:
+    name: Attach the tarball to the release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: claycord-linux-x86_64
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            claycord-linux-x86_64.tar.gz
+            screenshot.png
