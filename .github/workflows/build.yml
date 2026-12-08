@@ -1,27 +1,33 @@
-name: Build & Test
+name: Build
 
-# Manual only, on purpose.
+# Builds both binaries on a clean Ubuntu container and hands you the tarball:
 #
-#   * It does not run on pull requests, on merges, or on tags.
-#   * It publishes nothing: no release, no attached binaries, no artifacts.
-#     Binaries are built on the developer's machine (`make`); see the README.
-#   * Start it from the Actions tab ("Run workflow") when you want a second
-#     opinion from a clean Ubuntu container: the Slint build, the engine checks,
-#     the offline end-to-end test, and a windowed run under Xvfb.
+#   build/claycord         the client (Slint window)
+#   build/claycord-engine  the engine with no UI, for checks and --probe
+#
+# Runs on every push to main and on every pull request, and can be started by
+# hand from the Actions tab. Pushing a tag `v*` also attaches the tarball to a
+# release.
+
 on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   SLINT_VERSION: "1.19.1"
+  SLINT_SUFFIX: "Linux-x86_64"
 
 jobs:
   build-linux:
     name: Build & test (linux-64)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -39,37 +45,49 @@ jobs:
               libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
               libxkbcommon0 libgl1-mesa-dri libegl1 libglib2.0-0
 
-      # The C++ library ships as a release archive; the same archive carries the
-      # slint-compiler that turns ui/*.slint into C++.
-      - name: Fetch Slint (C++ release archive)
+      # The C++ library and the markup compiler ship as release archives. Older
+      # releases carried the compiler inside the C++ archive, newer ones publish
+      # it separately - so take it from the C++ archive when it is there and
+      # fetch it otherwise.
+      - name: Fetch Slint (C++ library and markup compiler)
         run: |
           set -euo pipefail
+          base="https://github.com/slint-ui/slint/releases/download/v${SLINT_VERSION}"
           curl -sSL -o /tmp/slint-cpp.tar.gz \
-            "https://github.com/slint-ui/slint/releases/download/v${SLINT_VERSION}/Slint-cpp-${SLINT_VERSION}-Linux-x86_64.tar.gz"
+            "$base/Slint-cpp-${SLINT_VERSION}-${SLINT_SUFFIX}.tar.gz"
           mkdir -p "$HOME/slint"
           tar xzf /tmp/slint-cpp.tar.gz -C "$HOME/slint" --strip-components=1
-          ls "$HOME/slint"
-          echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
 
-      - name: Compiler version
+          if [ ! -x "$HOME/slint/bin/slint-compiler" ]; then
+              curl -sSL -o /tmp/slint-compiler.tar.gz \
+                "$base/slint-compiler-${SLINT_SUFFIX}.tar.gz"
+              tar xzf /tmp/slint-compiler.tar.gz -C "$HOME/slint/bin"
+          fi
+
+          ls "$HOME/slint" "$HOME/slint/bin" "$HOME/slint/lib"
+          echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
+          echo "SLINT_COMPILER=$HOME/slint/bin/slint-compiler" >> "$GITHUB_ENV"
+
+      - name: Toolchain versions
         run: |
           set -euo pipefail
           g++ --version | head -1
-          "$SLINT_DIR/bin/slint-compiler" --version
+          "$SLINT_COMPILER" --version
+          openssl version
 
-      - name: Build the engine (no Slint needed)
+      - name: Build the engine (needs no Slint)
         run: make -j"$(nproc)" build/claycord-engine
 
       - name: Engine checks
         run: ./build/claycord-engine --self-test
 
       - name: Build the client
-        run: make -j"$(nproc)" SLINT_DIR="$SLINT_DIR"
+        run: make -j"$(nproc)"
 
-      # Runs slint-compiler on the markup and compares the generated C++ with
-      # every property and callback the bridge uses.
+      # Runs slint-compiler on ui/*.slint and compares the generated C++ with
+      # every property, callback and row field the bridge uses.
       - name: Markup and bridge agree
-        run: make check-ui SLINT_DIR="$SLINT_DIR"
+        run: make check-ui
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
@@ -83,11 +101,9 @@ jobs:
           Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
           sleep 2
           export DISPLAY=:99
-          # SAMPLE: start the client with the demo data, let it draw for a few
-          # seconds, and make sure it is still alive and has not fallen over.
           ./build/claycord --demo >windowed.log 2>&1 &
           CLIENT=$!
-          sleep 6
+          sleep 8
           if ! kill -0 "$CLIENT" 2>/dev/null; then
               cat windowed.log
               echo "the client exited on its own"
@@ -97,9 +113,38 @@ jobs:
           wait "$CLIENT" 2>/dev/null || true
           cat windowed.log
 
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/claycord
+          cp build/claycord build/claycord-engine dist/claycord/
+          cp "$SLINT_DIR/lib/libslint_cpp.so"* dist/claycord/
+          cp README.md dist/claycord/
+          tar czf "claycord-linux-x86_64.tar.gz" -C dist claycord
+          ls -l claycord-linux-x86_64.tar.gz
+
       - name: Show logs (only on failure)
         if: failure()
         run: |
           for f in e2e.log windowed.log; do
             [ -f "$f" ] && { echo "---- $f"; cat "$f"; }
           done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claycord-linux-x86_64
+          path: claycord-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Attach the tarball to the release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: claycord-linux-x86_64
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: claycord-linux-x86_64.tar.gz

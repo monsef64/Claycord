@@ -78,6 +78,23 @@ where the headers and the runtime libraries live in different places, e.g.
 make OPENSSL_INC=-I/opt/openssl/include OPENSSL_LIBS="-l:libssl.so.3 -l:libcrypto.so.3"
 ```
 
+### Prebuilt binary
+
+Every push builds both binaries on a clean Ubuntu container (workflow **Build**,
+`.github/workflows/build.yml`) and uploads `claycord-linux-x86_64.tar.gz` as a
+build artifact; a `v*` tag attaches it to the release. The tarball carries the
+binary, the engine, `libslint_cpp.so` and this README:
+
+```sh
+tar xzf claycord-linux-x86_64.tar.gz
+./claycord/claycord --demo
+```
+
+The binary looks for `libslint_cpp.so` next to itself, so unpack it whole. The
+same job runs the engine checks, `make check-ui`, the end-to-end test and a
+windowed run under Xvfb, so a green run means the markup compiled and the
+window actually opened.
+
 ## Run
 
 ```sh

@@ -36,7 +36,8 @@ SLINT_INC :=
 SLINT_LDFLAGS := -lslint_cpp
 else
 SLINT_INC := -I$(SLINT_DIR)/include
-SLINT_LDFLAGS := -L$(SLINT_DIR)/lib -lslint_cpp -Wl,-rpath,$(SLINT_DIR)/lib
+SLINT_LDFLAGS := -L$(SLINT_DIR)/lib -lslint_cpp \
+                 -Wl,-rpath,$(SLINT_DIR)/lib -Wl,-rpath,'$$ORIGIN'
 endif
 
 # OpenSSL: the headers and the libraries do not have to come from the same
