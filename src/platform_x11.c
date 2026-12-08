@@ -565,7 +565,8 @@ static char g_renderer_name[96] = "OpenGL";
  * multisampled config with both - so the caller walks a short list. */
 static GLXFBConfig try_config(Display *dpy, int screen, int samples,
                               bool want_depth, bool want_alpha) {
-    int attribs[24];
+    /* 8 attribute/value pairs, plus alpha, depth, multisampling and the None. */
+    int attribs[32];
     int n = 0;
     attribs[n++] = GLX_X_RENDERABLE;
     attribs[n++] = True;
