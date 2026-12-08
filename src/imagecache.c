@@ -306,18 +306,71 @@ static bool queue_pop(char *out) {
     return got;
 }
 
+/* The cache is keyed by a string. A scaled copy (see image_request_scaled())
+ * is keyed "<url>#w<max>": the worker strips that suffix before the request and
+ * shrinks what it decoded, so the slot only ever holds the small picture. */
+static int key_max_width(const char *key, const char **url_out) {
+    const char *hash = strrchr(key, '#');
+    if (!hash || hash[1] != 'w') { *url_out = key; return 0; }
+    int w = atoi(hash + 2);
+    if (w <= 0) { *url_out = key; return 0; }
+    *url_out = key;
+    return w;
+}
+
+/* Box filter: average each source block into one destination pixel. */
+static unsigned char *downscale_rgba(const unsigned char *src, int w, int h,
+                                     int max_w, int *out_w, int *out_h) {
+    if (!src || w <= max_w || max_w <= 0) return NULL;
+    int nw = max_w;
+    int nh = (int)((long)h * nw / w);
+    if (nh < 1) nh = 1;
+    unsigned char *dst = malloc((size_t)nw * (size_t)nh * 4u);
+    if (!dst) return NULL;
+    for (int y = 0; y < nh; y++) {
+        int y0 = (int)((long)y * h / nh), y1 = (int)((long)(y + 1) * h / nh);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < nw; x++) {
+            int x0 = (int)((long)x * w / nw), x1 = (int)((long)(x + 1) * w / nw);
+            if (x1 <= x0) x1 = x0 + 1;
+            unsigned long r = 0, g = 0, b = 0, a = 0, n = 0;
+            for (int sy = y0; sy < y1 && sy < h; sy++) {
+                const unsigned char *row = src + (size_t)sy * (size_t)w * 4u;
+                for (int sx = x0; sx < x1 && sx < w; sx++) {
+                    const unsigned char *p = row + (size_t)sx * 4u;
+                    r += p[0]; g += p[1]; b += p[2]; a += p[3]; n++;
+                }
+            }
+            unsigned char *d = dst + ((size_t)y * (size_t)nw + (size_t)x) * 4u;
+            if (n) {
+                d[0] = (unsigned char)(r / n);
+                d[1] = (unsigned char)(g / n);
+                d[2] = (unsigned char)(b / n);
+                d[3] = (unsigned char)(a / n);
+            } else {
+                d[0] = d[1] = d[2] = d[3] = 0;
+            }
+        }
+    }
+    *out_w = nw;
+    *out_h = nh;
+    return dst;
+}
+
 static void *worker(void *arg) {
     (void)arg;
     char url[IMAGE_URL_MAX];
     while (queue_pop(url)) {
+        const char *fetch_url = url;
+        int max_w = key_max_width(url, &fetch_url);
         const char *hdrs[] = {"Accept: image/png,image/*",
                               "User-Agent: " DISCORD_USER_AGENT};
         HttpResponse r;
         unsigned char *png = NULL;
         int png_len = 0;
 
-        if (http_request("GET", url, NULL, hdrs, 2, &r) && r.ok && r.code == 200 &&
-            r.body && r.body_len > 8) {
+        if (http_request("GET", fetch_url, NULL, hdrs, 2, &r) && r.ok &&
+            r.code == 200 && r.body && r.body_len > 8) {
             png = (unsigned char *)r.body;
             png_len = (int)r.body_len;
         }
@@ -345,6 +398,21 @@ static void *worker(void *arg) {
                     g_slots[id].px = NULL;
                     g_slots[id].delays = NULL;
                     g_slots[id].state = IMG_FREE;
+                    /* A scaled request keeps only the small copy: the full
+                     * picture is decoded again if the preview asks for it. */
+                    if (max_w > 0 && g_slots[i].w > max_w) {
+                        int nw = 0, nh = 0;
+                        unsigned char *small = downscale_rgba(g_slots[i].px,
+                                                              g_slots[i].w,
+                                                              g_slots[i].h, max_w,
+                                                              &nw, &nh);
+                        if (small) {
+                            free(g_slots[i].px);
+                            g_slots[i].px = small;
+                            g_slots[i].w = nw;
+                            g_slots[i].h = nh;
+                        }
+                    }
                 } else {
                     g_slots[i].state = IMG_FAILED;
                 }
@@ -421,7 +489,7 @@ unsigned long image_generation(void) {
     return v;
 }
 
-ImageId image_request(const char *url) {
+static ImageId request_key(const char *url) {
     if (!url || !url[0]) return -1;
 
     pthread_mutex_lock(&g_mu);
@@ -481,6 +549,15 @@ ImageId image_request(const char *url) {
     g_slots[slot].url[0] = '\0';
     pthread_mutex_unlock(&g_mu);
     return -1;
+}
+
+ImageId image_request(const char *url) { return request_key(url); }
+
+ImageId image_request_scaled(const char *url, int max_w) {
+    if (!url || !url[0] || max_w <= 0) return image_request(url);
+    char key[IMAGE_URL_MAX];
+    snprintf(key, sizeof key, "%s#w%d", url, max_w);
+    return request_key(key);
 }
 
 const unsigned char *image_pixels(ImageId id, int *w, int *h) {

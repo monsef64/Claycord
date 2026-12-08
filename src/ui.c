@@ -126,6 +126,8 @@ typedef struct {
     int clip;
     float radius;   /* < 0 means "circle": radius = half the drawn width */
     bool fit;       /* letterbox inside the box instead of stretching */
+    int inline_max_w;  /* > 0: decode a copy no wider than this (a message
+                        * picture, which is drawn small anyway) */
 } UIImageSlot;
 
 static UIImageSlot g_img[IMG_MAX];
@@ -144,6 +146,7 @@ static int g_img_count;
 typedef struct {
     Clay_ElementId id;
     const MdText *text;
+    bool muted;   /* a message that is not on the server yet */
 } MdSlot;
 
 static MdSlot g_md[MD_SLOTS];
@@ -312,10 +315,6 @@ static void attach_clear(void) {
     preview_close();
 }
 
-static const char *attach_label(int idx) {
-    const char *slash = strrchr(g_attach[idx], '/');
-    return slash ? slash + 1 : g_attach[idx];
-}
 
 /* The message the composer is answering (empty: a plain message). */
 static char g_reply_to[32];
@@ -336,6 +335,11 @@ static bool g_test_wheel_done;
 static char g_test_theme[16];
 static int g_test_theme_frame;
 
+/* Headless testing hook: CLAYCORD_UI_PENDING=1 adds a not-yet-sent message on
+ * frame 3, so the greyed-out row can be screenshotted without a server. */
+static int g_test_pending;
+static int g_test_pending_frame;
+
 /* Headless testing hooks for the two menus: CLAYCORD_UI_CTX=1 right-clicks the
  * newest message, CLAYCORD_UI_CARD=1 clicks its avatar. Both wait for the third
  * frame, when the row has a box to point at. */
@@ -354,14 +358,27 @@ static char g_ctx_channel[32];
 static char g_ctx_author[USERNAME_MAX];
 static char g_ctx_text[CONTENT_MAX];
 static bool g_ctx_mine;
+/* A right click can land on a picture instead of on the row, and a picture has
+ * its own three things to offer. */
+static bool g_ctx_image;
+static char g_ctx_img_url[384];
+static char g_ctx_img_path[ATTACH_PATH_MAX];
 static float g_ctx_x, g_ctx_y;
 static FieldBox g_box_ctx;
 
 /* ---- profile card (click on an avatar) ----------------------------------
- * The name, id and picture the message already carried, with a three-dot menu
- * that copies the id, blocks the user, or sends a friend request. */
+ * The name, id and picture the message already carried, in a modal whose rows
+ * copy the id, send a friend request or block. g_pc_anim is the open animation,
+ * 0 to 1; it is advanced once per frame from the frame delta. */
 static bool g_pc_open;
-static bool g_pc_menu;
+static float g_pc_anim;
+/* Clay hands out "pressed this frame" one frame *after* the button went down,
+ * so the frame that opens the card is still going to deliver that press to
+ * whatever element now sits under the pointer - if the modal's Close row lands
+ * there the card would shut in the same breath. Clicks on the card are ignored
+ * for the two frames that follow the open. */
+static unsigned long g_frame_no;
+static unsigned long g_pc_open_frame;
 static char g_pc_user_id[32];
 static char g_pc_name[USERNAME_MAX];
 static char g_pc_avatar[128];
@@ -382,6 +399,7 @@ static Clay_ElementId img_slot(const char *url, int clip, float radius) {
     g_img[i].clip = clip;
     g_img[i].radius = radius;
     g_img[i].fit = false;
+    g_img[i].inline_max_w = 0;
     g_img[i].link[0] = '\0';
     str_cpy(g_img[i].url, sizeof g_img[i].url, url ? url : "");
     g_img[i].path[0] = '\0';
@@ -798,7 +816,11 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 #define ACT_CTX_EMOJI_BASE 200   /* +8: the quick reactions in the menu */
 #define ACT_CTX_COUNT      8
 
-#define ACT_PC_MENU        224   /* the three dots on a profile card */
+#define ACT_IMG_OPEN       232   /* right click on a picture */
+#define ACT_IMG_LINK       233
+#define ACT_IMG_COPY       234
+#define ACT_PC_MENU        224   /* retired with the three dots: kept so the
+                                  * numbers below do not move */
 #define ACT_PC_COPY_ID     225
 #define ACT_PC_BLOCK       226
 #define ACT_PC_FRIEND      227
@@ -875,8 +897,9 @@ static void profiles_reload(void) {
  * press is recorded once, in layout order. */
 static void on_hover(Clay_ElementId id, Clay_PointerData pd, void *userData) {
     (void)id;
-    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME)
+    if (pd.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME) {
         g_pending_action = (int)(intptr_t)userData;
+    }
 }
 
 /* Forward: build_main() lays these out before their bodies in the file. */
@@ -885,6 +908,9 @@ static void build_drop_hint(void);
 static void build_ctx_menu(void);
 static void build_profile_card(void);
 static void build_emoji_picker(void);
+/* Declared here because the paint passes that run after Clay (fields, pictures,
+ * Markdown) all consult it, and they are defined before the menus. */
+static bool overlay_covers(const Clay_BoundingBox *box);
 static bool attach_is_image(int idx);
 
 /* ---- login screen -------------------------------------------------------- */
@@ -1139,32 +1165,37 @@ static void build_guild_rail(void) {
     CLAY(CLAY_ID("Rail"), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(72)), CLAY_SIZING_GROW(0)},
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                   .padding = CLAY_PADDING_ALL((uint16_t)ui_f(12)),
+                   .padding = {0, 0, ui_f(12), ui_f(12)},
                    .childGap = (uint16_t)ui_f(8),
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP}},
         .backgroundColor = slot(T_BG_RAIL)}) {
-        int k = 0;
-        for (int d = 0; d < dms; d++, k++) {
-            CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k), {
-                .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)),
-                                      CLAY_SIZING_FIXED(ui_f(48))}}}) {
-                rail_tile((size_t)g_rail_display[k], selected);
-            }
-        }
-        /* A thin rule separates what stays from what scrolls, and only when
-         * there is a server list to scroll. */
-        if (servers > 0) {
-            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(32)),
-                                                CLAY_SIZING_FIXED(1)}},
-                          .backgroundColor = slot(T_DIVIDER)}) {
-            }
-        }
+        /* The DMs button and the servers are one column: the rail is short on a
+         * laptop, and a DM icon pinned above a list that scrolls under it ends
+         * up with its own half of the column scrolling while it cannot - so
+         * everything here scrolls together, with a rule between the two. */
         CLAY(CLAY_ID("GuildScroll"), {
             .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .padding = {ui_f(12), ui_f(12), 0, 0},
                        .childGap = (uint16_t)ui_f(8),
                        .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_TOP}},
             .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
+            int k = 0;
+            for (int d = 0; d < dms; d++, k++) {
+                CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k), {
+                    .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)),
+                                          CLAY_SIZING_FIXED(ui_f(48))}}}) {
+                    rail_tile((size_t)g_rail_display[k], selected);
+                }
+            }
+            /* A thin rule separates the DMs from the servers, and only when
+             * both halves are there. */
+            if (dms > 0 && servers > 0) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(32)),
+                                                    CLAY_SIZING_FIXED(1)}},
+                              .backgroundColor = slot(T_DIVIDER)}) {
+                }
+            }
             for (int s = 0; s < servers && k < RAIL_MAX; s++, k++) {
                 CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("RailTile"), (uint32_t)k), {
                     .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(48)),
@@ -1350,12 +1381,13 @@ static MdColors md_theme_colors(void) {
     return c;
 }
 
-static bool md_slot_add(const MdText *t, Clay_ElementId *out) {
+static bool md_slot_add(const MdText *t, Clay_ElementId *out, bool muted) {
     if (!t || g_md_count >= MD_SLOTS) return false;
     MdSlot *s = &g_md[g_md_count];
     s->id = Clay_GetElementIdWithIndex(CLAY_STRING("MdText"),
                                        (uint32_t)g_md_count);
     s->text = t;
+    s->muted = muted;
     g_md_count++;
     *out = s->id;
     return true;
@@ -1364,11 +1396,11 @@ static bool md_slot_add(const MdText *t, Clay_ElementId *out) {
 /* Reserve room for a Markdown body at `width` pixels. The element itself is
  * empty: the painted glyphs arrive after render_clay(), which is what lets
  * message rows keep one style per span without Clay knowing about styles. */
-static void md_block(const char *src, int px, float width) {
+static void md_block_ex(const char *src, int px, float width, bool muted) {
     if (!src || !src[0] || width < 8.0f) return;
     MdText *t = md_layout(&g_md_arena, src, -1, px, width);
     Clay_ElementId id;
-    if (t && md_slot_add(t, &id)) {
+    if (t && md_slot_add(t, &id, muted)) {
         CLAY(id, {.layout = {.sizing = {CLAY_SIZING_GROW(0),
                                         CLAY_SIZING_FIXED(t->height)}}}) {
         }
@@ -1376,8 +1408,13 @@ static void md_block(const char *src, int px, float width) {
     }
     /* Arena full (or nothing drawable): keep the message readable. */
     CLAY_TEXT(DSTR(fs("%s", src)), CLAY_TEXT_CONFIG(
-        {.fontSize = (uint16_t)px, .textColor = slot(T_TEXT_NORMAL),
+        {.fontSize = (uint16_t)px,
+         .textColor = slot(muted ? T_TEXT_MUTED : T_TEXT_NORMAL),
          .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+}
+
+static void md_block(const char *src, int px, float width) {
+    md_block_ex(src, px, width, false);
 }
 
 /* Choose the on-screen box for a picture. Known dimensions keep their aspect
@@ -1416,18 +1453,89 @@ static void image_box_size(int iw, int ih, float max_w, float max_h,
     *out_h = h;
 }
 
+/* How wide an inline copy may be: comfortably more than any message column,
+ * and small enough that a 4000 px screenshot costs 0.8 MB instead of 64. */
+#define INLINE_IMAGE_MAX_W 720
+
 static void image_element(const char *url, int iw, int ih, float max_w,
                           float max_h, const char *link) {
     if (!url || !url[0]) return;
     float dw, dh;
     image_box_size(iw, ih, max_w, max_h, &dw, &dh);
+    int at = g_img_count;
     Clay_ElementId id = img_slot_link(url, IMG_CLIP_MESSAGES, ui_f(4), true,
                                       link);
+    if (at < IMG_MAX && g_img_count == at + 1)
+        g_img[at].inline_max_w = INLINE_IMAGE_MAX_W;
     CLAY(id, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
                                     CLAY_SIZING_FIXED(dh)}},
               .backgroundColor = slot(T_BG_INPUT),
               .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
         /* Pixels come from draw_images(). */
+    }
+}
+
+static const char *attach_base_name(int idx) {
+    const char *slash = strrchr(g_attach[idx], '/');
+    return slash ? slash + 1 : g_attach[idx];
+}
+
+/* Split "holiday-photo-of-the-harbour-at-sunset.PNG" into the part worth
+ * reading and the part worth labelling: the chip shows a shortened base name
+ * and a small badge with the extension, which is what tells a .png from a .zip
+ * at a glance. A file with no extension keeps its whole (shortened) name. */
+static void split_name(const char *name, char *base, size_t base_sz,
+                       char *ext, size_t ext_sz) {
+    base[0] = '\0';
+    ext[0] = '\0';
+    if (!name || !name[0] || base_sz < 4) return;
+
+    const char *slash = strrchr(name, '/');
+    const char *start = slash ? slash + 1 : name;
+    const char *dot = strrchr(start, '.');
+    if (dot == start) dot = NULL;   /* ".bashrc" is a name, not an extension */
+
+    size_t len = dot ? (size_t)(dot - start) : strlen(start);
+    bool cut = len > 22;
+    if (cut) len = 22;
+    if (len > base_sz - 4) len = base_sz - 4;
+    memcpy(base, start, len);
+    base[len] = '\0';
+    if (cut) str_cpy(base + len, base_sz - len, "\xE2\x80\xA6");   /* ... */
+
+    if (dot && dot[1] && ext_sz > 2) {
+        snprintf(ext, ext_sz, "%s", dot + 1);
+        for (char *s = ext; *s; s++)
+            if (*s >= 'A' && *s <= 'Z') *s = (char)(*s - 'A' + 'a');
+    }
+}
+
+/* Last path segment of a URL or a path, without the query string: the menu
+ * header for a picture. Points into a static buffer, so it is used at once. */
+static const char *url_basename(const char *url) {
+    static char out[96];
+    out[0] = '\0';
+    if (!url || !url[0]) return out;
+    size_t n = strcspn(url, "?#");
+    const char *start = url;
+    for (size_t i = 0; i < n; i++)
+        if (url[i] == '/') start = url + i + 1;
+    size_t len = (size_t)(url + n - start);
+    if (len >= sizeof out) len = sizeof out - 1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return out;
+}
+
+/* The little rounded tag after a shortened file name. */
+static void ext_badge(const char *ext) {
+    if (!ext || !ext[0]) return;
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                             .padding = {ui_f(4), ui_f(4), ui_f(1), ui_f(1)}},
+                  .backgroundColor = slot(T_BG_ACTIVE),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+        CLAY_TEXT(DSTR(ext), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(9), .textColor = slot(T_TEXT_MUTED)}));
     }
 }
 
@@ -1455,9 +1563,12 @@ static void attachment_block(const Attachment *a, float max_w) {
                   .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
         CLAY_TEXT(CLAY_STRING("\xF0\x9F\x93\x8E"), CLAY_TEXT_CONFIG(
             {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_MUTED)}));
-        CLAY_TEXT(DSTR(a->filename[0] ? a->filename : "attachment"),
-                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(13),
-                                    .textColor = slot(T_TEXT_NORMAL)}));
+        char base_name[64], ext[16];
+        split_name(a->filename[0] ? a->filename : "attachment", base_name,
+                   sizeof base_name, ext, sizeof ext);
+        CLAY_TEXT(DSTR(base_name), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_NORMAL)}));
+        ext_badge(ext);
         if (size[0]) {
             CLAY_TEXT(DSTR(size), CLAY_TEXT_CONFIG(
                 {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
@@ -1690,7 +1801,12 @@ static void message_row(const Message *m, void *ud) {
                 CLAY_TEXT(DSTR(m->author_name), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(15),
                      .textColor = m->bot ? slot(T_GREEN) : slot(T_TEXT_BRIGHT)}));
-                if (timebuf[0]) {
+                if (m->pending) {
+                    /* Greyed text and a quiet "sending" are the whole signal:
+                     * the row is real, the server just has not agreed yet. */
+                    CLAY_TEXT(CLAY_STRING("sending..."), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+                } else if (timebuf[0]) {
                     CLAY_TEXT(DSTR(when), CLAY_TEXT_CONFIG(
                         {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
                 }
@@ -1724,7 +1840,8 @@ static void message_row(const Message *m, void *ud) {
              * message, exactly as Discord shows it. */
             if (m->content[0] &&
                 !(message_has_media_embed(m) && text_is_only_urls(m->content)))
-                md_block(m->content, (int)ui_f(15), g_msg_text_width);
+                md_block_ex(m->content, (int)ui_f(15), g_msg_text_width,
+                            m->pending);
 
             if (m->attachment_count > 0 || m->embed_count > 0) {
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
@@ -1865,9 +1982,17 @@ static void build_chat(void) {
                                 /* Pixels come from draw_images(). */
                             }
                         }
-                        CLAY_TEXT(DSTR(fs("%s", attach_label(i))), CLAY_TEXT_CONFIG(
-                            {.fontSize = (uint16_t)ui_f(12),
-                             .textColor = slot(T_TEXT_NORMAL)}));
+                        /* A long file name is shortened rather than widening
+                         * the strip, and the extension gets its own badge so
+                         * the two halves stay readable. */
+                        char base_name[64], ext[16];
+                        split_name(attach_base_name(i), base_name, sizeof base_name,
+                                   ext, sizeof ext);
+                        CLAY_TEXT(DSTR(fs("%s", base_name[0] ? base_name
+                                                             : attach_base_name(i))),
+                                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                                    .textColor = slot(T_TEXT_NORMAL)}));
+                        ext_badge(ext);
                         CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("AttachRemove"),
                                                         (uint32_t)i), {
                             .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
@@ -2111,7 +2236,7 @@ static void build_preview(void) {
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
                    .childGap = (uint16_t)ui_f(10)},
-        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 30},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 45},
         .backgroundColor = {0, 0, 0, 200}}) {
         if (have_pic) {
             CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
@@ -2204,14 +2329,28 @@ static void ctx_emoji_cell(int idx) {
 /* Right click on a message. Delete is only offered for our own messages: the
  * client does not know whether the account may moderate the channel, and a menu
  * entry that is refused more often than not is worse than no entry. */
+/* Every row in the menu is 30 tall, the author line 22, the emoji row 34, and
+ * the panel has 6 of padding and 2 between children. */
+static float ctx_menu_height(void) {
+    int rows = g_ctx_image ? 3 : (g_ctx_reactions ? 1 : 4 + (g_ctx_mine ? 1 : 0));
+    int children = g_ctx_reactions ? 3 : rows + 1;
+    float h = ui_f(12) + ui_f(22) + (float)rows * ui_f(30) +
+              (float)(children - 1) * ui_f(2);
+    if (g_ctx_reactions) h += ui_f(34);
+    return h;
+}
+
 static void build_ctx_menu(void) {
     if (!g_ctx_open || !g_app.logged_in) return;
 
     /* The reaction row is eight 30px cells inside the same padding, so the
      * panel has to be wider while it is open or the last cells spill out. */
     float width = ui_f(g_ctx_reactions ? 272 : 216);
-    float height = g_box_ctx.found && g_box_ctx.box.height > 0 ? g_box_ctx.box.height
-                                                               : ui_f(196);
+    /* The height is counted from the rows that are about to be declared rather
+     * than measured from the last frame: measuring meant the clamp near the
+     * bottom edge used the *previous* menu's height, so a taller menu opened
+     * with its last rows below the window. */
+    float height = ctx_menu_height();
     float x = g_ctx_x, y = g_ctx_y;
     if (x + width > (float)g_pl->width - ui_f(8))
         x = (float)g_pl->width - width - ui_f(8);
@@ -2236,12 +2375,20 @@ static void build_ctx_menu(void) {
                                  .padding = {ui_f(10), ui_f(10), 0, 0},
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                     CLAY_ALIGN_Y_CENTER}}}) {
-            CLAY_TEXT(DSTR(fs("%s", g_ctx_author[0] ? g_ctx_author : "message")),
+            CLAY_TEXT(DSTR(fs("%s", g_ctx_image
+                                       ? url_basename(g_ctx_img_path[0]
+                                                          ? g_ctx_img_path
+                                                          : g_ctx_img_url)
+                                       : (g_ctx_author[0] ? g_ctx_author : "message"))),
                       CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
                                         .textColor = slot(T_TEXT_MUTED)}));
         }
 
-        if (g_ctx_reactions) {
+        if (g_ctx_image) {
+            ctx_item("Open Full Size", ACT_IMG_OPEN, false);
+            ctx_item("Copy Image Link", ACT_IMG_LINK, false);
+            ctx_item("Copy Image", ACT_IMG_COPY, false);
+        } else if (g_ctx_reactions) {
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
                                                 CLAY_SIZING_FIXED(ui_f(34))},
                                      .childGap = (uint16_t)ui_f(2),
@@ -2263,40 +2410,81 @@ static void build_ctx_menu(void) {
 
 /* ---- profile card -------------------------------------------------------- */
 
+/* A very small helper so the card can fade in: Clay takes a colour per element,
+ * so the animation is carried by the alpha of every colour it draws. */
+static Clay_Color fade(Clay_Color c, float t) {
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    c.a = (uint8_t)((float)c.a * t);
+    return c;
+}
+
+/* One row of the card: the same shape as a context-menu row, but full width and
+ * part of the modal rather than a menu hanging off a button. */
+static void pc_row(const char *label, int action, bool danger, float t) {
+    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("CtxItem"), (uint32_t)action), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(34))},
+                   .padding = {ui_f(12), ui_f(12), 0, 0},
+                   .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = Clay_Hovered() ? fade(slot(T_BG_ACTIVE), t)
+                                          : fade(slot(T_BG_HOVER), t),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)action);
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(13),
+             .textColor = fade(slot(danger ? T_RED : T_TEXT_NORMAL), t)}));
+    }
+}
+
+/* The card is a modal: a scrim over the window and a centred panel, so it is
+ * never clipped by an edge and never fights with the row that opened it. It
+ * fades and slides in over ~160 ms (g_pc_anim), which also gives the click a
+ * visible answer on a slow connection. */
 static void build_profile_card(void) {
     if (!g_pc_open || !g_app.logged_in) return;
+
+    float t = g_pc_anim;
+    /* Ease-out on the slide, linear on the fade: the panel arrives quickly and
+     * settles instead of stopping dead. */
+    float slide = 1.0f - t;
+    slide = slide * slide;
 
     char avatar_url[320] = "";
     if (g_pc_avatar[0] && g_pc_user_id[0])
         snprintf(avatar_url, sizeof avatar_url, "%s/avatars/%s/%s.png?size=128",
                  DISCORD_CDN_BASE, g_pc_user_id, g_pc_avatar);
     bool have = img_ready(avatar_url);
-    Clay_ElementId pic = img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
+    Clay_ElementId pic = img_slot(avatar_url, IMG_CLIP_NONE, -1.0f);
     const char *init = fs("%c", g_pc_name[0] ? g_pc_name[0] : '?');
 
-    float width = ui_f(266);
-    /* Enough room for the card *with* its menu: the menu opens one frame later,
-     * and a card clamped to the height it had before that would put the menu
-     * off the bottom of the window, where it cannot be clicked. */
-    float height = ui_f(g_pc_menu ? 208 : 104);
-    if (g_box_pc.found && g_box_pc.box.height > height) height = g_box_pc.box.height;
-    float x = g_pc_x, y = g_pc_y;
-    if (x + width > (float)g_pl->width - ui_f(8))
-        x = (float)g_pl->width - width - ui_f(8);
-    if (y + height > (float)g_pl->height - ui_f(8))
-        y = (float)g_pl->height - height - ui_f(8);
-    if (x < ui_f(4)) x = ui_f(4);
-    if (y < ui_f(4)) y = ui_f(4);
+    bool is_self = g_pc_user_id[0] && g_app.user_id[0] &&
+                   strcmp(g_pc_user_id, g_app.user_id) == 0;
+    bool is_friend = !is_self && state_is_friend(g_pc_user_id);
+    bool is_blocked = !is_self && state_is_blocked(g_pc_user_id);
 
+    float width = ui_f(300);
+
+    CLAY(CLAY_ID("ProfileScrim"), {
+        .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
+                   /* Half of this lands as an upward slide of the panel: the
+                    * content box shrinks from the top, so its centre sits a
+                    * few pixels lower at t = 0. */
+                   .padding = {0, 0, (uint16_t)(ui_f(14) * slide), 0}},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0},
+                     .zIndex = 38},
+        .backgroundColor = {0, 0, 0, (uint8_t)(150.0f * t)}}) {
+    /* Not a floating box of its own: it is centred by the scrim, the way the
+     * settings sheet is, which is the only layout that stays put on every
+     * window size. */
     CLAY(CLAY_ID("ProfileCard"), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(width), CLAY_SIZING_FIT(0)},
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                   .padding = {ui_f(14), ui_f(14), ui_f(12), ui_f(12)},
+                   .padding = {ui_f(16), ui_f(16), ui_f(14), ui_f(14)},
                    .childGap = (uint16_t)ui_f(10)},
-        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {x, y}, .zIndex = 29},
-        .backgroundColor = slot(T_BG_SIDEBAR),
-        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
-        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        .backgroundColor = fade(slot(T_BG_SIDEBAR), t),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(12)),
+        .border = {.width = {1, 1, 1, 1}, .color = fade(slot(T_DIVIDER), t)}}) {
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                  .childGap = (uint16_t)ui_f(12),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
@@ -2305,12 +2493,12 @@ static void build_profile_card(void) {
                                              CLAY_SIZING_FIXED(ui_f(56))},
                                   .childAlignment = {CLAY_ALIGN_X_CENTER,
                                                      CLAY_ALIGN_Y_CENTER}},
-                       .backgroundColor = avatar_color(g_pc_name),
+                       .backgroundColor = fade(avatar_color(g_pc_name), t),
                        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(28))}) {
                 if (!have) {
                     CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
                         {.fontSize = (uint16_t)ui_f(22),
-                         .textColor = slot(T_ON_ACCENT)}));
+                         .textColor = fade(slot(T_ON_ACCENT), t)}));
                 }
             }
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
@@ -2319,37 +2507,24 @@ static void build_profile_card(void) {
                                      .childGap = (uint16_t)ui_f(2)}}) {
                 CLAY_TEXT(DSTR(g_pc_name), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(16),
-                     .textColor = slot(T_TEXT_BRIGHT)}));
+                     .textColor = fade(slot(T_TEXT_BRIGHT), t)}));
                 CLAY_TEXT(DSTR(fs("id: %s", g_pc_user_id)), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(11),
-                     .textColor = slot(T_TEXT_MUTED)}));
-            }
-            /* The three dots: a menu of things that act on the account. */
-            CLAY(CLAY_ID("ProfileDots"), {
-                .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(26)),
-                                      CLAY_SIZING_FIXED(ui_f(26))},
-                           .childAlignment = {CLAY_ALIGN_X_CENTER,
-                                              CLAY_ALIGN_Y_CENTER}},
-                .backgroundColor = g_pc_menu ? slot(T_BG_ACTIVE) : slot(T_BG_HOVER),
-                .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
-                Clay_OnHover(on_hover, (void *)(intptr_t)ACT_PC_MENU);
-                CLAY_TEXT(CLAY_STRING("\xE2\x8B\xAF"), CLAY_TEXT_CONFIG(
-                    {.fontSize = (uint16_t)ui_f(16),
-                     .textColor = slot(T_TEXT_NORMAL)}));
+                     .textColor = fade(slot(T_TEXT_MUTED), t)}));
             }
         }
 
-        if (g_pc_menu) {
-            CLAY(CLAY_ID("ProfileMenu"), {.layout = {.sizing = {CLAY_SIZING_GROW(0),
-                                                CLAY_SIZING_FIT()},
-                                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                                     .childGap = (uint16_t)ui_f(2),
-                                     .padding = {0, 0, ui_f(4), 0}}}) {
-                ctx_item("Copy ID", ACT_PC_COPY_ID, false);
-                ctx_item("Send Friend Request", ACT_PC_FRIEND, false);
-                ctx_item("Block", ACT_PC_BLOCK, true);
-            }
-        }
+        /* The actions are rows, not a menu: this is a modal, there is room, and
+         * a menu inside a modal is one click too many. What is offered depends
+         * on who the card belongs to - your own account has nothing to block or
+         * befriend, and a friend has no request left to send. */
+        pc_row("Copy ID", ACT_PC_COPY_ID, false, t);
+        if (!is_self && !is_friend && !is_blocked)
+            pc_row("Send Friend Request", ACT_PC_FRIEND, false, t);
+        if (!is_self && !is_blocked)
+            pc_row("Block", ACT_PC_BLOCK, true, t);
+        pc_row("Close", ACT_PC_CLOSE, false, t);
+    }
     }
 }
 
@@ -2360,8 +2535,11 @@ static void build_settings_sheet(void) {
     CLAY(CLAY_ID("SettingsOverlay"), {
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        /* Above every popup: a modal that a menu can be drawn over is not a
+         * modal. zIndex 40 clears the emoji picker (24), the drop hint (25),
+         * the profile card (29) and the context menus (30). */
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
-                     .offset = {0, 0}, .zIndex = 20},
+                     .offset = {0, 0}, .zIndex = 40},
         .backgroundColor = {0, 0, 0, 130}}) {
         CLAY_AUTO_ID({
             .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(340)), CLAY_SIZING_FIT()},
@@ -2527,9 +2705,9 @@ static bool ctx_open_for(const MsgSlot *slot) {
     memcpy(g_ctx_text, text, sizeof g_ctx_text);
     g_ctx_mine = mine;
     g_ctx_reactions = false;
+    g_ctx_image = false;
     g_ctx_open = true;
     g_pc_open = false;
-    g_pc_menu = false;
     return true;
 }
 
@@ -2539,7 +2717,25 @@ static bool ctx_open_for(const MsgSlot *slot) {
 static void handle_right_click(void) {
     Platform *p = g_pl;
     if (!p->right_pressed) return;
-    if (!g_app.logged_in || g_settings_open) return;
+    if (!g_app.logged_in || g_settings_open || g_pc_open) return;
+
+    /* A picture carries its own three rows and it sits inside a message row,
+     * so it is tested first - the same order the left click uses. */
+    for (int i = 0; i < g_img_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(g_img[i].id);
+        if (!d.found) continue;
+        if (g_img[i].clip == IMG_CLIP_SIDEBAR) continue;   /* not a message */
+        if (!g_img[i].url[0] && !g_img[i].path[0]) continue;
+        if (!inside_box(d.boundingBox, p)) continue;
+        str_cpy(g_ctx_img_url, sizeof g_ctx_img_url, g_img[i].url);
+        str_cpy(g_ctx_img_path, sizeof g_ctx_img_path, g_img[i].path);
+        g_ctx_image = true;
+        g_ctx_reactions = false;
+        g_ctx_open = true;
+        g_ctx_x = p->mouse_x;
+        g_ctx_y = p->mouse_y;
+        return;
+    }
 
     for (int i = 0; i < g_msg_count; i++) {
         Clay_ElementData d = Clay_GetElementData(g_msg[i].id);
@@ -2552,6 +2748,7 @@ static void handle_right_click(void) {
     }
     /* A right click anywhere else just dismisses what is open. */
     g_ctx_open = false;
+    g_ctx_image = false;
     g_ctx_reactions = false;
 }
 
@@ -2589,12 +2786,12 @@ static void handle_click(void) {
     if (g_ctx_open) {
         if (g_box_ctx.found && inside_box(g_box_ctx.box, p)) return;
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
     }
     if (g_pc_open) {
         if (g_box_pc.found && inside_box(g_box_pc.box, p)) return;
         g_pc_open = false;
-        g_pc_menu = false;
     }
 
     /* The emoji picker floats over the composer. A press inside it belongs to
@@ -2747,11 +2944,13 @@ static void handle_click(void) {
         str_cpy(g_pc_user_id, sizeof g_pc_user_id, g_msg[i].author_id);
         str_cpy(g_pc_name, sizeof g_pc_name, g_msg[i].author);
         str_cpy(g_pc_avatar, sizeof g_pc_avatar, g_msg[i].avatar);
-        g_pc_menu = false;
         g_pc_open = true;
+        g_pc_anim = 0.0f;
+        g_pc_open_frame = g_frame_no;
         g_pc_x = d.boundingBox.x;
         g_pc_y = d.boundingBox.y + d.boundingBox.height + ui_f(6);
         g_ctx_open = false;
+        g_ctx_image = false;
         g_focus = F_COMPOSER;
         return;
     }
@@ -2783,12 +2982,12 @@ static void handle_keys(void) {
     }
     if (g_ctx_open && platform_key_pressed(p, PK_ESCAPE)) {
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         return;
     }
     if (g_pc_open && platform_key_pressed(p, PK_ESCAPE)) {
         g_pc_open = false;
-        g_pc_menu = false;
         return;
     }
     if (g_settings_open && platform_key_pressed(p, PK_ESCAPE)) {
@@ -2855,6 +3054,7 @@ static void apply_actions(void) {
         if (g_ctx_open && i >= 0 && i < EMOJI_PICKER_COUNT)
             discord_add_reaction(g_ctx_channel, g_ctx_msg, EMOJI_PICKER[i]);
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
@@ -2867,6 +3067,7 @@ static void apply_actions(void) {
             g_focus_requested = true;
         }
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
@@ -2874,14 +3075,51 @@ static void apply_actions(void) {
     if (g_pending_action == ACT_CTX_REACT) {
         /* Same item both ways round: opens the reaction row, and "Back"
          * returns to the list. */
-        if (g_ctx_open) g_ctx_reactions = !g_ctx_reactions;
+        if (g_ctx_open && !g_ctx_image) g_ctx_reactions = !g_ctx_reactions;
         g_pending_action = ACT_NONE;
         return;
     }
+    /* ---- a picture's menu ---------------------------------------------- */
+    if (g_pending_action == ACT_IMG_OPEN) {
+        if (g_ctx_img_path[0]) preview_open_local(g_ctx_img_path);
+        else if (g_ctx_img_url[0]) preview_open_remote(g_ctx_img_url);
+        g_ctx_open = false;
+        g_ctx_image = false;
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action == ACT_IMG_LINK) {
+        const char *link = g_ctx_img_path[0] ? g_ctx_img_path : g_ctx_img_url;
+        if (link[0]) platform_clipboard_set(g_pl, link, strlen(link));
+        g_ctx_open = false;
+        g_ctx_image = false;
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action == ACT_IMG_COPY) {
+        /* The pixels the cache already decoded at full size go back out as a
+         * PNG, so "Copy Image" pastes into any program that takes a picture. */
+        ImageId id = g_ctx_img_path[0] ? image_load_file(g_ctx_img_path)
+                                       : image_request(g_ctx_img_url);
+        int w = 0, h = 0;
+        const unsigned char *px =
+            id > 0 ? image_frame_pixels(id, 0, &w, &h) : NULL;
+        if (px && w > 0 && h > 0)
+            platform_clipboard_set_image(g_pl, px, w, h);
+        else
+            str_cpy(g_app.error, sizeof g_app.error,
+                    "That picture is not ready to copy yet");
+        g_ctx_open = false;
+        g_ctx_image = false;
+        g_pending_action = ACT_NONE;
+        return;
+    }
+
     if (g_pending_action == ACT_CTX_COPY) {
         if (g_ctx_open && g_ctx_text[0])
             platform_clipboard_set(g_pl, g_ctx_text, strlen(g_ctx_text));
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
@@ -2901,6 +3139,7 @@ static void apply_actions(void) {
             platform_clipboard_set(g_pl, link, strlen(link));
         }
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
@@ -2909,45 +3148,47 @@ static void apply_actions(void) {
         if (g_ctx_open && g_ctx_mine)
             discord_delete_message(g_ctx_channel, g_ctx_msg);
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
     }
     if (g_pending_action == ACT_CTX_CLOSE) {
         g_ctx_open = false;
+        g_ctx_image = false;
         g_ctx_reactions = false;
         g_pending_action = ACT_NONE;
         return;
     }
 
     /* ---- the profile card --------------------------------------------- */
-    if (g_pending_action == ACT_PC_MENU) {
-        g_pc_menu = !g_pc_menu;
+    if (g_frame_no < g_pc_open_frame + 2 &&
+        (g_pending_action == ACT_PC_COPY_ID ||
+         g_pending_action == ACT_PC_BLOCK ||
+         g_pending_action == ACT_PC_FRIEND ||
+         g_pending_action == ACT_PC_CLOSE)) {
+        /* The press that opened the card, arriving a frame late. */
         g_pending_action = ACT_NONE;
         return;
     }
     if (g_pending_action == ACT_PC_COPY_ID) {
         if (g_pc_user_id[0])
             platform_clipboard_set(g_pl, g_pc_user_id, strlen(g_pc_user_id));
-        g_pc_menu = false;
         g_pending_action = ACT_NONE;
         return;
     }
     if (g_pending_action == ACT_PC_BLOCK) {
         if (g_pc_user_id[0]) discord_block_user(g_pc_user_id);
-        g_pc_menu = false;
         g_pending_action = ACT_NONE;
         return;
     }
     if (g_pending_action == ACT_PC_FRIEND) {
         if (g_pc_user_id[0]) discord_friend_request(g_pc_user_id);
-        g_pc_menu = false;
         g_pending_action = ACT_NONE;
         return;
     }
     if (g_pending_action == ACT_PC_CLOSE) {
         g_pc_open = false;
-        g_pc_menu = false;
         g_pending_action = ACT_NONE;
         return;
     }
@@ -3028,6 +3269,9 @@ static void apply_actions(void) {
             break;
         case ACT_SETTINGS:
             g_emoji_open = false;
+            g_ctx_open = false;
+            g_ctx_image = false;
+            g_pc_open = false;
             g_settings_open = !g_settings_open;
             break;
         case ACT_CLOSE_SETTINGS:
@@ -3111,10 +3355,22 @@ static void apply_actions(void) {
                     discord_send_attachments(cid, g_composer,
                                              g_reply_to[0] ? g_reply_to : NULL,
                                              paths, g_attach_count);
-                } else if (g_reply_to[0]) {
-                    discord_send_reply(cid, g_composer, g_reply_to);
                 } else {
-                    discord_send_message(cid, g_composer);
+                    /* The row appears now, greyed out, instead of after the
+                     * round trip: on a slow connection the message used to
+                     * vanish for a second. Attachments still wait for the
+                     * server, because their preview is the real file. */
+                    char pending_id[32] = "";
+                    if (state_add_pending_message(cid, g_composer,
+                                                  g_reply_author, pending_id,
+                                                  sizeof pending_id))
+                        discord_send_pending(cid, g_composer,
+                                             g_reply_to[0] ? g_reply_to : NULL,
+                                             pending_id);
+                    else if (g_reply_to[0])
+                        discord_send_reply(cid, g_composer, g_reply_to);
+                    else
+                        discord_send_message(cid, g_composer);
                 }
                 g_composer[0] = '\0';
                 tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
@@ -3224,9 +3480,10 @@ bool ui_init(Platform *p) {
     if (emoji_env && emoji_env[0] && emoji_env[0] != '0') g_emoji_open = true;
 
     const char *ctx_env = getenv("CLAYCORD_UI_CTX");
-    if (ctx_env && ctx_env[0] && ctx_env[0] != '0') g_test_menu = ctx_env[0] == '2' ? 3 : 1;
+    if (ctx_env && ctx_env[0] && ctx_env[0] != '0')
+        g_test_menu = ctx_env[0] == '2' ? 3 : ctx_env[0] == '3' ? 5 : 1;
     const char *card_env = getenv("CLAYCORD_UI_CARD");
-    if (card_env && card_env[0] && card_env[0] != '0') g_test_menu = card_env[0] == '2' ? 4 : 2;
+    if (card_env && card_env[0] && card_env[0] != '0') g_test_menu = 2;
 
     /* Screenshot/testing hooks: attach files (colon separated) and open the
      * picture preview, so the composer's chips and the overlay can be captured
@@ -3251,6 +3508,11 @@ bool ui_init(Platform *p) {
         fprintf(stderr, "claycord: will send '%s' after login%s\n", g_test_send,
                 g_test_send_dm ? " (in a direct message)" : "");
     }
+    /* Screenshot hook: CLAYCORD_UI_PENDING=text puts a pending (not yet sent)
+     * message in the open channel, so the greyed-out row can be captured. */
+    const char *pending_env = getenv("CLAYCORD_UI_PENDING");
+    if (pending_env && pending_env[0] && pending_env[0] != '0') g_test_pending = 1;
+
     const char *preview_env = getenv("CLAYCORD_UI_PREVIEW");
     if (preview_env && preview_env[0] && preview_env[0] != '0') {
         if (preview_env[0] == '1') {
@@ -3332,11 +3594,32 @@ static void history_step(void) {
         return;                        /* let the shift settle for a frame */
     }
 
-    /* Ask for more when the list is at (or very near) the top and we know the
-     * channel has older messages. */
+    /* Long sessions used to keep every message they had ever seen. Once the
+     * list is at the bottom the rows above are off-screen, so the model can
+     * drop the oldest of them; scrolling back re-fetches the page (the cursor
+     * is the oldest message still held). */
+    {
+        Clay_ScrollContainerData d = Clay_GetScrollContainerData(CLAY_ID("Messages"));
+        Clay_ElementData box = Clay_GetElementData(CLAY_ID("Messages"));
+        bool at_bottom = false;
+        if (d.found && box.found) {
+            float span = d.contentDimensions.height - box.boundingBox.height;
+            at_bottom = span <= 0.0f ||
+                        scroll_value(CLAY_ID("Messages")) <= -span + ui_f(24);
+        }
+        if (at_bottom) state_trim_messages(cid, 400);
+    }
+
+    /* Ask for more *before* the reader reaches the top: waiting until the
+     * list hits the endpoint meant a page of history always arrived after the
+     * scroll had already stopped, which is what made going back feel like
+     * bumping into the end. A page is fetched when the top is within a screen
+     * of the viewport, so it is usually already there. */
     if (state_history_end(cid)) return;
     if (!scroll_ready(CLAY_ID("Messages"))) return;   /* not laid out yet */
-    if (scroll_value(CLAY_ID("Messages")) < -ui_f(48)) return;  /* mid-page */
+    float look_ahead = (float)g_pl->height * 0.9f;
+    if (look_ahead < ui_f(320)) look_ahead = ui_f(320);
+    if (scroll_value(CLAY_ID("Messages")) < -look_ahead) return;  /* mid-page */
 
     char oldest[32];
     if (!state_selected_oldest_message_id(oldest, sizeof oldest)) return;
@@ -3411,11 +3694,12 @@ static void draw_fields(void) {
     const FieldBox *boxes[4] = {&g_box_token, &g_box_email, &g_box_pass, &g_box_mfa};
     for (int i = 0; i < 4; i++) {
         if (!boxes[i]->found) continue;
+        if (overlay_covers(&boxes[i]->box)) continue;
         draw_field(&specs[i], boxes[i], fg, sel, color(T_TEXT_BRIGHT), px);
     }
     (void)s;
 
-    if (g_box_composer.found) {
+    if (g_box_composer.found && !overlay_covers(&g_box_composer.box)) {
         /* The composer draws its own hint when empty. */
         FieldSpec spec = {"Message", &g_tf_composer, g_composer, CONTENT_MAX,
                           F_COMPOSER, false, CLAY_ID("composer_field")};
@@ -3455,11 +3739,23 @@ static void draw_fields(void) {
  * render_clay(), so an image covers its placeholder; the scroll containers'
  * boxes are re-used as scissor rectangles so a message avatar cannot paint over
  * the channel header. */
+/* True while a window-covering overlay is up: the settings sheet and the
+ * picture preview both own the whole window, so nothing behind them belongs on
+ * screen. */
+static bool scrim_open(void) {
+    /* The profile card counts too: it is a modal with a dimmed backdrop now,
+     * and a message body painted over that backdrop at full brightness reads
+     * as if the text floated in front of the card. */
+    return g_settings_open || g_pc_open || g_preview[0] != '\0' ||
+           g_preview_url[0] != '\0';
+}
+
 /* The context menu and the profile card are Clay elements, so they are drawn
  * before the picture and Markdown passes that paint into the same frame
  * afterwards. Without this, the message body under an open menu is painted on
  * top of it and the menu reads as a jumble of two texts. */
 static bool overlay_covers(const Clay_BoundingBox *box) {
+    if (scrim_open()) return true;
     if (!box) return false;
     const Clay_BoundingBox *open[2];
     int n = 0;
@@ -3485,10 +3781,17 @@ static void draw_images(void) {
         if (!g_img[i].url[0] && !g_img[i].path[0]) continue;
         Clay_ElementData d = Clay_GetElementData(g_img[i].id);
         if (!d.found) continue;
+        /* A scrim owns the window: only the preview's own picture (which is
+         * not clipped to the conversation) is painted through it. */
+        if (scrim_open() && g_img[i].clip != IMG_CLIP_NONE) continue;
         if (overlay_covers(&d.boundingBox)) continue;
 
-        ImageId id = g_img[i].path[0] ? image_load_file(g_img[i].path)
-                                      : image_request(g_img[i].url);
+        ImageId id = g_img[i].path[0]
+                         ? image_load_file(g_img[i].path)
+                         : (g_img[i].inline_max_w > 0
+                                ? image_request_scaled(g_img[i].url,
+                                                       g_img[i].inline_max_w)
+                                : image_request(g_img[i].url));
 
         /* Animated GIFs pick their frame from the wall clock, so every copy of
          * the same picture is in step. Still images ask for frame 0. */
@@ -3565,11 +3868,16 @@ static void draw_markdown(void) {
         clipped = true;
     }
     MdColors colors = md_theme_colors();
+    MdColors grey = md_theme_colors();
+    grey.text = color(T_TEXT_MUTED);
+    grey.code_text = color(T_TEXT_MUTED);
+    grey.spoiler = color(T_TEXT_MUTED);
     for (int i = 0; i < g_md_count; i++) {
         Clay_ElementData d = Clay_GetElementData(g_md[i].id);
         if (!d.found) continue;
         if (overlay_covers(&d.boundingBox)) continue;
-        md_draw(g_md[i].text, &surf, d.boundingBox.x, d.boundingBox.y, &colors);
+        md_draw(g_md[i].text, &surf, d.boundingBox.x, d.boundingBox.y,
+                g_md[i].muted ? &grey : &colors);
     }
     if (clipped) gfx_scissor_pop();
 }
@@ -3716,6 +4024,15 @@ bool ui_need_frame(Platform *p) {
 void ui_frame(Platform *p, float dt) {
     g_pl = p;
     g_time += dt;
+    g_frame_no++;
+
+    /* The profile card fades and slides in over 160 ms. Advanced here rather
+     * than in the builder so the card animates at a steady rate whatever the
+     * frame rate, and reaches 1 instead of jittering at the end. */
+    if (g_pc_open && g_pc_anim < 1.0f) {
+        g_pc_anim += dt * 6.25f;   /* 1 / 0.16 */
+        if (g_pc_anim > 1.0f) g_pc_anim = 1.0f;
+    }
     g_scale = g_scale_override > 0.0f ? g_scale_override
                                       : scale_for_height(p->height);
 
@@ -3728,11 +4045,12 @@ void ui_frame(Platform *p, float dt) {
 
     /* The context menu names a message in one channel; switching channel (or
      * guild) makes it point at nothing, so it goes away. */
-    if (g_ctx_open) {
+    if (g_ctx_open && !g_ctx_image) {
         char cid[32] = "";
         state_selected_channel_id(cid, sizeof cid);
         if (strcmp(cid, g_ctx_channel) != 0) {
             g_ctx_open = false;
+            g_ctx_image = false;
             g_ctx_reactions = false;
         }
     }
@@ -3743,6 +4061,14 @@ void ui_frame(Platform *p, float dt) {
     for (int k = 0; k < PK_MAX; k++)
         if (p->key_pressed[k]) g_stat_keys++;
 
+    if (g_test_pending && g_app.logged_in && ++g_test_pending_frame == 3) {
+        char cid[32] = "", pid[32] = "";
+        state_selected_channel_id(cid, sizeof cid);
+        if (cid[0])
+            state_add_pending_message(cid, "this one is on its way...", NULL,
+                                      pid, sizeof pid);
+    }
+
     /* The menus need a laid-out row, so the synthetic press waits for the
      * third frame; the sub-menus (the reaction row, the card's three dots) are
      * pressed a few frames later, once the first menu has a box. */
@@ -3751,7 +4077,18 @@ void ui_frame(Platform *p, float dt) {
         const MsgSlot *slot = &g_msg[g_msg_count - 1];
         Clay_ElementData row = Clay_GetElementData(slot->id);
         Clay_ElementData av = Clay_GetElementData(slot->avatar_id);
-        if (frame == 3) {
+        if (frame == 3 && g_test_menu == 5) {
+            /* Right click on the first picture that is on screen - the chip of
+             * an attached file, with CLAYCORD_UI_ATTACH. */
+            for (int i = 0; i < g_img_count; i++) {
+                Clay_ElementData d = Clay_GetElementData(g_img[i].id);
+                if (!d.found || !g_img[i].path[0]) continue;
+                p->mouse_x = d.boundingBox.x + d.boundingBox.width * 0.5f;
+                p->mouse_y = d.boundingBox.y + d.boundingBox.height * 0.5f;
+                p->right_pressed = true;
+                break;
+            }
+        } else if (frame == 3) {
             if ((g_test_menu == 1 || g_test_menu == 3) && row.found) {
                 p->mouse_x = row.boundingBox.x + row.boundingBox.width * 0.5f;
                 p->mouse_y = row.boundingBox.y + row.boundingBox.height * 0.5f;
@@ -3761,18 +4098,12 @@ void ui_frame(Platform *p, float dt) {
                 p->mouse_y = av.boundingBox.y + av.boundingBox.height * 0.5f;
                 p->mouse_pressed = true;
             }
-        } else if (frame >= 8 && frame <= 9) {
-            int want = g_test_menu == 3 ? ACT_CTX_REACT
-                     : g_test_menu == 4 ? ACT_PC_MENU : ACT_NONE;
-            Clay_ElementData item = want ? Clay_GetElementData(
-                Clay_GetElementIdWithIndex(CLAY_STRING("CtxItem"), (uint32_t)want))
-                                         : (Clay_ElementData){0};
-            Clay_ElementData dots = g_test_menu == 4 && !item.found
-                                        ? Clay_GetElementData(CLAY_ID("ProfileDots"))
-                                        : item;
-            if (dots.found) {
-                p->mouse_x = dots.boundingBox.x + dots.boundingBox.width * 0.5f;
-                p->mouse_y = dots.boundingBox.y + dots.boundingBox.height * 0.5f;
+        } else if (frame >= 8 && frame <= 9 && g_test_menu == 3) {
+            Clay_ElementData item = Clay_GetElementData(Clay_GetElementIdWithIndex(
+                CLAY_STRING("CtxItem"), (uint32_t)ACT_CTX_REACT));
+            if (item.found) {
+                p->mouse_x = item.boundingBox.x + item.boundingBox.width * 0.5f;
+                p->mouse_y = item.boundingBox.y + item.boundingBox.height * 0.5f;
                 p->mouse_down = frame == 8;
                 p->mouse_pressed = frame == 8;
             }
@@ -4638,26 +4969,59 @@ bool ui_selftest(void) {
                         fprintf(stderr, "ui: clicking an avatar drew no profile card\n");
                         ok = false;
                     }
-                    Clay_ElementData dots = Clay_GetElementData(CLAY_ID("ProfileDots"));
-                    if (!dots.found) {
-                        fprintf(stderr, "ui: the profile card has no menu button\n");
+                    /* The modal carries its rows itself - no three dots, no
+                     * second menu to open. */
+                    if (!Clay_GetElementData(Clay_GetElementIdWithIndex(
+                            CLAY_STRING("CtxItem"), ACT_PC_COPY_ID)).found) {
+                        fprintf(stderr, "ui: the profile card has no Copy ID row\n");
                         ok = false;
-                    } else {
-                        p.mouse_x = dots.boundingBox.x + dots.boundingBox.width * 0.5f;
-                        p.mouse_y = dots.boundingBox.y + dots.boundingBox.height * 0.5f;
-                        ui_frame(&p, dt);   /* hover first */
-                        p.mouse_pressed = true;
-                        p.mouse_down = true;
+                    }
+                    if (!Clay_GetElementData(Clay_GetElementIdWithIndex(
+                            CLAY_STRING("CtxItem"), ACT_PC_CLOSE)).found) {
+                        fprintf(stderr, "ui: the profile card has no Close row\n");
+                        ok = false;
+                    }
+                    /* A stranger gets the request row; your own card offers
+                     * neither a request nor a block, and a friend has no
+                     * request left to send. Driven through the same builder by
+                     * swapping who the card is about. */
+                    if (!Clay_GetElementData(Clay_GetElementIdWithIndex(
+                            CLAY_STRING("CtxItem"), ACT_PC_FRIEND)).found) {
+                        fprintf(stderr, "ui: a stranger's card has no friend row\n");
+                        ok = false;
+                    }
+                    {
+                        char saved_id[32];
+                        char saved_name[USERNAME_MAX];
+                        memcpy(saved_id, g_pc_user_id, sizeof saved_id);
+                        memcpy(saved_name, g_pc_name, sizeof saved_name);
+
+                        char saved_self[32];
+                        memcpy(saved_self, g_app.user_id, sizeof saved_self);
+                        if (!g_app.user_id[0])
+                            str_cpy(g_app.user_id, sizeof g_app.user_id, "9999");
+                        str_cpy(g_pc_user_id, sizeof g_pc_user_id, g_app.user_id);
                         ui_frame(&p, dt);
-                        p.mouse_pressed = false;
-                        ui_frame(&p, dt);   /* the press reaches the callback now */
-                        p.mouse_down = false;
-                        ui_frame(&p, dt);
-                        if (!Clay_GetElementData(Clay_GetElementIdWithIndex(
-                                CLAY_STRING("CtxItem"), ACT_PC_COPY_ID)).found) {
-                            fprintf(stderr, "ui: the profile menu did not open\n");
+                        if (Clay_GetElementData(Clay_GetElementIdWithIndex(
+                                CLAY_STRING("CtxItem"), ACT_PC_FRIEND)).found ||
+                            Clay_GetElementData(Clay_GetElementIdWithIndex(
+                                CLAY_STRING("CtxItem"), ACT_PC_BLOCK)).found) {
+                            fprintf(stderr, "ui: your own card offers friend/block\n");
                             ok = false;
                         }
+
+                        str_cpy(g_pc_user_id, sizeof g_pc_user_id, "4242");
+                        state_set_relationship("4242", 1);
+                        ui_frame(&p, dt);
+                        if (Clay_GetElementData(Clay_GetElementIdWithIndex(
+                                CLAY_STRING("CtxItem"), ACT_PC_FRIEND)).found) {
+                            fprintf(stderr, "ui: a friend's card still offers a request\n");
+                            ok = false;
+                        }
+                        state_set_relationship("4242", 4);
+                        memcpy(g_app.user_id, saved_self, sizeof g_app.user_id);
+                        memcpy(g_pc_user_id, saved_id, sizeof g_pc_user_id);
+                        memcpy(g_pc_name, saved_name, sizeof g_pc_name);
                     }
                     p.key_pressed[PK_ESCAPE] = true;
                     ui_frame(&p, dt);
@@ -4720,6 +5084,77 @@ bool ui_selftest(void) {
         attach_clear();
         remove(a);
         remove(b);
+    }
+
+    /* 6a-3. Ctrl+V with a *link* on the clipboard types it into the composer.
+     * A link is not a file path, so the attachment attempt has to pass it on
+     * rather than swallow it - this is the "cannot paste a link" report. */
+    {
+        const char *link = "https://example.com/watch?v=abc123";
+        attach_clear();
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        tf_set_caret(&g_tf_composer, 0, false);
+        setenv("CLAYCORD_CLIPBOARD_TEXT", link, 1);
+        g_focus = F_COMPOSER;
+        p.ctrl = true;
+        p.key_pressed['v'] = true;
+        ui_frame(&p, dt);
+        p.key_pressed['v'] = false;
+        p.ctrl = false;
+        ui_frame(&p, dt);
+        unsetenv("CLAYCORD_CLIPBOARD_TEXT");
+        if (strstr(g_composer, "example.com/watch") == NULL) {
+            fprintf(stderr, "ui: Ctrl+V did not paste the link into the composer "
+                            "(box is \"%s\")\n", g_composer);
+            ok = false;
+        }
+        if (g_attach_count != 0) {
+            fprintf(stderr, "ui: the link paste turned into an attachment\n");
+            ok = false;
+        }
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        attach_clear();
+    }
+
+    /* 6a-4. A send puts a greyed-out row in the list before the server has
+     * answered, and the row is a real message in the model (so the menu, the
+     * scroll and the unread marker all treat it as one). */
+    {
+        char cid[32] = "";
+        state_selected_channel_id(cid, sizeof cid);
+        char pid[32] = "";
+        if (!cid[0]) {
+            fprintf(stderr, "ui: no channel to put a pending message in\n");
+            ok = false;
+        } else if (!state_add_pending_message(cid, "hello from the self-test",
+                                              NULL, pid, sizeof pid) ||
+                   !pid[0]) {
+            fprintf(stderr, "ui: the pending message was not added\n");
+            ok = false;
+        } else {
+            ui_frame(&p, dt);
+            char text[CONTENT_MAX] = "", author[USERNAME_MAX] = "";
+            bool self = false;
+            if (!state_message_menu_info(cid, pid, text, sizeof text, author,
+                                         sizeof author, &self) ||
+                strcmp(text, "hello from the self-test") != 0 || !self) {
+                fprintf(stderr, "ui: the pending row is not in the model\n");
+                ok = false;
+            }
+            if (!Clay_GetElementData(Clay_GetElementIdWithIndex(
+                    CLAY_STRING("MsgRow"), (uint32_t)(g_msg_count - 1))).found) {
+                fprintf(stderr, "ui: the pending row was not drawn\n");
+                ok = false;
+            }
+            state_remove_message(cid, pid);
+            ui_frame(&p, dt);
+            if (state_message_menu_info(cid, pid, text, sizeof text, NULL, 0, NULL)) {
+                fprintf(stderr, "ui: the pending row outlived its send\n");
+                ok = false;
+            }
+        }
     }
 
     /* 6b. The newest message must not be clipped at the bottom: with the list
@@ -4821,8 +5256,8 @@ bool ui_selftest(void) {
 
     if (ok)
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
-               "settings, reply, attach, preview, drop hint, context menu, "
-               "profile card, idle, reveal)\n");
+               "settings, reply, attach, preview, drop hint, link paste, "
+               "pending send, context menu, profile card, idle, reveal)\n");
     return ok;
 }
 

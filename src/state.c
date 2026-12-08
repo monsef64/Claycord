@@ -77,6 +77,77 @@ static bool name_has_image_ext(const char *name) {
            !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".gif");
 }
 
+/* ---- relationships ------------------------------------------------------- */
+
+static int find_id(const char ids[][32], int count, const char *id) {
+    for (int i = 0; i < count; i++)
+        if (strcmp(ids[i], id) == 0) return i;
+    return -1;
+}
+
+void state_set_relationship(const char *user_id, int type) {
+    if (!user_id || !user_id[0]) return;
+    state_lock();
+    int f = find_id((const char (*)[32])g_app.friends, g_app.friend_count, user_id);
+    int b = find_id((const char (*)[32])g_app.blocked, g_app.blocked_count, user_id);
+    /* One list at a time: blocking drops the friendship and vice versa. */
+    if (type == 1) {
+        if (b >= 0) {
+            memmove(g_app.blocked[b], g_app.blocked[b + 1],
+                    (size_t)(g_app.blocked_count - b - 1) * sizeof g_app.blocked[0]);
+            g_app.blocked_count--;
+        }
+        if (f < 0 && g_app.friend_count < RELATION_MAX) {
+            snprintf(g_app.friends[g_app.friend_count], 32, "%s", user_id);
+            g_app.friend_count++;
+        }
+    } else if (type == 2) {
+        if (f >= 0) {
+            memmove(g_app.friends[f], g_app.friends[f + 1],
+                    (size_t)(g_app.friend_count - f - 1) * sizeof g_app.friends[0]);
+            g_app.friend_count--;
+        }
+        if (b < 0 && g_app.blocked_count < RELATION_MAX) {
+            snprintf(g_app.blocked[g_app.blocked_count], 32, "%s", user_id);
+            g_app.blocked_count++;
+        }
+    } else {
+        /* A pending request or a removal: neither is a friendship any more. */
+        if (f >= 0) {
+            memmove(g_app.friends[f], g_app.friends[f + 1],
+                    (size_t)(g_app.friend_count - f - 1) * sizeof g_app.friends[0]);
+            g_app.friend_count--;
+        }
+    }
+    g_version++;
+    state_unlock();
+}
+
+void state_clear_relationships(void) {
+    state_lock();
+    g_app.friend_count = 0;
+    g_app.blocked_count = 0;
+    state_unlock();
+}
+
+bool state_is_friend(const char *user_id) {
+    if (!user_id || !user_id[0]) return false;
+    state_lock();
+    bool yes = find_id((const char (*)[32])g_app.friends, g_app.friend_count,
+                       user_id) >= 0;
+    state_unlock();
+    return yes;
+}
+
+bool state_is_blocked(const char *user_id) {
+    if (!user_id || !user_id[0]) return false;
+    state_lock();
+    bool yes = find_id((const char (*)[32])g_app.blocked, g_app.blocked_count,
+                       user_id) >= 0;
+    state_unlock();
+    return yes;
+}
+
 bool attachment_is_image(const Attachment *a) {
     if (!a) return false;
     if (a->content_type[0]) {
@@ -321,6 +392,37 @@ void state_set_channel_last_message(const char *channel_id, const char *message_
     state_unlock();
 }
 
+bool state_add_pending_message(const char *channel_id, const char *text,
+                               const char *reply_to_author, char *out_id,
+                               size_t out_sz) {
+    if (!channel_id || !channel_id[0] || !text || !text[0]) return false;
+    state_lock();
+    Guild *g = NULL;
+    Channel *c = find_channel_and_guild_locked(channel_id, &g);
+    if (!c) { state_unlock(); return false; }
+
+    static unsigned long n_pending;
+    Message m;
+    memset(&m, 0, sizeof m);
+    snprintf(m.id, sizeof m.id, "pending-%lu", ++n_pending);
+    str_cpy(m.content, sizeof m.content, text);
+    str_cpy(m.author_id, sizeof m.author_id, g_app.user_id);
+    str_cpy(m.author_name, sizeof m.author_name,
+            g_app.user_name[0] ? g_app.user_name : "you");
+    m.is_self = true;
+    m.pending = true;
+    if (reply_to_author && reply_to_author[0]) {
+        m.has_reply = true;
+        str_cpy(m.reply_author, sizeof m.reply_author, reply_to_author);
+    }
+    message_insert_locked(&c->messages, &m);
+    if (out_id && out_sz) str_cpy(out_id, out_sz, m.id);
+    g_app.auto_scroll = true;
+    g_version++;
+    state_unlock();
+    return true;
+}
+
 void state_add_message(const char *channel_id, const Message *m) {
     if (!channel_id || !channel_id[0] || !m) return;
     state_lock();
@@ -442,6 +544,20 @@ bool state_message_menu_info(const char *channel_id, const char *message_id,
 
 /* Drop a message from the model: Discord confirmed the deletion, or the
  * MESSAGE_DELETE event says someone else's message is gone. */
+void state_trim_messages(const char *channel_id, size_t keep) {
+    if (!channel_id || !channel_id[0] || keep == 0) return;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c && c->messages.count > keep) {
+        size_t drop = c->messages.count - keep;
+        memmove(&c->messages.items[0], &c->messages.items[drop],
+                (c->messages.count - drop) * sizeof(Message));
+        c->messages.count -= drop;
+        g_version++;
+    }
+    state_unlock();
+}
+
 void state_remove_message(const char *channel_id, const char *message_id) {
     if (!channel_id || !message_id || !message_id[0]) return;
     state_lock();
@@ -712,6 +828,8 @@ void state_clear(void) {
     g_app.gateway_ready = false;
     g_app.needs_mfa = false;
     g_app.mfa_ticket[0] = '\0';
+    g_app.friend_count = 0;
+    g_app.blocked_count = 0;
     state_unlock();
 }
 

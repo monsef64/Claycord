@@ -15,6 +15,7 @@
  * falls back to XLookupString.
  */
 #include "platform.h"
+#include "pngwrite.h"
 #include "pixfmt.h"
 
 #include <X11/Xatom.h>
@@ -61,6 +62,10 @@ typedef struct {
 
     bool have_selection;
     char selection[8192];
+    /* A picture put on the clipboard ("Copy Image"): PNG bytes we own and
+     * answer image/png requests with. */
+    unsigned char *selection_png;
+    size_t selection_png_len;
 
     /* Drag and drop (XDND): the source window of the drag in progress and the
      * files it handed over, waiting for the UI to pick them up. */
@@ -465,21 +470,56 @@ static bool save_clipboard_image(const unsigned char *data, size_t len,
     return true;
 }
 
+/* What a clipboard owner is willing to hand over. Asking only for UTF8_STRING
+ * (the old behaviour) meant a browser that offered text/plain, or a "copy link
+ * address" that offered nothing but text/uri-list, pasted nothing at all -
+ * which is how a link ended up "not pasting". */
 static bool clipboard_get(Platform *p, char *out, size_t out_sz) {
     X11 *x = p->impl;
     if (!x || !out || out_sz == 0) return false;
     out[0] = '\0';
 
     Atom clip = intern(x->dpy, "CLIPBOARD");
-    Atom utf8 = intern(x->dpy, "UTF8_STRING");
     Atom prop = intern(x->dpy, "CLAYCORD_CLIPBOARD");
+    Atom targets = intern(x->dpy, "TARGETS");
+    Atom prop_t = intern(x->dpy, "CLAYCORD_CLIPBOARD_TARGETS");
 
-    XConvertSelection(x->dpy, clip, utf8, prop, x->win, CurrentTime);
+    /* Which text flavours are on offer? */
+    Atom *have = NULL;
+    int nt = 0;
+    XConvertSelection(x->dpy, clip, targets, prop_t, x->win, CurrentTime);
     XFlush(x->dpy);
-    if (!selection_wait(x, prop)) return false;
-    bool ok = read_selection(x, prop, out, out_sz);
-    XDeleteProperty(x->dpy, x->win, prop);
-    return ok;
+    if (selection_wait(x, prop_t)) {
+        have = selection_atoms(x, prop_t, &nt);
+        XDeleteProperty(x->dpy, x->win, prop_t);
+    }
+
+    static const char *wanted[] = {"UTF8_STRING", "text/plain;charset=utf-8",
+                                   "text/plain", "STRING", "text/uri-list"};
+    for (size_t i = 0; i < sizeof wanted / sizeof wanted[0]; i++) {
+        Atom target = intern(x->dpy, wanted[i]);
+        /* Without a TARGETS answer, try them in order anyway. */
+        if (have && nt > 0 && !atom_has(have, nt, target)) continue;
+        XConvertSelection(x->dpy, clip, target, prop, x->win, CurrentTime);
+        XFlush(x->dpy);
+        if (!selection_wait(x, prop)) {
+            XDeleteProperty(x->dpy, x->win, prop);
+            continue;
+        }
+        bool ok = read_selection(x, prop, out, out_sz);
+        XDeleteProperty(x->dpy, x->win, prop);
+        if (!ok) continue;
+        /* text/uri-list is one URI per line, and a "copy link" may still carry
+         * a file:// URI: hand back the first line, scheme and all, as text. */
+        if (strcmp(wanted[i], "text/uri-list") == 0) {
+            char *nl = strpbrk(out, "\r\n");
+            if (nl) *nl = '\0';
+        }
+        if (have) free(have);
+        return out[0] != '\0';
+    }
+    if (have) free(have);
+    return false;
 }
 
 int platform_clipboard_get_files(Platform *p, char (*out)[512], int max) {
@@ -551,6 +591,9 @@ static bool clipboard_set(Platform *p, const char *text, size_t len) {
     memcpy(x->selection, text, len);
     x->selection[len] = '\0';
     x->have_selection = true;
+    free(x->selection_png);
+    x->selection_png = NULL;
+    x->selection_png_len = 0;
 
     XSetSelectionOwner(x->dpy, intern(x->dpy, "CLIPBOARD"), x->win, CurrentTime);
     return XGetSelectionOwner(x->dpy, intern(x->dpy, "CLIPBOARD")) == x->win;
@@ -568,7 +611,21 @@ static void serve_selection(X11 *x, XSelectionRequestEvent *req) {
 
     if (x->have_selection && req->target != (Atom)None) {
         Atom utf8 = intern(x->dpy, "UTF8_STRING");
-        if (req->target == utf8 || req->target == XA_STRING) {
+        Atom png = intern(x->dpy, "image/png");
+        Atom targets = intern(x->dpy, "TARGETS");
+        if (req->target == png && x->selection_png && x->selection_png_len) {
+            XChangeProperty(x->dpy, req->requestor, req->property, png, 8,
+                            PropModeReplace, x->selection_png,
+                            (int)x->selection_png_len);
+        } else if (req->target == targets) {
+            Atom offered[3];
+            int n = 0;
+            offered[n++] = utf8;
+            offered[n++] = XA_STRING;
+            if (x->selection_png && x->selection_png_len) offered[n++] = png;
+            XChangeProperty(x->dpy, req->requestor, req->property, XA_ATOM, 32,
+                            PropModeReplace, (const unsigned char *)offered, n);
+        } else if (req->target == utf8 || req->target == XA_STRING) {
             XChangeProperty(x->dpy, req->requestor, req->property, req->target, 8,
                             PropModeReplace, (const unsigned char *)x->selection,
                             (int)strlen(x->selection));
@@ -1224,4 +1281,24 @@ bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
 
 bool platform_clipboard_set(Platform *p, const char *text, size_t len) {
     return clipboard_set(p, text, len);
+}
+
+bool platform_clipboard_set_image(Platform *p, const unsigned char *rgba,
+                                  int w, int h) {
+    X11 *x = p->impl;
+    if (!x || !rgba || w <= 0 || h <= 0) return false;
+
+    size_t len = 0;
+    unsigned char *png = png_encode_rgba(rgba, w, h, &len);
+    if (!png) return false;
+
+    free(x->selection_png);
+    x->selection_png = png;
+    x->selection_png_len = len;
+    /* The text half stays usable: a program that only understands text gets
+     * the picture's size instead of the previous copy. */
+    snprintf(x->selection, sizeof x->selection, "image %dx%d", w, h);
+    x->have_selection = true;
+    XSetSelectionOwner(x->dpy, intern(x->dpy, "CLIPBOARD"), x->win, CurrentTime);
+    return XGetSelectionOwner(x->dpy, intern(x->dpy, "CLIPBOARD")) == x->win;
 }

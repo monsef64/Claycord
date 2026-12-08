@@ -27,8 +27,8 @@ presented through **OpenGL** when the X server offers GLX.
   fields, footer, thumbnail, picture and the embed's accent colour.
 - **Sending**: one text box at the bottom of the conversation - `Enter` posts to
   whatever is open, a server channel or a direct message. The message appears
-  the moment Discord answers, and a rejected send says why instead of losing
-  the text.
+  the moment it is queued (greyed, with *sending...* until Discord answers), and
+  a rejected send says why instead of losing the text. Links paste as text.
 - **History on demand**: 50 messages arrive with the channel; scrolling to the
   top asks for the page before it, and the line you were reading stays put.
 - **The server list from the last run**: guilds and channels are written to
@@ -36,9 +36,12 @@ presented through **OpenGL** when the X server offers GLX.
   token is accepted, so the rail and sidebar are never empty while the gateway
   connects; the fresh REST answer then corrects them in place.
 - **A menu on every message**: right-click for Reply, Add Reaction, Copy Text
-  and Copy Message Link - Delete Message joins them on messages you wrote.
-- **Profile cards**: click a message's avatar for a card with the name, the id
-  and a three-dot menu that copies the id, sends a friend request or blocks.
+  and Copy Message Link - Delete Message joins them on messages you wrote - and
+  a picture gets Open Full Size / Copy Image Link / Copy Image instead.
+- **Profile cards**: click a message's avatar for a modal card with the name,
+  the id and the actions that make sense for that person - Copy ID, Send Friend
+  Request, Block - animated in, and never offering a request to someone who is
+  already a friend or a block to yourself.
 - **Attachments**: drag a file onto the window, pick one from the `+` menu, or
   paste with Ctrl+V - files copied in a file manager and pictures copied from a
   screenshot tool both land in the attachment strip; files upload with the
@@ -427,6 +430,14 @@ user avatars on messages and in the user panel. Anything without an icon keeps
 the coloured initial it always had, so nothing is ever an empty hole. The cache
 holds up to 192 pictures and evicts the least recently used one.
 
+A picture *inside a message* is asked for with `image_request_scaled(url, 720)`:
+the worker downloads it, decodes it and keeps only a box-filtered copy at most
+720 px wide - about 0.8 MB for a 4000 px screenshot instead of 64 - and the full
+resolution is decoded only when the picture is opened full size. Telegram-sized
+channels of big PNGs are the case this is for: the transcript stays crisp, the
+RAM does not. The cache key is the URL plus `#w720`, so the preview and the
+inline copy never fight over one slot.
+
 An animated GIF keeps every frame and its delay. `image_frame_at()` picks the
 frame that belongs to the current wall-clock time, so the picture loops, and
 `image_animation_active()`/the UI's on-screen check keep the frame loop drawing
@@ -436,10 +447,10 @@ frame 0 and cost nothing extra.
 The user panel is pinned to the bottom of the sidebar, outside the scroll
 container, so it stays put while the channel list scrolls under it.
 
-The guild rail scrolls too. Direct messages stay pinned at the top (they are the
-one entry that must always be reachable, exactly as in the real client), a hair
-line separates them, and the servers below scroll under their own container
-(`GuildScroll`) - so a hundred servers is a wheel turn, not a lost list. Clicks
+The guild rail scrolls too - and the DMs button scrolls *with* the servers: one
+`GuildScroll` holds the direct-messages tile, a hair line and every server, so
+there is no pinned half with its own rules and no tile that stays behind while
+the list under it moves. Clicks
 are matched against the tile boxes Clay laid out, which already carry the scroll
 offset, instead of arithmetic on the pointer's y; and when the selection changes
 (Alt+Left/Right, a saved session) the rail scrolls just enough to show the tile
@@ -467,17 +478,22 @@ it says "This is the beginning of your direct messages with ...", which is also
 how you know the pane loaded.
 
 The box is cleared when the message is handed to the network thread, and the
-reply body comes back from `POST /channels/{id}/messages` and is added to the
-list straight away; the gateway echoes the same message a moment later and the
-duplicate is dropped by id, so nothing shows twice. If the POST fails the text
+row is already in the list while the POST is in flight: the text is greyed and
+the timestamp reads *sending...*, so a slow connection no longer looks like a
+message that vanished. The server's answer replaces that row - the body comes
+back from `POST /channels/{id}/messages` and is added straight away, and the
+gateway echoes the same message a moment later; the duplicate is dropped by id,
+so nothing shows twice. A rejection removes the greyed row and puts the text
+back, so the optimistic row can never be the only copy of what you wrote. If the POST fails the text
 is put back in the box, the caret goes to the end, and the reason appears above
 it ("Message not sent: Missing Access", for example) - a send that reached
 nobody must not look like a send, and must not eat what was typed either.
 
 History is fetched lazily. Opening a channel asks for the newest 50
-(`?limit=50`); when the list is scrolled to the top, `history_step()` in
-`ui.c` asks the network thread for the page before the oldest message it has
-(`?before=<id>`). Discord answers newest-first and the client inserts the page
+(`?limit=50`); `history_step()` in `ui.c` asks for the page before the oldest
+message it has (`?before=<id>`) as soon as the top comes within about a screen
+of the viewport - earlier than the old "only at the very top" trigger, which is
+what made scrolling back feel like bumping into the end of the list. Discord answers newest-first and the client inserts the page
 in front, sorted by timestamp, so a slow page cannot land out of order.
 
 The page arriving must not throw the reader back to the top of the channel: the
@@ -485,7 +501,11 @@ height the list grew by is measured from the scroll container's content
 dimensions, and the offset is shifted down by exactly that much before the next
 frame is drawn (`scroll_shift()`), which is why the line you were reading stays
 under the pointer. A short page (fewer than 50) means the beginning of the
-channel; from then on no more requests are made. Rows are only built for what
+channel; from then on no more requests are made. At the other end, a session
+that runs for hours does not keep every message it ever saw: while the list sits
+at the bottom, `state_trim_messages()` drops the oldest rows once there are more
+than 400, so the model has a ceiling - and scrolling back re-fetches the page,
+because the cursor is simply the oldest message still held. Rows are only built for what
 is visible, so measuring the content - rather than the position of a particular
 row - is what makes this work with the message list virtualisation.
 
@@ -535,18 +555,28 @@ hang over an edge, so it is never half off-screen; Escape or a click anywhere
 else closes it. Its first line names the author, so a right click in a busy
 channel is never ambiguous about the row it belongs to.
 
-A click on a message's avatar opens that user's **profile card** at the pointer:
-avatar, display name, `id: ...` and a three-dot button whose menu holds **Copy
-ID**, **Send Friend Request** and **Block** (red, because this client cannot
-undo it). Copy ID puts the snowflake on the clipboard; the other two call
-`POST /users/@me/relationships` and `PUT /users/@me/relationships/{id}` with
-`{"type":2}` and report what Discord answered. The card reserves the height of
-its menu when it opens, so the last row is never cut off by the bottom edge.
+Right-clicking a **picture** opens the picture's own menu instead: **Open Full
+Size**, **Copy Image Link** and **Copy Image**. The last one encodes the pixels
+the cache already holds as a PNG (`src/pngwrite.c`, a stored-deflate writer, so
+no zlib dependency) and puts them on the clipboard as `image/png`, which is what
+lets a screenshot be pasted into an editor.
 
-Both are ordinary Clay elements in the same frame as the rest of the window - no
-second pass, no toolkit popup - which is why the picture and Markdown passes
-skip whatever falls under an open one (`overlay_covers()`); otherwise the
-message that was right-clicked would be painted on top of its own menu.
+A click on a message's avatar opens that user's **profile card**, and it is a
+modal: a dimmed backdrop, a centred panel that fades and slides in over 160 ms
+(`g_pc_anim`), Escape, **Close** or a click outside to go away. The rows are
+part of the panel rather than a menu behind three dots - **Copy ID**, **Send
+Friend Request**, **Block** (red, because this client cannot undo it) - and they
+depend on who the card is about: your own card offers only Copy ID, and a friend
+has no request left to send (the friend list comes from READY's
+`relationships`). Copy ID puts the snowflake on the clipboard; the other two
+call `POST /users/@me/relationships` and `PUT /users/@me/relationships/{id}` with
+`{"type":2}` and report what Discord answered.
+
+Everything here is an ordinary Clay element in the same frame as the rest of the
+window - no second pass, no toolkit popup - which means the passes that run
+*after* Clay (pictures, Markdown, text fields) must skip whatever falls under an
+open menu, card or scrim (`overlay_covers()`); otherwise the message that was
+right-clicked, or the composer's own placeholder, is painted on top of the menu.
 
 
 ## Markdown, pictures and embeds
@@ -604,9 +634,20 @@ Three ways in, one list out:
   - otherwise `UTF8_STRING` - ordinary text, where a path or a `file://` URI
     still becomes an attachment instead of being typed into the message.
 
+  A link is text and stays text. The text target is looked up through `TARGETS`
+  and tried in order - `UTF8_STRING`, `text/plain;charset=utf-8`, `text/plain`,
+  `STRING`, and finally `text/uri-list` (first line only) - because a browser
+  offering only one of those used to paste nothing at all, which is why links
+  "could not be pasted".
+
   Asking `TARGETS` first is what keeps a paste instant: a clipboard whose owner
   has exited cannot answer, and probing the types blindly would stall on each
   one's timeout.
+
+A long file name is shortened in the chip (`holiday-photo-of-the-h...`) and the
+extension moves into a small badge of its own, so a `.png` and a `.zip` are told
+apart at a glance and one long name cannot push the rest of the strip off the
+row. Message attachments use the same split.
 
 Files show as chips above the input with their own remove button. While a drag
 hovers the window it marks the window with a "drop to attach" frame and a
@@ -625,9 +666,12 @@ attaches files at startup, `CLAYCORD_UI_PREVIEW=1` opens the preview,
 `CLAYCORD_UI_EMOJI=1` opens the picker and `CLAYCORD_UI_PASTE=a:b` /
 `CLAYCORD_UI_DROP=a:b` pretend the clipboard and a drag brought files, which is
 how the screenshots and the self-test cover all of it without a desktop.
-`CLAYCORD_UI_CTX=1` right-clicks the newest row (adding `=2` then clicks Add
-Reaction, to show the emoji row) and `CLAYCORD_UI_CARD=1` opens the newest
-author's profile card (`=2` also presses its three dots).
+`CLAYCORD_UI_CTX=1` right-clicks the newest row (`=2` then clicks Add Reaction to
+show the emoji row, `=3` right-clicks an attached picture instead),
+`CLAYCORD_UI_CARD=1` opens the newest author's profile card and
+`CLAYCORD_UI_PENDING=1` puts a not-yet-sent message at the end of the list.
+`CLAYCORD_CLIPBOARD_TEXT` seeds the headless clipboard, which is how the
+link-paste path is covered.
 
 Send posts
 them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,

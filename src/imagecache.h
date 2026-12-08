@@ -35,6 +35,11 @@ void image_shutdown(void);
  */
 ImageId image_request(const char *url);
 
+/* Same, but the decoded picture is shrunk to at most `max_w` pixels wide (box
+ * filter) and only that copy is kept - an inline attachment does not need the
+ * full resolution, and the preview can ask for the full one separately. */
+ImageId image_request_scaled(const char *url, int max_w);
+
 /* Pixels of a ready image: RGBA8, w*h*4 bytes, top row first. NULL if the id
  * is not ready (or is not an id this cache handed out). */
 const unsigned char *image_pixels(ImageId id, int *w, int *h);

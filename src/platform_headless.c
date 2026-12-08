@@ -7,11 +7,13 @@
  * what makes the screenshots in CI meaningful.
  */
 #include "platform.h"
+#include "pngwrite.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>   /* getpid, for the copied-image temp name */
 
 typedef struct {
     int unused;
@@ -112,15 +114,48 @@ bool platform_drop_active(Platform *p) {
     return getenv("CLAYCORD_UI_DROP") != NULL;
 }
 
+/* The clipboard is a string in memory, seeded by CLAYCORD_CLIPBOARD_TEXT so a
+ * screenshot or a self-test can paste a link without a desktop. The variable is
+ * re-read on every call, so a test can change it between frames. */
+static char hclip_text[4096];
+
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
     (void)p;
-    if (out && out_sz) out[0] = '\0';
-    return false;
+    if (!out || out_sz == 0) return false;
+    const char *env = getenv("CLAYCORD_CLIPBOARD_TEXT");
+    if (env) snprintf(hclip_text, sizeof hclip_text, "%s", env);
+    if (!hclip_text[0]) {
+        out[0] = '\0';
+        return false;
+    }
+    snprintf(out, out_sz, "%s", hclip_text);
+    return true;
+}
+
+/* Remember the last picture "copied", as a file path - enough for a self-test
+ * to prove the menu row reached the platform. */
+static char hclip_image_path[512];
+
+const char *platform_clipboard_image_path(void) { return hclip_image_path; }
+
+bool platform_clipboard_set_image(Platform *p, const unsigned char *rgba,
+                                  int w, int h) {
+    (void)p;
+    if (!rgba || w <= 0 || h <= 0) return false;
+    snprintf(hclip_image_path, sizeof hclip_image_path,
+             "/tmp/claycord-copied-image-%d.png", (int)getpid());
+    return png_write_rgba(hclip_image_path, rgba, w, h);
 }
 
 bool platform_clipboard_set(Platform *p, const char *text, size_t len) {
-    (void)p; (void)text; (void)len;
-    return false;
+    (void)p;
+    if (!text) return false;
+    size_t n = len < sizeof hclip_text - 1 ? len : sizeof hclip_text - 1;
+    memcpy(hclip_text, text, n);
+    hclip_text[n] = '\0';
+    /* A copy with no environment behind it still reads back. */
+    setenv("CLAYCORD_CLIPBOARD_TEXT", hclip_text, 1);
+    return true;
 }
 
 int platform_clipboard_get_files(Platform *p, char (*out)[512], int max) {

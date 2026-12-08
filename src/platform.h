@@ -105,6 +105,11 @@ bool platform_drop_active(Platform *p);
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz);
 bool platform_clipboard_set(Platform *p, const char *text, size_t len);
 
+/* Put a picture on the clipboard (RGBA8, `w` x `h`). Offered to other programs
+ * as image/png; returns false when the platform has no way to do it. */
+bool platform_clipboard_set_image(Platform *p, const unsigned char *rgba,
+                                  int w, int h);
+
 /* Files or pictures on the clipboard. A file manager publishes its selection
  * as text/uri-list; screenshots and "Copy image" publish PNG/JPEG/GIF data.
  * Up to `max` local paths are written into `out` and the count is returned.
