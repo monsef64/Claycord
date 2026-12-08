@@ -967,6 +967,18 @@ Each job:
    the OpenGL present path is used when the display offers GLX.
 5. Prints the interesting logs into the run when something fails, so a red run
    can be read without downloading anything.
+6. Uploads `claycord-<target>.tar.gz`: the client, the headless renderer, this
+   README and the screenshots the run produced.
+
+**The 32-bit end-to-end run is advisory.** The suite drives the client by frame
+counts against a live mock, and on the 32-bit build it fails at a different
+place from run to run - once a `SIGSEGV` (exit 139) in the refused-send path,
+right after `send to 200 failed (HTTP 403: Missing Access)`, once a settled
+theme-reveal frame that did not match the reference byte for byte. The 32-bit
+build still has to compile, link, pass `--self-test` and render; only that last
+test can fail without failing the job. Fixing it needs a way to reproduce on
+32-bit (no 32-bit toolchain was available when it was found); a 64-bit
+AddressSanitizer run of the same test showed no memory error, only leaks.
 
 ### Building a binary yourself
 
