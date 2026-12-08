@@ -21,6 +21,9 @@ fi
 TMP=$(mktemp -d)
 MOCK_LOG="$TMP/mock.log"
 SESSION_LOG="$TMP/session.log"
+# The log of the run in flight: `fail` prints this one, not the first session's,
+# so a failing step shows the output of the client that actually failed.
+LAST_LOG="$SESSION_LOG"
 
 if [ ! -x "$BIN" ]; then
     echo "e2e: $BIN not built (run 'make headless' first)" >&2
@@ -45,10 +48,20 @@ while [ $i -lt 100 ]; do
     sleep 0.1
 done
 
+# Byte comparison that says what it found when the answer is no: how big the
+# two files are and where they first differ, which tells a blinking caret (a few
+# bytes) from a wrong palette (the whole file).
+same() {
+    cmp -s "$1" "$2" && return 0
+    echo "e2e: $1 and $2 differ - $(wc -c <"$1") vs $(wc -c <"$2") bytes; $(cmp "$1" "$2" 2>&1 | head -1)" >&2
+    return 1
+}
+
 fail() {
-    echo "e2e: FAILED: $*" >&2
-    echo "---- client ----" >&2
-    cat "$SESSION_LOG" >&2 2>/dev/null || true
+    st=$?
+    echo "e2e: FAILED: $* (last command exited $st)" >&2
+    echo "---- client ($LAST_LOG) ----" >&2
+    cat "$LAST_LOG" >&2 2>/dev/null || true
     echo "---- mock ----" >&2
     cat "$MOCK_LOG" >&2
     exit 1
@@ -132,6 +145,7 @@ mode=$(stat -c '%a' "$STORE" 2>/dev/null || echo "")
 [ "$mode" = "600" ] || fail "the saved-login store is not private (mode $mode)"
 grep -q "image: loaded\|channel maxima" "$SESSION_LOG" || true
 
+LAST_LOG="$TMP/send.log"
 # 2c. Sending: the client posts to the channel that is open, and shows its own
 # message straight away (the REST answer is added to the model instead of being
 # dropped, so the sender does not wait for the gateway echo).
@@ -147,6 +161,7 @@ printf '%s\n' "$sent_log" | grep -q "content=hello from claycord" ||
 grep -q "claycord: sent message" "$TMP/send.log" ||
     fail "the client did not add its own message to the view"
 
+LAST_LOG="$TMP/send-dm.log"
 # 2c-2. The same box in a direct message: no server, same path.
 mark=$(wc -l < "$MOCK_LOG")
 CLAYCORD_UI_SEND="hi from a dm" CLAYCORD_UI_SEND_DM=1 "$BIN" \
@@ -158,6 +173,7 @@ printf '%s\n' "$dm_posted" | grep -q "mock: POST message channel=900" ||
 grep -q "claycord: sent message" "$TMP/send-dm.log" ||
     fail "the DM message was not added to the view"
 
+LAST_LOG="$TMP/send-fail.log"
 # 2c-3. A refused send: the reason is shown, the text is not lost.
 CLAYCORD_UI_GUILD=0 CLAYCORD_UI_SEND="please fail" "$BIN" \
     --token mocktoken123 --frames 150 --fps 60 --screenshot "$TMP/send-fail.png" \
@@ -169,6 +185,7 @@ grep -q "put the\|unsent text back" "$TMP/send-fail.log" ||
 grep -q 'the window says "Message not sent: Missing Access"' "$TMP/send-fail.log" ||
     fail "the window never showed why the message was not sent"
 
+LAST_LOG="$TMP/history.log"
 # 2d. Scrolling up walks back through the channel: a page per request, older
 # messages inserted in front, and the reading position kept where it was.
 mark=$(wc -l < "$MOCK_LOG")
@@ -188,6 +205,7 @@ grep -q "(beginning of channel)" "$TMP/history.log" ||
 grep -q "claycord: history: kept the view" "$TMP/history.log" ||
     fail "older messages arrived without pinning the reading position"
 
+LAST_LOG="$TMP/light.log"
 # 3. The light palette and the appearance sheet: both are pure UI, but a
 # broken one renders as an empty window, so check the colour count.
 CLAYCORD_THEME=light CLAYCORD_UI_SETTINGS=1 "$BIN" --token mocktoken123 \
@@ -217,7 +235,7 @@ CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 60 \
 CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 \
     --screenshot "$TMP/fade_ref.png" >>"$TMP/fade.log" 2>&1 || fail "light run failed"
 grep -q "theme -> light (light)" "$TMP/fade.log" || fail "the theme switch never happened"
-cmp -s "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
+same "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
     fail "the finished reveal is not the light palette"
 if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"

@@ -351,6 +351,27 @@ jobs:
           fi
           grep -q "e2e: ok" e2e.log
 
+      # Only when the test has already failed, and only for the 32-bit build:
+      # its runs die with a bare 139 now and then, and a signal number is not a
+      # diagnosis. Re-running the same test with the client wrapped in gdb puts
+      # a backtrace in the log, which the annotations below carry.
+      - name: Backtrace the end-to-end failure under gdb
+        if: failure() && matrix.bits == '32'
+        run: |
+          set -u
+          sudo apt-get install -y --no-install-recommends gdb || true
+          command -v gdb >/dev/null || { echo "::warning::no gdb"; exit 0; }
+          cat > /tmp/gdb-client <<'EOF'
+          #!/bin/sh
+          exec gdb -batch -ex run -ex "bt 25" -ex "info registers" \
+              --args "$PWD/build/claycord-headless" "$@"
+          EOF
+          chmod +x /tmp/gdb-client
+          BIN=/tmp/gdb-client sh tests/e2e.sh > gdb-e2e.log 2>&1 || true
+          tail -40 gdb-e2e.log | while IFS= read -r line; do echo "::error title=gdb tail::${line:0:400}"; done
+          grep -nE "Program received|SIGSEGV|^#[0-9]+ " gdb-e2e.log | head -20 \
+            | while IFS= read -r line; do echo "::error title=gdb::${line:0:400}"; done
+
       - name: Windowed render test (Xvfb)
         run: |
           set -uo pipefail
