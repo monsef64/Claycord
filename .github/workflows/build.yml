@@ -82,12 +82,16 @@ jobs:
         run: ./build/claycord-engine --self-test
 
       - name: Build the client
-        run: make -j"$(nproc)"
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
 
       # Runs slint-compiler on ui/*.slint and compares the generated C++ with
       # every property, callback and row field the bridge uses.
       - name: Markup and bridge agree
-        run: make check-ui
+        run: |
+          set -o pipefail
+          make check-ui 2>&1 | tee check-ui.log
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
@@ -123,11 +127,24 @@ jobs:
           tar czf "claycord-linux-x86_64.tar.gz" -C dist claycord
           ls -l claycord-linux-x86_64.tar.gz
 
-      - name: Show logs (only on failure)
+      # A failing step's log is not always reachable from outside, so the
+      # interesting lines are turned into annotations: they show up on the
+      # check run itself (and in `gh api .../check-runs/<id>/annotations`).
+      - name: Surface the failure
         if: failure()
         run: |
-          for f in e2e.log windowed.log; do
-            [ -f "$f" ] && { echo "---- $f"; cat "$f"; }
+          set -u
+          for f in build.log check-ui.log e2e.log windowed.log; do
+            [ -f "$f" ] || continue
+            echo "---- $f"
+            tail -n 40 "$f"
+            grep -nEi "error|undefined reference|cannot find|No rule to make|fatal" "$f" \
+              | tail -n 12 \
+              | while IFS= read -r line; do
+                  msg=$(printf '%s' "$line" | tr -d '\r' | cut -c1-900)
+                  msg=${msg//'%'/'%25'}
+                  echo "::error title=$f::$msg"
+                done
           done
 
       - uses: actions/upload-artifact@v4
