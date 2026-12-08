@@ -455,7 +455,11 @@ static bool save_clipboard_image(const unsigned char *data, size_t len,
         unlink(tmpl);
         return false;
     }
-    snprintf(out, cap, "%s", tmpl);
+    int wr = snprintf(out, cap, "%s", tmpl);
+    if (wr < 0 || (size_t)wr >= cap) {
+        unlink(tmpl);
+        return false;
+    }
     return true;
 }
 

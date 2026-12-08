@@ -266,8 +266,16 @@ static bool attach_add(const char *raw) {
     return true;
 }
 
+/* Pasted pictures are written to a private temp file by the platform. Remove
+ * our copy when the attachment is dropped or sent, so /tmp does not fill with
+ * screenshots nobody kept. */
+static bool attach_is_temp(const char *path) {
+    return path && strstr(path, PLATFORM_PASTE_PREFIX) != NULL;
+}
+
 static void attach_remove(int idx) {
     if (idx < 0 || idx >= g_attach_count) return;
+    if (attach_is_temp(g_attach[idx])) remove(g_attach[idx]);
     for (int i = idx; i + 1 < g_attach_count; i++)
         memcpy(g_attach[i], g_attach[i + 1], ATTACH_PATH_MAX);
     g_attach_count--;
@@ -295,6 +303,8 @@ static void preview_open_remote(const char *url) {
 }
 
 static void attach_clear(void) {
+    for (int i = 0; i < g_attach_count; i++)
+        if (attach_is_temp(g_attach[i])) remove(g_attach[i]);
     g_attach_count = 0;
     preview_close();
 }
@@ -1902,6 +1912,93 @@ static void theme_option(const char *label, const char *mode, int action) {
     }
 }
 
+/* ---- emoji picker -------------------------------------------------------- */
+
+/* One key in the grid: a hit box that records the chosen index. */
+static void emoji_cell(int idx) {
+    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("EmojiCell"), (uint32_t)idx), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(34)),
+                              CLAY_SIZING_FIXED(ui_f(34))},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = slot(T_BG_HOVER),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)(ACT_EMOJI_INSERT + idx));
+        CLAY_TEXT(DSTR(EMOJI_PICKER[idx]), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(20),
+             .textColor = slot(T_TEXT_BRIGHT)}));
+    }
+}
+
+/* The + button opens this above the composer: a grid of emoji, and the file
+ * picker that used to live on the button itself. Floating with
+ * CLAY_ATTACH_TO_ELEMENT_WITH_ID puts it directly over the button and the
+ * pointer is captured, so a click can never leak through to a message. */
+static void build_emoji_picker(void) {
+    if (!g_emoji_open) return;
+
+    float cell = ui_f(34);
+    float gap = ui_f(4);
+    float pad = ui_f(10);
+    float width = pad * 2.0f + cell * 8.0f + gap * 7.0f;
+
+    CLAY(CLAY_ID("EmojiPicker"), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(width), CLAY_SIZING_FIT(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                   .padding = CLAY_PADDING_ALL((uint16_t)pad),
+                   .childGap = (uint16_t)ui_f(6)},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ELEMENT_WITH_ID,
+                     .parentId = CLAY_ID("AttachButton").id,
+                     .zIndex = 24,
+                     .attachPoints = {CLAY_ATTACH_POINT_RIGHT_BOTTOM,
+                                      CLAY_ATTACH_POINT_RIGHT_TOP},
+                     .offset = {0, -ui_f(8)}},
+        .backgroundColor = slot(T_BG_SIDEBAR),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                            CLAY_SIZING_FIXED(ui_f(18))},
+                                 .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                    CLAY_ALIGN_Y_CENTER}}}) {
+            CLAY_TEXT(CLAY_STRING("Emoji"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(12),
+                 .textColor = slot(T_TEXT_MUTED)}));
+        }
+
+        for (int row = 0; row * 8 < EMOJI_PICKER_COUNT; row++) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(0),
+                                                CLAY_SIZING_FIXED(cell)},
+                                     .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                     .childGap = (uint16_t)gap}}) {
+                for (int col = 0; col < 8; col++) {
+                    int idx = row * 8 + col;
+                    if (idx >= EMOJI_PICKER_COUNT) break;
+                    emoji_cell(idx);
+                }
+            }
+        }
+
+        /* The file picker lives here now, under the emoji: one button, two
+         * kinds of thing to add to a message. */
+        CLAY(CLAY_ID("EmojiAttach"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                  CLAY_SIZING_FIXED(ui_f(32))},
+                       .padding = {ui_f(8), ui_f(8), 0, 0},
+                       .childGap = (uint16_t)ui_f(7),
+                       .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                          CLAY_ALIGN_Y_CENTER}},
+            .backgroundColor = slot(T_BG_HOVER),
+            .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+            Clay_OnHover(on_hover, (void *)(intptr_t)ACT_EMOJI_ATTACH);
+            CLAY_TEXT(CLAY_STRING("\xF0\x9F\x93\x8E"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(15),
+                 .textColor = slot(T_TEXT_NORMAL)}));
+            CLAY_TEXT(CLAY_STRING("Attach a file"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(13),
+                 .textColor = slot(T_TEXT_NORMAL)}));
+        }
+    }
+}
+
 /* Full-size view of a picture. The scrim is a floating root, so it swallows
  * clicks meant for the panes; handle_click() decides whether a press landed on
  * the picture (keep it open) or outside it (close it). The overlay is built
@@ -2074,8 +2171,10 @@ static void build_main(void) {
         build_chat();
     }
     /* Floating, so they are painted over the panes regardless of layout
-     * order: the drag hint, the picture preview, the settings sheet. */
+     * order: the drag hint, the emoji picker, the picture preview, the
+     * settings sheet. */
     build_drop_hint();
+    build_emoji_picker();
     build_preview();
     build_settings_sheet();
 }
@@ -2116,11 +2215,26 @@ static void handle_shortcuts(void) {
             }
         }
         if (platform_key_pressed(p, 'v')) {
+            bool handled = false;
+            /* Files and pictures first: a file manager or a screenshot tool
+             * puts a list of paths or image bytes on the clipboard. Only the
+             * composer takes them - a path pasted into the token field is
+             * just text. */
+            if (g_focus == F_COMPOSER) {
+                char files[ATTACH_MAX][ATTACH_PATH_MAX];
+                int n = platform_clipboard_get_files(p, files, ATTACH_MAX);
+                for (int i = 0; i < n; i++) {
+                    if (attach_add(files[i])) handled = true;
+                    else remove(files[i]);   /* our temp copy, not theirs */
+                }
+                if (n > 0) handled = true;
+            }
             char pasted[2048];
-            if (platform_clipboard_get(p, pasted, sizeof pasted)) {
+            if (!handled &&
+                platform_clipboard_get(p, pasted, sizeof pasted)) {
                 /* A copied file arrives as a path or as a file:// URI. Paste
                  * that as an attachment; anything else is text. */
-                if (attach_add(pasted)) return;
+                if (g_focus == F_COMPOSER && attach_add(pasted)) return;
                 /* Keep only printable characters: a token or a message line
                  * cannot contain newlines from a multi-line copy. */
                 char clean[2048];
@@ -2175,6 +2289,29 @@ static void handle_click(void) {
      * (handled by Clay's hover callbacks); a click must not also land on the
      * channel list behind it. */
     if (g_settings_open) return;
+
+    /* The emoji picker floats over the composer. A press inside it belongs to
+     * Clay's hover callbacks; a press on the + button toggles it; anything
+     * else dismisses it and then does its normal job (select a channel, put
+     * the caret in the box, ...). */
+    if (g_emoji_open) {
+        Clay_ElementData picker = Clay_GetElementData(CLAY_ID("EmojiPicker"));
+        if (picker.found && p->mouse_x >= picker.boundingBox.x &&
+            p->mouse_x <= picker.boundingBox.x + picker.boundingBox.width &&
+            p->mouse_y >= picker.boundingBox.y &&
+            p->mouse_y <= picker.boundingBox.y + picker.boundingBox.height)
+            return;
+        Clay_ElementData plus = Clay_GetElementData(CLAY_ID("AttachButton"));
+        if (plus.found && p->mouse_x >= plus.boundingBox.x &&
+            p->mouse_x <= plus.boundingBox.x + plus.boundingBox.width &&
+            p->mouse_y >= plus.boundingBox.y &&
+            p->mouse_y <= plus.boundingBox.y + plus.boundingBox.height) {
+            g_emoji_open = false;
+            g_focus = F_COMPOSER;
+            return;
+        }
+        g_emoji_open = false;
+    }
 
     int field = field_at(p->mouse_x, p->mouse_y);
     if (field != F_NONE) {
@@ -2233,16 +2370,15 @@ static void handle_click(void) {
         }
     }
 
-    /* Paperclip: ask the desktop for a file. */
+    /* The + button opens the emoji picker; the picker carries the file
+     * chooser as its last row. */
     {
         Clay_ElementData btn = Clay_GetElementData(CLAY_ID("AttachButton"));
         if (btn.found && p->mouse_x >= btn.boundingBox.x &&
             p->mouse_x <= btn.boundingBox.x + btn.boundingBox.width &&
             p->mouse_y >= btn.boundingBox.y &&
             p->mouse_y <= btn.boundingBox.y + btn.boundingBox.height) {
-            char picked[4][ATTACH_PATH_MAX];
-            int n = platform_pick_files(p, picked, 4);
-            for (int i = 0; i < n; i++) attach_add(picked[i]);
+            g_emoji_open = true;
             g_focus = F_COMPOSER;
             return;
         }
@@ -2324,6 +2460,10 @@ static void handle_keys(void) {
         g_settings_open = false;
         return;
     }
+    if (g_emoji_open && platform_key_pressed(p, PK_ESCAPE)) {
+        g_emoji_open = false;
+        return;
+    }
 
     if (platform_key_pressed(p, PK_ENTER)) {
         if (g_app.logged_in) {
@@ -2373,6 +2513,34 @@ static void handle_keys(void) {
 }
 
 static void apply_actions(void) {
+    if (g_pending_action >= ACT_EMOJI_INSERT &&
+        g_pending_action < ACT_EMOJI_INSERT + EMOJI_PICKER_COUNT) {
+        int i = g_pending_action - ACT_EMOJI_INSERT;
+        if (i >= 0 && i < EMOJI_PICKER_COUNT) {
+            /* Insert at the caret, replacing a selection: the picker adds to
+             * what is being written rather than starting over. */
+            insert_text(&g_tf_composer, g_composer, CONTENT_MAX,
+                        EMOJI_PICKER[i]);
+            g_focus = F_COMPOSER;
+            g_focus_requested = true;
+        }
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action == ACT_EMOJI_ATTACH) {
+        g_emoji_open = false;
+        char picked[4][ATTACH_PATH_MAX];
+        int n = platform_pick_files(g_pl, picked, 4);
+        for (int i = 0; i < n; i++) attach_add(picked[i]);
+        g_focus = F_COMPOSER;
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action == ACT_EMOJI_CLOSE) {
+        g_emoji_open = false;
+        g_pending_action = ACT_NONE;
+        return;
+    }
     if (g_pending_action >= ACT_PROFILE_FORGET &&
         g_pending_action < ACT_PROFILE_FORGET + PROFILE_MAX) {
         int i = g_pending_action - ACT_PROFILE_FORGET;
@@ -2420,6 +2588,7 @@ static void apply_actions(void) {
             if (!g_app.needs_mfa) g_login_mode = g_login_mode ? 0 : 1;
             break;
         case ACT_SETTINGS:
+            g_emoji_open = false;
             g_settings_open = !g_settings_open;
             break;
         case ACT_CLOSE_SETTINGS:
@@ -2479,7 +2648,14 @@ static void apply_actions(void) {
     {
         /* Files dropped on the window since the last frame. */
         char drop[ATTACH_PATH_MAX];
-        while (platform_take_drop(g_pl, drop, sizeof drop)) attach_add(drop);
+        bool dropped = false;
+        while (platform_take_drop(g_pl, drop, sizeof drop)) {
+            if (attach_add(drop)) dropped = true;
+        }
+        if (dropped) {
+            g_focus = F_COMPOSER;
+            g_emoji_open = false;
+        }
     }
     if (g_send_requested) {
         g_send_requested = false;
@@ -2506,6 +2682,7 @@ static void apply_actions(void) {
                 g_reply_to[0] = '\0';
                 g_reply_author[0] = '\0';
                 attach_clear();
+                g_emoji_open = false;
             }
         }
     }
@@ -2603,6 +2780,10 @@ bool ui_init(Platform *p) {
     const char *sheet = getenv("CLAYCORD_UI_SETTINGS");
     if (sheet && sheet[0] && sheet[0] != '0') g_settings_open = true;
 
+    /* Screenshot/testing hook: open the emoji picker without a click. */
+    const char *emoji_env = getenv("CLAYCORD_UI_EMOJI");
+    if (emoji_env && emoji_env[0] && emoji_env[0] != '0') g_emoji_open = true;
+
     /* Screenshot/testing hooks: attach files (colon separated) and open the
      * picture preview, so the composer's chips and the overlay can be captured
      * without a mouse. */
@@ -2641,6 +2822,9 @@ bool ui_init(Platform *p) {
 }
 
 void ui_shutdown(void) {
+    for (int i = 0; i < g_attach_count; i++)
+        if (attach_is_temp(g_attach[i])) remove(g_attach[i]);
+    g_attach_count = 0;
     image_shutdown();
     free(g_clay_mem);
     g_clay_mem = NULL;
@@ -3746,6 +3930,132 @@ bool ui_selftest(void) {
             fprintf(stderr, "ui: could not write a test picture\n");
             ok = false;
         }
+    }
+
+    /* 6a. The + button opens the emoji picker; a click on a cell inserts that
+     * emoji into the composer at the caret. Escape and an outside click close
+     * the panel without touching the message. */
+    {
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        ui_frame(&p, dt);
+        Clay_ElementData plus = Clay_GetElementData(CLAY_ID("AttachButton"));
+        if (!plus.found) {
+            fprintf(stderr, "ui: the + button was never laid out\n");
+            ok = false;
+        } else {
+            p.mouse_x = plus.boundingBox.x + plus.boundingBox.width * 0.5f;
+            p.mouse_y = plus.boundingBox.y + plus.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            ui_frame(&p, dt);
+            if (!g_emoji_open || !Clay_GetElementData(CLAY_ID("EmojiPicker")).found) {
+                fprintf(stderr, "ui: the + button did not open the emoji picker\n");
+                ok = false;
+            }
+
+            Clay_ElementData cell = Clay_GetElementData(
+                Clay_GetElementIdWithIndex(CLAY_STRING("EmojiCell"), 0));
+            if (!cell.found) {
+                fprintf(stderr, "ui: the emoji grid was not laid out\n");
+                ok = false;
+            } else {
+                p.mouse_x = cell.boundingBox.x + cell.boundingBox.width * 0.5f;
+                p.mouse_y = cell.boundingBox.y + cell.boundingBox.height * 0.5f;
+                p.mouse_pressed = true;
+                p.mouse_down = true;
+                ui_frame(&p, dt);
+                p.mouse_pressed = false;
+                p.mouse_down = false;
+                ui_frame(&p, dt);
+                if (strcmp(g_composer, EMOJI_PICKER[0]) != 0) {
+                    fprintf(stderr, "ui: clicking an emoji did not insert it ('%s')\n",
+                            g_composer);
+                    ok = false;
+                }
+            }
+
+            /* Escape closes the panel and leaves the emoji in the box. */
+            p.key_pressed[PK_ESCAPE] = true;
+            ui_frame(&p, dt);
+            p.key_pressed[PK_ESCAPE] = false;
+            ui_frame(&p, dt);
+            if (g_emoji_open) {
+                fprintf(stderr, "ui: Escape did not close the emoji picker\n");
+                ok = false;
+            }
+            if (strcmp(g_composer, EMOJI_PICKER[0]) != 0) {
+                fprintf(stderr, "ui: closing the picker changed the composer\n");
+                ok = false;
+            }
+
+            /* The outside-click path: re-open, then press on an empty corner. */
+            p.mouse_x = plus.boundingBox.x + plus.boundingBox.width * 0.5f;
+            p.mouse_y = plus.boundingBox.y + plus.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            p.mouse_x = 2.0f;
+            p.mouse_y = 2.0f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            if (g_emoji_open) {
+                fprintf(stderr, "ui: clicking outside did not close the emoji picker\n");
+                ok = false;
+            }
+        }
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+    }
+
+    /* 6a-2. Ctrl+V with files on the clipboard attaches them, and a file
+     * dropped on the window does too. Both go through the same list the
+     * attachment chips draw from. */
+    {
+        const char *a = "/tmp/claycord-selftest-paste.txt";
+        const char *b = "/tmp/claycord-selftest-drop.txt";
+        FILE *fa = fopen(a, "w");
+        if (fa) { fputs("pasted", fa); fclose(fa); }
+        FILE *fb = fopen(b, "w");
+        if (fb) { fputs("dropped", fb); fclose(fb); }
+
+        attach_clear();
+        setenv("CLAYCORD_UI_PASTE", a, 1);
+        g_focus = F_COMPOSER;
+        p.ctrl = true;
+        p.key_pressed['v'] = true;
+        ui_frame(&p, dt);
+        p.key_pressed['v'] = false;
+        p.ctrl = false;
+        unsetenv("CLAYCORD_UI_PASTE");
+        if (g_attach_count != 1 || strcmp(g_attach[0], a) != 0) {
+            fprintf(stderr, "ui: Ctrl+V did not attach the clipboard file\n");
+            ok = false;
+        }
+        attach_clear();
+
+        setenv("CLAYCORD_UI_DROP", b, 1);
+        ui_frame(&p, dt);
+        unsetenv("CLAYCORD_UI_DROP");
+        ui_frame(&p, dt);
+        if (g_attach_count != 1 || strcmp(g_attach[0], b) != 0) {
+            fprintf(stderr, "ui: a dropped file was not attached\n");
+            ok = false;
+        }
+        attach_clear();
+        remove(a);
+        remove(b);
     }
 
     /* 6b. The newest message must not be clipped at the bottom: with the list

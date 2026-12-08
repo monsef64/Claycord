@@ -84,17 +84,16 @@ bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
     (void)p;
     /* Testing hook: CLAYCORD_UI_DROP=a:b lets a headless run exercise the same
      * drop queue the XDND code fills, so the attach-and-send path is covered
-     * by the end-to-end test. */
+     * by the end-to-end test. Re-reading the variable when it changes lets a
+     * self-test seed a drop after the window is already running. */
     static char list[1024];
+    static char seen[1024];
     static char *cursor;
-    static bool loaded;
-    if (!loaded) {
-        loaded = true;
-        const char *env = getenv("CLAYCORD_UI_DROP");
-        if (env && env[0]) {
-            snprintf(list, sizeof list, "%s", env);
-            cursor = list;
-        }
+    const char *env = getenv("CLAYCORD_UI_DROP");
+    if (strcmp(seen, env ? env : "") != 0) {
+        snprintf(seen, sizeof seen, "%s", env ? env : "");
+        snprintf(list, sizeof list, "%s", env ? env : "");
+        cursor = list;
     }
     if (!cursor || !cursor[0]) {
         if (out && out_sz) out[0] = '\0';
@@ -124,6 +123,27 @@ bool platform_clipboard_set(Platform *p, const char *text, size_t len) {
 }
 
 int platform_clipboard_get_files(Platform *p, char (*out)[512], int max) {
-    (void)p; (void)out; (void)max;
-    return 0;
+    (void)p;
+    /* Testing hook: CLAYCORD_UI_PASTE=a:b pretends the clipboard held a file
+     * list, so the Ctrl+V-attaches-files path is covered without a desktop.
+     * Re-reading the variable when it changes lets a self-test seed a paste
+     * after the window is already running. */
+    static char list[1024];
+    static char seen[1024];
+    static char *cursor;
+    const char *env = getenv("CLAYCORD_UI_PASTE");
+    if (strcmp(seen, env ? env : "") != 0) {
+        snprintf(seen, sizeof seen, "%s", env ? env : "");
+        snprintf(list, sizeof list, "%s", env ? env : "");
+        cursor = list;
+    }
+    int n = 0;
+    while (cursor && cursor[0] && n < max) {
+        char *colon = strchr(cursor, ':');
+        if (colon) *colon = '\0';
+        if (cursor[0]) snprintf(out[n], 512, "%s", cursor);
+        if (cursor[0]) n++;
+        cursor = colon ? colon + 1 : NULL;
+    }
+    return n;
 }
