@@ -265,6 +265,13 @@ void state_for_each_channel(StateChannelFn fn, void *userdata);
 void state_for_each_message(StateMessageFn fn, void *userdata);
 
 size_t state_guild_count(void);
+
+/* Select the guild at `index`, skipping the DM list: if that index is the DM
+ * pseudo-guild (or past the end), the first server is selected instead.
+ * Returns false if there is no server yet. This is what the screenshot hook
+ * uses, so "open server 0" never lands on an empty direct message just because
+ * a restored cache put the DMs first. */
+bool state_select_server(int index);
 size_t state_selected_message_count(void);
 
 /* Id of the oldest message we hold for the selected channel ("" when empty),

@@ -905,6 +905,31 @@ void state_select_channel(int index) {
     state_unlock();
 }
 
+bool state_select_server(int index) {
+    bool picked = false;
+    state_lock();
+    if (index >= 0) {
+        /* The guild at `index`, unless that is the DM list (or past the end):
+         * then the next server, wrapping to the first one. A restored cache can
+         * put the DMs at index 0, and landing on an empty direct message is
+         * never what "open server 0" means. */
+        for (int pass = 0; pass < 2 && !picked; pass++) {
+            for (size_t i = pass == 0 ? (size_t)index : 0; i < g_app.guild_count; i++) {
+                if (g_app.guilds[i].is_dm) continue;
+                if (pass == 0 && i >= (size_t)g_app.guild_count) break;
+                g_app.selected_guild = (int)i;
+                g_app.selected_channel = 0;
+                g_app.auto_scroll = true;
+                g_version++;
+                picked = true;
+                break;
+            }
+        }
+    }
+    state_unlock();
+    return picked;
+}
+
 bool state_select_dm(void) {
     state_lock();
     for (size_t i = 0; i < g_app.guild_count; i++) {

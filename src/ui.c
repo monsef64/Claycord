@@ -2289,15 +2289,15 @@ static void name_option(const char *label, const char *hint, bool value,
                                 .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
                             : (Clay_BorderElementConfig){0}}) {
         Clay_OnHover(on_hover, (void *)(intptr_t)action);
-        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+        /* The check rides on the label rather than sitting in a third child:
+         * with a long hint after it, a separate element can be pushed past the
+         * row's edge and clipped, which made the selected row look unselected. */
+        const char *title = active ? fs("%s \xE2\x9C\x93", label) : label;
+        CLAY_TEXT(DSTR(title), CLAY_TEXT_CONFIG(
             {.fontSize = (uint16_t)ui_f(14),
              .textColor = active ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_NORMAL)}));
         CLAY_TEXT(DSTR(hint), CLAY_TEXT_CONFIG(
             {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
-        if (active) {
-            CLAY_TEXT(CLAY_STRING("\xE2\x9C\x93"), CLAY_TEXT_CONFIG(
-                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ACCENT)}));
-        }
     }
 }
 
@@ -4825,12 +4825,8 @@ void ui_frame(Platform *p, float dt) {
         /* Screenshot hook: CLAYCORD_UI_GUILD=n opens that server instead of
          * the DMs. */
         const char *pick = getenv("CLAYCORD_UI_GUILD");
-        if (pick && pick[0]) {
-            state_select_guild(atoi(pick));
-            state_select_channel(0);
-        } else {
-            state_select_dm();
-        }
+        if (pick && pick[0]) state_select_server(atoi(pick));
+        else state_select_dm();
         /* Remember this account so the next start is one click. */
         if (g_app.token[0] && g_app.user_name[0] &&
             profile_save(g_app.user_name, g_app.token)) {

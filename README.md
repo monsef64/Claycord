@@ -719,7 +719,9 @@ A file that is a picture (PNG, JPEG or GIF) gets a thumbnail in its chip
 instead of a bare name, and clicking the chip opens the full-size preview on a
 scrim - click anywhere or press Escape to close. Local pictures are decoded
 through `image_load_file()` in `imagecache.c`, cached by path, and never touch
-the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
+the network path avatars use. `CLAYCORD_UI_GUILD=n` opens server `n` (the DM list is skipped, so a restored
+cache that put the DMs first does not turn that into an empty direct message),
+`CLAYCORD_UI_ATTACH=a.png:b.png`
 attaches files at startup, `CLAYCORD_UI_PREVIEW=1` opens the preview,
 `CLAYCORD_UI_EMOJI=1` opens the picker and `CLAYCORD_UI_PASTE=a:b` /
 `CLAYCORD_UI_DROP=a:b` pretend the clipboard and a drag brought files, which is
@@ -767,12 +769,24 @@ dangling text and a heap overrun inside `Clay__MeasureTextCached()`. A stack
 buffer is never passed to Clay; long-lived strings (the model, the preferences)
 are owned by their module and freed in `*_shutdown()`.
 
-`--self-test` runs the whole client surface under AddressSanitizer in CI
-(`make e2e` builds the ASan target), and a leaked allocation fails the build.
-The checks that matter here are exercisable on their own: `state_trim_*`/
-`state_total_message_count()` are asserted directly by the UI self-test, and
-`image_cache_bytes()`/`image_forget_id()` prove that a decode is accounted for
-and that dropping it returns the bytes.
+The checks that matter here are asserted directly: `state_trim_*` /
+`state_total_message_count()` by the UI self-test,
+`image_cache_bytes()`/`image_forget_id()` by the image self-test (a decode is
+accounted for, and dropping it returns exactly its bytes), and the names
+preference by reloading the file it wrote.
+
+The same self-test is the AddressSanitizer target, which is how the string-pool
+overrun was found in the first place:
+
+```sh
+make BUILD=build-asan headless \
+  CFLAGS="-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE" \
+  LDFLAGS="-fsanitize=address,undefined"
+ASAN_OPTIONS=detect_leaks=1 ./build-asan/claycord-headless --self-test
+```
+
+That run has to be silent: no `AddressSanitizer` report, no `runtime error`, and
+no `LeakSanitizer` summary when the process exits.
 
 ## How it works
 

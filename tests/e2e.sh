@@ -92,7 +92,13 @@ grep -q "image: loaded 8x8 .*/emojis/4242" "$SESSION_LOG" ||
 # 2a. Rich messages: message 302 carries Markdown, PNG/JPEG attachments, an
 # animated GIF, a file chip and an embed whose picture and thumbnail are also
 # downloaded. Each decode logs its dimensions, which proves the format parsed.
-CLAYCORD_UI_GUILD=0 "$BIN" --token mocktoken123 --width 1100 --height 800 \
+# A config directory of its own: with the cache the session run left behind,
+# the client restores the DM list first and a `CLAYCORD_UI_GUILD=0` pick lands
+# on the DM pseudo-guild - the rich channel never opens and none of the pictures
+# below are requested. A fresh directory makes this scenario start like a first
+# run, which is what it is about.
+CLAYCORD_CONFIG_DIR="$TMP/cfg-rich" CLAYCORD_UI_GUILD=0 "$BIN" \
+    --token mocktoken123 --width 1100 --height 800 \
     --frames 150 --fps 30 --screenshot "$TMP/rich.png" >"$TMP/rich.log" 2>&1 ||
     fail "rich-content run exited non-zero"
 grep -q "image: loaded 160x120 .*/attachments/1/pic.png" "$TMP/rich.log" ||
