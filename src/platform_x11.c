@@ -65,9 +65,11 @@ typedef struct {
     /* Drag and drop (XDND): the source window of the drag in progress and the
      * files it handed over, waiting for the UI to pick them up. */
     Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop,
-         xdnd_finished, xdnd_selection, xdnd_type_list, xdnd_action_copy,
-         xdnd_drop_prop, xdnd_leave;
+         xdnd_finished, xdnd_selection, xdnd_type_list, xdnd_text_plain,
+         xdnd_action_copy, xdnd_drop_prop, xdnd_leave;
     Window xdnd_source;
+    /* Some sources have no text/uri-list and only serve text/plain; ask once. */
+    bool drop_tried_plain;
     Window drop_owner;
     bool drop_active;   /* a drag is over the window right now */
     char drops[8][512];
@@ -644,6 +646,7 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     x->xdnd_finished = intern(x->dpy, "XdndFinished");
     x->xdnd_selection = intern(x->dpy, "XdndSelection");
     x->xdnd_type_list = intern(x->dpy, "text/uri-list");
+    x->xdnd_text_plain = intern(x->dpy, "text/plain");
     x->xdnd_action_copy = intern(x->dpy, "XdndActionCopy");
     x->xdnd_drop_prop = intern(x->dpy, "CLAYCORD_DROP");
     x->xdnd_leave = intern(x->dpy, "XdndLeave");
@@ -752,7 +755,14 @@ static void drop_push(X11 *x, const char *uri_list) {
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
         char path[512];
-        if (uri_path(p, len, path, sizeof path)) {
+        bool have = uri_path(p, len, path, sizeof path);
+        if (!have && len > 1 && p[0] == '/' && len < sizeof path) {
+            /* text/plain: the line is the path itself, no file:// scheme. */
+            memcpy(path, p, len);
+            path[len] = '\0';
+            have = true;
+        }
+        if (have) {
             int next = (x->drop_tail + 1) % 8;
             if (next != x->drop_head) {
                 snprintf(x->drops[x->drop_tail], sizeof x->drops[x->drop_tail],
@@ -769,6 +779,7 @@ static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
     if (ev->message_type == x->xdnd_enter) {
         x->xdnd_source = (Window)ev->data.l[0];
         x->drop_active = true;
+        x->drop_tried_plain = false;
         /* data.l[1] is the version in the high byte; only version 3+ sends
          * the list in l[2..4], which we do not need - we ask for the URI list
          * directly on drop. */
@@ -784,6 +795,7 @@ static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
         Window source = (Window)ev->data.l[0];
         x->drop_owner = source;
         x->drop_active = false;
+        x->drop_tried_plain = false;
         XConvertSelection(x->dpy, x->xdnd_selection, x->xdnd_type_list,
                           x->xdnd_drop_prop, x->win, CurrentTime);
     } else if (ev->message_type == x->xdnd_finished) {
@@ -792,11 +804,26 @@ static void xdnd_client_message(X11 *x, XClientMessageEvent *ev) {
 }
 
 static void xdnd_selection_notify(X11 *x, XSelectionEvent *ev) {
-    if (ev->property != x->xdnd_drop_prop) return;
+    /* Clipboard conversions come through SelectionNotify too; only the drag
+     * selection is ours to finish. */
+    if (ev->selection != x->xdnd_selection) return;
     if (ev->property == None) {
+        /* No text/uri-list: a source that only serves text/plain (an old
+         * toolkit, a text selection dragged out of a terminal) still names a
+         * path there, so ask for that once before dropping the drag. The old
+         * check here compared the property against the drop property and then
+         * asked whether it was None, which can never be true - a source with
+         * no URI list made the drop vanish silently. */
+        if (!x->drop_tried_plain) {
+            x->drop_tried_plain = true;
+            XConvertSelection(x->dpy, x->xdnd_selection, x->xdnd_text_plain,
+                              x->xdnd_drop_prop, x->win, CurrentTime);
+            return;
+        }
         xdnd_finished(x, false);
         return;
     }
+    if (ev->property != x->xdnd_drop_prop) return;
     Atom type = None;
     int format = 0;
     unsigned long n = 0, after = 0;
