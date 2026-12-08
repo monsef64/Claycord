@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -111,11 +110,11 @@ static void start_exit_guard(void) {
 
 static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
-    printf("UI: Clay layout, software rasteriser%s\n",
-#ifdef CLAYCORD_OPENGL
-           ", CPU presenter by default (GPU presenter switchable)"
+    printf("UI: Clay layout, drawn with OpenGL%s\n",
+#ifdef CLAYCORD_GL
+           " (GPU renderer)"
 #else
-           " (XPutImage)"
+           " (headless: software rasteriser for tests and screenshots)"
 #endif
     );
     printf("Text: stb_truetype%s\n\n",
@@ -128,7 +127,6 @@ static void print_usage(void) {
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
-    printf("  --renderer WHICH     cpu (default) or gpu for this run only\n");
     printf("  --fps N              frame rate cap (default 60)\n");
     printf("  --bench N            render N frames unpaced and report ms/frame\n");
     printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
@@ -146,19 +144,16 @@ static void print_usage(void) {
     printf("  -h, --help           show this help\n");
 }
 
-/* The UI renders straight RGBA; the PNG needs RGB. */
-static unsigned char *framebuffer_rgb(const Platform *p) {
-    if (!p->pixels || p->width <= 0 || p->height <= 0) return NULL;
+/* The last frame as packed RGB, for the PNG. Where those pixels come from is
+ * the platform's business: the headless build has a buffer, the window reads the
+ * frame back from the GPU. */
+static unsigned char *framebuffer_rgb(Platform *p) {
+    if (p->width <= 0 || p->height <= 0) return NULL;
     unsigned char *rgb = malloc((size_t)p->width * (size_t)p->height * 3);
     if (!rgb) return NULL;
-    for (int y = 0; y < p->height; y++) {
-        const unsigned char *row = p->pixels + (size_t)y * (size_t)p->pitch;
-        unsigned char *dst = rgb + (size_t)y * (size_t)p->width * 3;
-        for (int x = 0; x < p->width; x++, dst += 3, row += 4) {
-            dst[0] = row[0];
-            dst[1] = row[1];
-            dst[2] = row[2];
-        }
+    if (!platform_read_rgb(p, rgb, p->width, p->height)) {
+        free(rgb);
+        return NULL;
     }
     return rgb;
 }
@@ -219,9 +214,6 @@ int main(int argc, char **argv) {
      * animations advance by dt, so they look the same at either rate. */
     int fps = 60;
     int bench = 0;
-    /* The CPU renderer is the default, and the settings sheet can pick the GPU
-     * instead; --renderer overrides both for one run. */
-    const char *renderer = NULL;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     bool self_test = false;
     const char *check_token = NULL;
@@ -247,14 +239,6 @@ int main(int argc, char **argv) {
              * report the cost of one. This is how a change to the rasteriser is
              * measured instead of guessed at. */
             bench = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) {
-            const char *which = argv[++i];
-            if (strcasecmp(which, "gpu") == 0) renderer = "gpu";
-            else if (strcasecmp(which, "cpu") == 0) renderer = "cpu";
-            else {
-                fprintf(stderr, "claycord: --renderer takes cpu or gpu\n");
-                return 2;
-            }
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             fps = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--theme") == 0 && i + 1 < argc) {
@@ -290,14 +274,32 @@ int main(int argc, char **argv) {
     if (self_test) {
         /* Every check runs even when an earlier one fails, so one CI log line
          * shows all the damage. */
-        bool ok = pixfmt_selftest();
+        bool ok = true;
+#ifndef CLAYCORD_HEADLESS
+        /* The GPU renderer needs a live context, and the text check draws, so a
+         * windowed build opens a small window for the run and closes it at the
+         * end. Without a display the drawing checks cannot mean anything, and
+         * saying so is better than reporting a failure that is the environment's
+         * fault. */
+        Platform tapp;
+        memset(&tapp, 0, sizeof tapp);
+        bool windowed = platform_open(&tapp, 640, 480, "Claycord self-test");
+        if (!windowed)
+            fprintf(stderr, "self-test: no window (no display?), the GPU and "
+                            "drawing checks are skipped\n");
+#endif
+        ok = pixfmt_selftest() && ok;
         ok = util_selftest() && ok;
         ok = http_selftest() && ok;
         ok = ws_selftest() && ok;
         ok = json_selftest() && ok;
         ok = tf_selftest() && ok;
         ok = state_selftest() && ok;
+#ifndef CLAYCORD_HEADLESS
+        if (windowed) ok = gfx_selftest() && ok;
+#else
         ok = gfx_selftest() && ok;
+#endif
         ok = image_selftest() && ok;
         ok = profile_selftest() && ok;
         ok = cache_selftest() && ok;
@@ -307,9 +309,15 @@ int main(int argc, char **argv) {
         ok = ui_selftest() && ok;
 #endif
         /* Text needs a font; CI installs one, and CLAYCORD_FONT can point at
-         * any TrueType file. Without one the drawing checks are skipped. */
+         * any TrueType file. Without one the drawing checks are skipped. The
+         * text check draws a glyph, so it needs the same surface the renderer
+         * check did. */
+        bool can_draw = true;
+#ifndef CLAYCORD_HEADLESS
+        can_draw = windowed;
+#endif
         if (font_init()) {
-            ok = font_selftest() && ok;
+            if (can_draw) ok = font_selftest() && ok;
             ok = markdown_selftest() && ok;
             emoji_init(NULL);
             ok = emoji_selftest() && ok;
@@ -317,6 +325,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "self-test: no font found, text checks skipped "
                             "(set CLAYCORD_FONT)\n");
         }
+#ifndef CLAYCORD_HEADLESS
+        if (windowed) platform_shutdown(&tapp);
+#endif
         printf("self-test: %s\n", ok ? "all checks passed" : "FAILURES above");
         return ok ? 0 : 1;
     }
@@ -350,13 +361,7 @@ int main(int argc, char **argv) {
         ui_set_scale(scale);
     }
 
-    /* Read the saved renderer choice before the window is made: the GLX context
-     * is created with it. --renderer wins over the saved preference. */
     prefs_load();
-    bool want_gpu = renderer ? strcasecmp(renderer, "gpu") == 0
-                             : prefs_renderer_gpu();
-    platform_set_renderer(want_gpu ? PLATFORM_RENDERER_GPU
-                                   : PLATFORM_RENDERER_CPU);
 
     Platform app;
     bool headless =

@@ -1,16 +1,17 @@
 # Claycord
 
 A **native Discord client written in pure C**, laid out with
-[Clay](https://github.com/nicbarker/clay), drawn by our own rasteriser and
-presented through the **CPU blit by default** - or through **OpenGL** when the
-settings sheet asks for it and the X server offers GLX.
+[Clay](https://github.com/nicbarker/clay) and drawn on the **GPU with OpenGL** -
+no toolkit, no engine, and no pixel buffer being filled on the CPU frame after
+frame.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
-- **Clay layout** (guild rail, channel list, chat view, composer) with a small
-  renderer of our own on top: rounded rectangles, borders, clips, glyph masks
-  and bitmaps into an RGBA buffer, which `platform_present()` either writes
-  straight to the window (the default) or uploads to the GPU as **one texture**
-  per frame (a choice in the settings sheet).
+- **Clay layout** (guild rail, channel list, chat view, composer) with a GPU
+  renderer of our own on top (`src/gfx_gl.c`): Clay's render commands become
+  geometry - rounded rectangles and outlines as tessellated paths, glyphs as
+  quads over one atlas texture, pictures as textured fans - with multisampling
+  for the edges. The idea is ADBuddy's renderer, carried onto the GPU and made
+  sharper.
 - **No widget toolkit**: no raylib, no SDL, no GLFW, no Qt/GTK. Clay is the
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
@@ -67,63 +68,55 @@ settings sheet asks for it and the X server offers GLX.
 ## How a frame gets on screen
 
 Clay computes the layout and hands back a list of render commands; `src/render.c`
-turns those into primitives from `src/gfx.c`, which fills rounded rectangles,
-draws borders, applies the scissor stack and blits glyph masks and bitmaps into a
-malloc'd RGBA array. That part is CPU work and stays CPU work, and it is what
-makes the headless screenshot path (`--screenshot`) draw exactly the same pixels
-as the window.
+turns those into primitives from `src/gfx.h`, and `src/gfx_gl.c` draws them with
+OpenGL calls straight into the window's back buffer. There is no framebuffer to
+fill on the CPU and nothing to convert or blit afterwards: the drawing *is* what
+the window shows.
 
-There are two ways to put that buffer on screen, and **the CPU one is the
-default**:
+* **Rounded rectangles and borders** are tessellated paths - one flat per pixel
+  of radius - filled as a fan, and outlines as a strip between two such paths, so
+  the inside of a border stays untouched.
+* **Text** is one quad per glyph, sampling a single 1024x1024 alpha atlas that
+  `font.c` fills as glyphs are needed. The atlas is uploaded again only when a
+  glyph was added, never per frame.
+* **Pictures** (avatars, server icons, embeds, emoji) are uploaded once into a
+  textured cache (64 MB, LRU, guarded against a reused buffer) and drawn with
+  their own UVs, so a round avatar is round because of its geometry rather than
+  because of a per-pixel mask. Scaling is the GPU's job - a full-window lightbox
+  costs the same as a thumbnail.
+* **Clipping** is the scissor box; the stack lives in `gfx_gl.c` exactly as it
+  did in the software rasteriser, so a pane still cannot paint outside itself.
+* **Antialiasing** comes from a 4x multisampled config (`GLX_SAMPLE_BUFFERS`),
+  falling back to a plain one when the driver offers none.
+* **The theme reveal** keeps the frame that is on screen in a texture
+  (`glCopyTexImage2D` before the swap) and composites it back outside the
+  growing circle as two rings of geometry, one of them feathered by vertex
+  alpha.
 
-* **CPU** (`XPutImage`): the buffer is converted row by row into the server's
-  TrueColor layout and pushed through a shared-memory image. No driver in the
-  path, nothing to negotiate, works on every X server.
-* **GPU** (OpenGL/GLX): `platform_present()` uploads the buffer as a texture
-  (`glTexSubImage2D`) and draws it as a single quad, so the conversion loop and
-  the socket copy disappear and the driver moves the pixels.
+Only GL 1.1 is used: immediate-mode vertices, one texture unit, the scissor box.
+No shader compiler, no extension loader, no framebuffer object - the same code
+draws on llvmpipe in CI and on a real driver.
 
-The choice lives in the settings sheet - *Appearance → Renderer* - and is saved
-in `~/.config/claycord/renderer`; `--renderer cpu|gpu` overrides it for one run.
-It is read before the window is made, because a GLX context belongs to the
-window, so switching it takes effect on the next start and the sheet says so
-instead of pretending otherwise. Asking for the GPU is never a promise: a build
-without the headers, a server without GLX, or a driver that refuses a context
-falls back to the CPU path and says which one is in use (the sheet shows it
-under the two rows, and the banner prints it at startup).
+**OpenGL is required.** A build without the GL/GLX headers has no window at all
+and `make` says so instead of producing a client that draws nothing; a display
+without GLX (a bare `Xvfb`, a remote session without the extension) fails at
+startup with a message that says which one is missing. `libGL` is the only
+graphics library in `ldd claycord`.
 
-The `Makefile` still compiles and links a two-line probe, and only when that
-succeeds does it define `CLAYCORD_OPENGL` and add `-lGL` - without it the GPU
-row is simply unavailable and the CPU path is all there is. The CI job (started
-by hand) exercises both.
+### The software rasteriser is still there, for the tests
 
-### What a frame costs
+`src/gfx.c` - the pixel-by-pixel renderer - is compiled **only** into
+`claycord-headless`. The window has no CPU path; the headless binary keeps one
+because it is what makes `--screenshot`, `--self-test` and the offline
+end-to-end run work without a display, and because it is a second opinion on
+what the GPU renderer draws. Its cost is still on the record (`--bench N`
+renders N frames unpaced and prints the average):
 
-`--bench N` renders N frames with no pacing and prints the average, which is how
-these were measured (headless, demo channel, 300 frames):
-
-| scene | before | now |
-| --- | --- | --- |
-| 1280x800 transcript | 4.55 ms | **1.59 ms** |
-| 1920x1080 transcript | 9.41 ms | **2.89 ms** |
-| 1280x800 picture preview | 31.0 ms | **5.53 ms** |
-| 1920x1080 picture preview | 63.1 ms | **10.91 ms** |
-
-At 60 fps a frame has 16.7 ms, so even the worst of these leaves room - and an
-idle window draws nothing at all. The three changes that got there:
-
-* **spans, not pixels**: an opaque rectangle is a 32-bit fill and a clear is one
-  per row; the translucent ones blend in place. Text was the worst offender - a
-  glyph used to call a clipping blend once per pixel - so `gfx_mask()` clips the
-  bitmap once and then runs a multiply-shift-store loop.
-* **a scaled-picture cache**: a still picture is laid out at the same size every
-  frame, and resampling it (four source pixels per output pixel) sixty times a
-  second was most of the cost of a full-window lightbox. The scaled copy is kept
-  - keyed by picture, frame and size, with a 32 MB budget - and the per-frame
-  work becomes a straight copy. A GIF misses by design: its frame is part of the
-  key.
-* **a 1:1 blit**: when a picture is drawn at exactly its own size, `gfx_image()`
-  copies it instead of sampling four neighbours per pixel.
+| scene | headless, software |
+| --- | --- |
+| 1280x800 transcript | 1.6 ms |
+| 1920x1080 transcript | 2.9 ms |
+| 1920x1080 picture preview | 10.9 ms |
 
 `ldd claycord` shows `libX11`, `libGL`, `libssl`, `libcrypto` and libc (the
 release build also has HarfBuzz and FriBidi linked statically) - and no widget
@@ -139,17 +132,14 @@ tests and the screenshots) is handed the exact frame time instead of the
 measured one, so two runs of the same length animate identically and their PNGs
 can be compared byte for byte.
 
-The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
-X session has one. A palette-mode server cannot show the UI's colours, so
-Claycord says so at startup instead of drawing a window in which two channels
-have collapsed; `--self-test` checks the packing maths for the layouts that do
-work.
-
 ## Requirements
 
 - A C11 compiler (`gcc` or `clang`) and `make`
 - **OpenSSL** development headers (`libssl-dev`)
 - **X11** development headers (window + input): `libx11-dev`
+- **OpenGL / GLX** development headers: `libgl1-mesa-dev` (the window is drawn
+  on the GPU; without them `make` stops and says so - `make headless` needs
+  none of it)
 - **HarfBuzz** and **FriBidi** (optional, but needed for Arabic):
   `libharfbuzz-dev libfribidi-dev`
 
@@ -160,7 +150,8 @@ without one the text layer refuses to start, because Claycord has no bitmap-font
 fallback any more.
 
 ```sh
-sudo apt install build-essential libssl-dev libx11-dev libharfbuzz-dev libfribidi-dev
+sudo apt install build-essential libssl-dev libx11-dev libgl1-mesa-dev \
+     libharfbuzz-dev libfribidi-dev
 ```
 
 `make` detects HarfBuzz with `pkg-config`. `make HARFBUZZ=0` builds without it
@@ -172,8 +163,8 @@ for a binary that runs anywhere.
 ## Build
 
 ```sh
-make            # -> ./claycord                 (X11 window, CPU rasteriser)
-make headless   # -> ./build/claycord-headless  (no window, renders to RAM)
+make            # -> ./claycord                 (X11 window, OpenGL)
+make headless   # -> ./build/claycord-headless  (no window, software rasteriser)
 make smoke      # headless render self-test -> build/smoke.png
 make e2e        # run the client against a local mock Discord (python3 + openssl)
 ./build/claycord-headless --self-test   # unit checks: pixel format, HTTP, WS, JSON
@@ -189,7 +180,6 @@ make M32=1      # 32-bit build
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
 ./claycord --fps 30                          # cap the frame rate (default: 60)
-./claycord --renderer gpu                    # OpenGL presenter for this run only
 ./claycord --bench 600                       # time 600 frames, no pacing
 ./claycord --theme light                     # or dark (default) / system
 ./claycord --theme list                      # show the palettes
@@ -424,18 +414,23 @@ Testing / scripting options (no user-facing effect on normal use):
 
 ```sh
 ./claycord --frames 120 --screenshot shot.png   # render 120 frames, save a PNG
+./claycord --self-test                          # every check, GPU ones included
 ```
 
-`--software` is still accepted for compatibility, but the software renderer is
-now the only backend, so it does nothing.
+`--self-test` on the windowed binary opens a 640x480 window for a moment: the
+renderer checks draw, read the frame back and look at the pixels, which needs a
+real context. Without a display it says so and skips them instead of failing.
+
+`--software` is still accepted so old scripts do not break, but there is no
+software window any more: the flag does nothing.
 
 ### Headless / CI render check
 
 `make smoke` builds the headless target (a memory framebuffer instead of an X11
 window), renders a frame with the Clay + software rasteriser and writes
 `build/smoke.png`. CI runs it for both architectures and also runs the windowed
-binary under `Xvfb`, which proves the rasteriser *and* the X11 path work without
-any GPU.
+binary under `Xvfb`, where llvmpipe provides the OpenGL the window needs; that
+run proves the GL server path works without a real GPU.
 
 `CLAYCORD_TRACE=1` prints one line per startup step (display, window, input
 method, framebuffer, first present), which is how a windowed crash is localised
@@ -1046,8 +1041,8 @@ It builds **two** Linux targets from a clean container:
 
 | Target | Runner | Renderer | Text |
 | --- | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | Clay + our rasteriser, CPU blit by default, OpenGL presenter built in | HarfBuzz + FriBidi, linked statically |
-| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + our rasteriser, CPU blit by default, OpenGL presenter built in | HarfBuzz + FriBidi when the 32-bit packages exist |
+| Linux 64-bit | `ubuntu-latest` | Clay layout + our OpenGL renderer (llvmpipe in CI) | HarfBuzz + FriBidi, linked statically |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Clay layout + our OpenGL renderer (llvmpipe in CI) | HarfBuzz + FriBidi when the 32-bit packages exist |
 
 Each job:
 
@@ -1056,9 +1051,9 @@ Each job:
    toolkit.
 2. Builds Claycord and the headless binary (`make`, `make headless`).
 3. Fails if the binary links somebody else's renderer or GUI (`libEGL`,
-   `libSDL2`, `libglfw`, `libraylib`) - `libGL` is allowed and expected, it
-   uploads the frame we drew - and checks that the CPU renderer the client
-   defaults to is compiled in, with the GPU presenter behind it.
+   `libSDL2`, `libglfw`, `libraylib`) - `libGL` is allowed and expected, it is
+   what draws the window - and checks that the client reports the OpenGL
+   renderer it opened.
 4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
    JSON helpers, emoji decoding, the saved-login store, and a UI self-test that
    drives a real headless surface through logging in, clicking, typing,
@@ -1066,9 +1061,8 @@ Each job:
    headless render self-test, the
    offline end-to-end test against a mock Discord (`tests/e2e.sh`, which also
    checks the encrypted saved login), and a windowed `Xvfb` render test that
-   asserts the frame is neither blank nor missing a colour channel, that the
-   default run says `renderer: CPU`, and - when the display offers GLX - that a
-   `--renderer gpu` run really presents through OpenGL.
+   asserts the frame read back from the GPU is neither blank nor missing a
+   colour channel, and that the run reports which OpenGL driver drew it.
 5. Prints the interesting logs into the run when something fails, so a red run
    can be read without downloading anything.
 6. Uploads `claycord-<target>.tar.gz`: the client, the headless renderer, this

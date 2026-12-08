@@ -59,6 +59,12 @@ bool font_probe(const char *s, int px);
 /* Counters for the self test / --font-stats. */
 int font_cache_entries(void);
 int font_atlas_height(void);
+
+/* The glyph atlas and a counter that changes whenever a glyph is added to it.
+ * The GPU renderer uploads it as one texture and watches the counter; the
+ * software one reads the same bytes directly. */
+void font_atlas_info(const unsigned char **pixels, int *w, int *h,
+                     unsigned *generation);
 bool font_selftest(void);
 
 #endif /* CLAYCORD_FONT_H */

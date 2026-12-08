@@ -3,8 +3,9 @@
  *
  * The atlas is a single 8-bit coverage bitmap shared by every size: each
  * (pixel size, glyph id) pair is rasterised once by stb_truetype and packed
- * into the next free shelf. Drawing is then a matter of blitting tinted copies
- * of those small bitmaps, which is why the renderer never needs a GPU.
+ * into the next free shelf. A glyph is then one tinted copy of its bits - the
+ * software renderer blits them, the GL one keeps the whole atlas as a texture
+ * and draws a quad, and neither re-rasterises anything per frame.
  *
  * When HarfBuzz and FriBidi are available the text is shaped: FriBidi decides
  * the visual order of the characters of a line, and HarfBuzz turns each
@@ -58,6 +59,11 @@ static struct {
 } g_font;
 
 static unsigned char g_atlas[ATLAS_W * ATLAS_H];
+
+/* Bumped whenever a glyph is rasterised into the atlas or the atlas starts
+ * over. A renderer that keeps the atlas as a texture watches this instead of
+ * re-uploading a megabyte every frame. */
+static unsigned g_atlas_gen;
 static int g_atlas_x, g_atlas_y, g_atlas_row;
 
 static GlyphEnt g_cache[CACHE_CAP];
@@ -221,10 +227,19 @@ int font_cache_entries(void) { return g_cache_count; }
 
 int font_atlas_height(void) { return g_atlas_y + g_atlas_row; }
 
+void font_atlas_info(const unsigned char **pixels, int *w, int *h,
+                     unsigned *generation) {
+    if (pixels) *pixels = g_atlas;
+    if (w) *w = ATLAS_W;
+    if (h) *h = ATLAS_H;
+    if (generation) *generation = g_atlas_gen;
+}
+
 static void atlas_reset(void) {
     memset(g_cache, 0, sizeof g_cache);
     g_cache_count = 0;
     g_atlas_x = g_atlas_y = g_atlas_row = 0;
+    g_atlas_gen++;
 }
 
 static GlyphEnt *cache_slot(uint32_t key) {
@@ -274,6 +289,7 @@ static GlyphEnt *glyph_get(int px, unsigned gid) {
         hit->advance = (float)adv * scale;
         unsigned char *dst = g_atlas + (size_t)g_atlas_y * ATLAS_W + (size_t)g_atlas_x;
         stbtt_MakeGlyphBitmap(&g_font.info, dst, w, h, ATLAS_W, scale, scale, (int)gid);
+        g_atlas_gen++;
         g_atlas_x += w + 1;
         if (h > g_atlas_row) g_atlas_row = h;
         g_cache_count++;
@@ -735,6 +751,20 @@ bool font_probe(const char *s, int px) {
 
 /* ---- self test ---------------------------------------------------------- */
 
+/* How much ink the glyph atlas holds, so a check can tell that a draw added
+ * some without caring which renderer puts it on screen. */
+static int atlas_ink(void) {
+    const unsigned char *px = NULL;
+    int w = 0, h = 0;
+    unsigned gen = 0;
+    font_atlas_info(&px, &w, &h, &gen);
+    if (!px || w <= 0 || h <= 0) return 0;
+    int lit = 0;
+    for (int i = 0; i < w * h; i++)
+        if (px[i]) lit++;
+    return lit;
+}
+
 bool font_selftest(void) {
     if (!g_font.ready) {
         fprintf(stderr, "font: no font loaded (set CLAYCORD_FONT)\n");
@@ -752,12 +782,24 @@ bool font_selftest(void) {
         ok = false;
     }
 
-    /* 32x32 scratch surface: drawing has to leave ink behind. */
+    /* Drawing has to rasterise something. The masks a draw lands in are the
+     * shared atlas, so count the ink there: that is true of both renderers,
+     * while the scratch buffer only fills in the software one. */
     unsigned char buf[32 * 32 * 4];
     memset(buf, 0, sizeof buf);
     Surface s = {.px = buf, .w = 32, .h = 32, .pitch = 32 * 4};
     gfx_scissor_reset();
+    int before = atlas_ink();
     font_draw(&s, 1.0f, 22.0f, 16, gfx_color(255, 255, 255, 255), "Hg", 2);
+    int gained = atlas_ink() - before;
+    if (gained < 12) {
+        fprintf(stderr, "font: drawing 'Hg' put %d pixels into the atlas\n",
+                gained);
+        ok = false;
+    }
+#ifndef CLAYCORD_GL
+    /* The software renderer also writes those masks into the surface it was
+     * handed; the GPU one uploads the atlas and draws a quad instead. */
     int lit = 0;
     for (int i = 0; i < 32 * 32; i++)
         if (buf[i * 4] > 0) lit++;
@@ -765,6 +807,7 @@ bool font_selftest(void) {
         fprintf(stderr, "font: drawing 'Hg' lit only %d pixels\n", lit);
         ok = false;
     }
+#endif
 
     /* Arabic: the shaped form must be narrower than the sum of the isolated
      * letters, because joining pulls them together. */

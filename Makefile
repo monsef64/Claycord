@@ -93,7 +93,6 @@ COMMON_SRC := \
     src/ui.c \
     src/markdown.c \
     src/render.c \
-    src/gfx.c \
     src/font.c \
     src/bidi.c \
     src/prefs.c \
@@ -119,8 +118,8 @@ COMMON_SRC := \
 # main.c uses to decide whether a window is expected; keep their objects apart.
 COMMON_OBJ := $(patsubst %.c,$(BUILD)/obj/%.o,$(COMMON_SRC))
 COMMON_OBJ_HL := $(patsubst %.c,$(BUILD)/obj-hl/%.o,$(COMMON_SRC))
-WINDOW_OBJ := $(BUILD)/obj-win/src/platform_x11.o
-HL_OBJ     := $(BUILD)/obj-hl/src/platform_headless.o
+WINDOW_OBJ := $(BUILD)/obj-win/src/platform_x11.o $(BUILD)/obj-win/src/gfx_gl.o
+HL_OBJ     := $(BUILD)/obj-hl/src/platform_headless.o $(BUILD)/obj-hl/src/gfx.o
 
 BIN    := claycord
 BIN_HL := $(BUILD)/claycord-headless
@@ -136,18 +135,19 @@ else
   WINDOW_LIBS := -lX11
 endif
 
-# The windowed build draws with the software rasteriser and defaults to the CPU
-# blit (XPutImage). When the GL/GLX headers are there it also compiles the GPU
-# presenter, which the settings sheet (or --renderer gpu) can switch to; it is
-# detected, never required, and a machine without a GL-capable server stays on
-# the CPU path even when the GPU one is asked for.
+# The windowed build draws with OpenGL (src/gfx_gl.c): Clay's commands become
+# real geometry on the GPU, with multisampling for the edges. There is no
+# software fallback - a build without the GL/GLX headers has no window at all,
+# and `make` says so instead of producing a client that draws nothing.
 # Probe with the real compiler flags and a real link, so a missing 32-bit
 # libGL cannot turn into a link error later. `-include` rather than a #include
 # line: make would hand the shell a literal backslash-hash.
 GL_PROBE := $(shell printf 'int main(void){return 0;}\n' | $(CC) $(CFLAGS) -include GL/glx.h -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
 ifeq ($(GL_PROBE),yes)
-  GL_CFLAGS := -DCLAYCORD_OPENGL
+  GL_CFLAGS := -DCLAYCORD_OPENGL -DCLAYCORD_GL
   GL_LIBS   := -lGL
+else
+  GL_CFLAGS := -DCLAYCORD_NO_GL
 endif
 
 WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS) $(GL_LIBS)
@@ -158,8 +158,16 @@ HEADLESS_LIBS  := $(CRYPTO_LIBS) -lpthread -lm $(HB_LIBS)
 all: $(BIN)
 
 # --------------------------------------------------------------- windowed app
+ifeq ($(GL_PROBE),yes)
 $(BIN): $(COMMON_OBJ) $(WINDOW_OBJ)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(WINDOW_LDLIBS)
+else
+$(BIN):
+	@echo "claycord: the window needs OpenGL and the GL/GLX headers were not found."
+	@echo "          Install them (Debian/Ubuntu: libgl1-mesa-dev libglx-dev) and run make again."
+	@echo "          The headless binary (make headless) needs none of that."
+	@exit 1
+endif
 
 # ---------------------------------------------------------------- headless app
 headless: $(BIN_HL)
