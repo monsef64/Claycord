@@ -5,9 +5,10 @@
  * blurple #5865f2, `light` is the mirrored day palette, and graphite / mono /
  * midnight are the older neutral variants. Second the transition: theme_color()
  * never returns a palette entry directly, it returns the current interpolation
- * between "what was on screen" and "what the user just picked", so switching
- * light -> dark fades instead of flashing. theme_advance() moves that
- * interpolation on; ui_frame() calls it once per frame.
+ * between "what was on screen" and "what the user just picked", so a switch can
+ * be animated. theme_advance() moves that interpolation on; the UI uses the
+ * circular reveal (and theme_complete_transition()) instead, but the cross-fade
+ * remains the fallback. A switch is never a hard flash.
  *
  * `system` is resolved by asking the desktop (GNOME's color-scheme, then
  * GTK_THEME, then whatever is available) and is re-resolved every time the
@@ -303,6 +304,12 @@ void theme_advance(float dt) {
 }
 
 bool theme_transition_active(void) { return g_t < 1.0f; }
+
+void theme_complete_transition(void) {
+    if (g_t >= 1.0f) return;
+    for (int i = 0; i < T_COUNT; i++) g_cur[i] = g_to[i];
+    g_t = 1.0f;
+}
 
 bool theme_is_explicit(void) { return g_explicit; }
 

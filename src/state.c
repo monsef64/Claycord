@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 
 AppState g_app;
@@ -47,15 +48,124 @@ static Guild *find_guild_locked(const char *id) {
     return NULL;
 }
 
-static Channel *find_channel_locked(const char *channel_id) {
+static Channel *find_channel_and_guild_locked(const char *channel_id,
+                                              Guild **out_guild) {
+    if (out_guild) *out_guild = NULL;
     if (!channel_id || !channel_id[0]) return NULL;
     for (size_t i = 0; i < g_app.guild_count; i++) {
-        ChannelList *cl = &g_app.guilds[i].channels;
-        for (size_t j = 0; j < cl->count; j++) {
-            if (strcmp(cl->items[j].id, channel_id) == 0) return &cl->items[j];
+        Guild *g = &g_app.guilds[i];
+        for (size_t j = 0; j < g->channels.count; j++) {
+            if (strcmp(g->channels.items[j].id, channel_id) == 0) {
+                if (out_guild) *out_guild = g;
+                return &g->channels.items[j];
+            }
         }
     }
     return NULL;
+}
+
+static Channel *find_channel_locked(const char *channel_id) {
+    return find_channel_and_guild_locked(channel_id, NULL);
+}
+
+/* The image formats the cache decodes. Discord reports a MIME type on most
+ * attachments but leaves it out on old ones, so the filename is the fallback. */
+static bool name_has_image_ext(const char *name) {
+    const char *dot = name ? strrchr(name, '.') : NULL;
+    if (!dot) return false;
+    return !strcasecmp(dot, ".png") || !strcasecmp(dot, ".jpg") ||
+           !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".gif");
+}
+
+bool attachment_is_image(const Attachment *a) {
+    if (!a) return false;
+    if (a->content_type[0]) {
+        if (!strncasecmp(a->content_type, "image/", 6)) {
+            /* WebP is an image, but stb_image does not decode it; showing a
+             * permanently blank box is worse than showing the file chip. */
+            if (!strncasecmp(a->content_type, "image/webp", 10))
+                return name_has_image_ext(a->filename);
+            return true;
+        }
+        return false;
+    }
+    return name_has_image_ext(a->filename) || name_has_image_ext(a->url);
+}
+
+bool attachment_is_gif(const Attachment *a) {
+    if (!a || !attachment_is_image(a)) return false;
+    if (a->content_type[0])
+        return !strncasecmp(a->content_type, "image/gif", 9);
+    return name_has_image_ext(a->filename) &&
+           !strcasecmp(strrchr(a->filename, '.'), ".gif");
+}
+
+/* Discord message ids are snowflakes: decimal strings that grow with time.
+ * Comparing them by length and then lexicographically is the same as comparing
+ * them as numbers, without parsing a value that can exceed 64 bits. */
+static bool message_id_newer(const char *a, const char *b) {
+    if (!a || !a[0]) return false;
+    if (!b || !b[0]) return true;
+    size_t la = strlen(a), lb = strlen(b);
+    if (la != lb) return la > lb;
+    return strcmp(a, b) > 0;
+}
+
+/* Keep the Direct Messages list in Discord's own order: newest activity first.
+ * Only the changed channel moves, so equal timestamps (or channels that have
+ * never had a message) keep the order Discord sent them in. Selection is by
+ * position, so it has to follow the channel it was pointing at. */
+static void dm_sort_channel_locked(Guild *g, size_t index) {
+    if (!g || !g->is_dm || index >= g->channels.count) return;
+    Channel *items = g->channels.items;
+
+    bool selected = g_app.selected_guild >= 0 &&
+                    (size_t)g_app.selected_guild < g_app.guild_count &&
+                    &g_app.guilds[g_app.selected_guild] == g;
+    char selected_id[32] = "";
+    if (selected && g_app.selected_channel >= 0 &&
+        (size_t)g_app.selected_channel < g->channels.count)
+        str_cpy(selected_id, sizeof selected_id,
+                items[g_app.selected_channel].id);
+
+    while (index > 0 &&
+           message_id_newer(items[index].last_message_id,
+                            items[index - 1].last_message_id)) {
+        Channel tmp = items[index - 1];
+        items[index - 1] = items[index];
+        items[index] = tmp;
+        index--;
+    }
+    while (index + 1 < g->channels.count &&
+           message_id_newer(items[index + 1].last_message_id,
+                            items[index].last_message_id)) {
+        Channel tmp = items[index + 1];
+        items[index + 1] = items[index];
+        items[index] = tmp;
+        index++;
+    }
+
+    if (selected && selected_id[0]) {
+        for (size_t i = 0; i < g->channels.count; i++) {
+            if (strcmp(items[i].id, selected_id) == 0) {
+                g_app.selected_channel = (int)i;
+                break;
+            }
+        }
+    }
+}
+
+/* Record activity and, for a DM channel, move it to where it now belongs.
+ * Caller holds the lock. */
+static void note_last_message_locked(Guild *g, Channel *c, const char *id) {
+    if (!c || !id || !id[0]) return;
+    if (!message_id_newer(id, c->last_message_id)) return;
+    str_cpy(c->last_message_id, sizeof c->last_message_id, id);
+    if (g && g->is_dm) {
+        size_t index = (size_t)(c - g->channels.items);
+        dm_sort_channel_locked(g, index);
+    }
+    g_version++;
 }
 
 /* Channels of the selected guild (NULL when the selection is stale). */
@@ -202,12 +312,23 @@ static void message_insert_locked(MessageList *ml, const Message *m) {
     ml->count++;
 }
 
+void state_set_channel_last_message(const char *channel_id, const char *message_id) {
+    if (!channel_id || !channel_id[0] || !message_id || !message_id[0]) return;
+    state_lock();
+    Guild *g = NULL;
+    Channel *c = find_channel_and_guild_locked(channel_id, &g);
+    if (c) note_last_message_locked(g, c, message_id);
+    state_unlock();
+}
+
 void state_add_message(const char *channel_id, const Message *m) {
     if (!channel_id || !channel_id[0] || !m) return;
     state_lock();
-    Channel *c = find_channel_locked(channel_id);
+    Guild *g = NULL;
+    Channel *c = find_channel_and_guild_locked(channel_id, &g);
     if (!c) { state_unlock(); return; }
     message_insert_locked(&c->messages, m);
+    note_last_message_locked(g, c, m->id);
     g_app.auto_scroll = true;
     g_version++;
     state_unlock();
@@ -544,6 +665,75 @@ void state_clear(void) {
     state_unlock();
 }
 
+/* ---- self test ---------------------------------------------------------- */
+
+typedef struct OrderBuf {
+    char text[256];
+} OrderBuf;
+
+static void collect_channel_name(const Channel *c, size_t index, void *ud) {
+    (void)index;
+    OrderBuf *b = (OrderBuf *)ud;
+    size_t used = strlen(b->text);
+    snprintf(b->text + used, sizeof b->text - used, "%s%s",
+             used ? "," : "", c->name);
+}
+
+static bool order_is(const char *want) {
+    OrderBuf b;
+    memset(&b, 0, sizeof b);
+    state_for_each_channel(collect_channel_name, &b);
+    if (strcmp(b.text, want) != 0) {
+        fprintf(stderr, "state: DM order '%s', wanted '%s'\n", b.text, want);
+        return false;
+    }
+    return true;
+}
+
+bool state_selftest(void) {
+    state_clear();
+    bool ok = true;
+
+    state_add_guild("__dm__", "Direct Messages", true);
+    state_add_channel("__dm__", "s1", "alpha", 1, "");
+    state_set_channel_last_message("s1", "100");
+    state_add_channel("__dm__", "s2", "beta", 1, "");
+    state_set_channel_last_message("s2", "300");
+    state_add_channel("__dm__", "s3", "gamma", 1, "");
+    state_set_channel_last_message("s3", "200");
+    state_add_channel("__dm__", "s4", "delta", 1, "");
+
+    state_select_guild(0);
+    ok = order_is("beta,gamma,alpha,delta") && ok;
+
+    /* A live message moves its channel to the top and the selection follows. */
+    state_select_channel(2); /* alpha */
+    Message m;
+    memset(&m, 0, sizeof m);
+    str_cpy(m.id, sizeof m.id, "400");
+    str_cpy(m.author_name, sizeof m.author_name, "ada");
+    str_cpy(m.content, sizeof m.content, "hello");
+    state_add_message("s1", &m);
+    ok = order_is("alpha,beta,gamma,delta") && ok;
+    if (state_selected_channel() != 0) {
+        fprintf(stderr, "state: selection moved to %d, wanted 0\n",
+                state_selected_channel());
+        ok = false;
+    }
+
+    /* A history page is older: it must not drag the channel back down. */
+    memset(&m, 0, sizeof m);
+    str_cpy(m.id, sizeof m.id, "350");
+    str_cpy(m.author_name, sizeof m.author_name, "ada");
+    str_cpy(m.content, sizeof m.content, "an older message");
+    state_add_message("s1", &m);
+    ok = order_is("alpha,beta,gamma,delta") && ok;
+
+    state_clear();
+    if (ok) printf("state self-test: ok (DM order by last message)\n");
+    return ok;
+}
+
 /* ---- demo data ----------------------------------------------------------
  * CLAYCORD_DEMO=1 fills the model with a couple of guilds, channels and
  * messages so the main screen can be checked (and screenshotted) without a
@@ -578,6 +768,13 @@ void state_seed_demo(void) {
                          "\xD9\x8A\xD8\xB9\xD9\x85\xD9\x84 "
                          "\xD8\xA8\xD8\xAF\xD9\x88\xD9\x86 "
                          "\xD8\xA7\xD9\x84\xD8\xB4\xD8\xA8\xD9\x83\xD8\xA9." },
+        /* Markdown: every inline style, a quote and a list in one message. */
+        { "c1", "linus", "**Markdown** now carries *italics*, __underlines__, "
+                         "`inline code`, ~~strikethrough~~, ||spoilers|| and "
+                         "[masked links](https://example.com).\n"
+                         "> quoted text keeps its own bar\n"
+                         "- wrapped bullets\n"
+                         "- without the dash" },
     };
 
     for (size_t i = 0; i < sizeof demo / sizeof demo[0]; i++) {
@@ -614,6 +811,27 @@ void state_seed_demo(void) {
         str_cpy(r.reactions[1].emoji, sizeof r.reactions[1].emoji, "\xE2\x9C\xA8");
         r.reaction_count = 2;
         state_add_message("c1", &r);
+    }
+
+    /* An embed card, the shape a link preview or a bot takes. */
+    {
+        Message e;
+        memset(&e, 0, sizeof e);
+        snprintf(e.id, sizeof e.id, "m%zu", sizeof demo / sizeof demo[0] + 2);
+        str_cpy(e.author_id, sizeof e.author_id, "release bot");
+        str_cpy(e.author_name, sizeof e.author_name, "release bot");
+        snprintf(e.timestamp, sizeof e.timestamp, "2026-12-07T09:31:00.000000+00:00");
+        e.bot = true;
+        Embed *em = &e.embeds[0];
+        str_cpy(em->author, sizeof em->author, "Claycord releases");
+        str_cpy(em->title, sizeof em->title, "Claycord 0.2 is out");
+        str_cpy(em->description, sizeof em->description,
+                "Pictures, GIFs, **Markdown** and embeds now render in the "
+                "message list.");
+        str_cpy(em->footer, sizeof em->footer, "Downloaded 128 times");
+        em->color = 0x5865F2;
+        e.embed_count = 1;
+        state_add_message("c1", &e);
     }
 
     state_select_guild(1);

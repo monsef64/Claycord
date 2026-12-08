@@ -59,11 +59,64 @@ MESSAGES = [
         {"count": 3, "me": False, "emoji": {"id": "4242", "name": "kekw"}},
         {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001F44D"}},
      ]},
+    # 302 carries Markdown, three decodable pictures (PNG, GIF, JPEG), one
+    # non-picture attachment and an embed whose picture and thumbnail also
+    # come from the mock CDN. The "cdn.local" host is rewritten to the real
+    # listener in encode_json().
+    {"id": "302", "channel_id": "200",
+     "content": "**bold** *italic* `code` ~~strike~~ ||spoiler||\n"
+                "> quoted line\n- bullet one\n- bullet two",
+     "timestamp": "2026-12-07T15:02:00.000000+00:00",
+     "author": {"id": "3", "username": "grace", "global_name": "grace",
+                "discriminator": "0", "avatar": "avhash3"},
+     "attachments": [
+        {"id": "a1", "filename": "pic.png", "content_type": "image/png",
+         "width": 160, "height": 120, "size": 4321,
+         "url": "https://cdn.local/attachments/1/pic.png",
+         "proxy_url": "https://cdn.local/attachments/1/pic.png"},
+        {"id": "a2", "filename": "anim.gif", "content_type": "image/gif",
+         "width": 8, "height": 8, "size": 129,
+         "url": "https://cdn.local/attachments/2/anim.gif"},
+        {"id": "a3", "filename": "photo.jpg", "content_type": "image/jpeg",
+         "width": 12, "height": 8, "size": 633,
+         "url": "https://cdn.local/attachments/3/photo.jpg"},
+        {"id": "a4", "filename": "notes.txt", "content_type": "text/plain",
+         "size": 2048,
+         "url": "https://cdn.local/attachments/4/notes.txt"},
+     ],
+     "embeds": [
+        {"title": "Embed title",
+         "description": "embed **description** with a [link](https://example.com)",
+         "color": 5793266,
+         "author": {"name": "mock bot"},
+         "footer": {"text": "embedded footer"},
+         "fields": [{"name": "Field", "value": "Value", "inline": False}],
+         "image": {"url": "https://cdn.local/embeds/1/preview.png",
+                   "width": 48, "height": 24},
+         "thumbnail": {"url": "https://cdn.local/embeds/1/thumb.png",
+                       "width": 8, "height": 8}},
+     ]},
+    # 303 is a bare GIF link: Discord answers with a "gifv" embed. The client
+    # must show the GIF and hide the URL and the card chrome, exactly like a
+    # picture, instead of printing the link and wrapping it in an embed card.
+    {"id": "303", "channel_id": "200",
+     "content": "https://cdn.local/gif/tenor.gif",
+     "timestamp": "2026-12-07T15:03:00.000000+00:00",
+     "author": {"id": "3", "username": "grace", "global_name": "grace",
+                "discriminator": "0", "avatar": "avhash3"},
+     "embeds": [
+        {"type": "gifv",
+         "url": "https://cdn.local/gif/tenor.gif",
+         "title": "Tenor GIF",
+         "description": "the card text must not be drawn",
+         "image": {"url": "https://cdn.local/embeds/2/anim.gif",
+                   "width": 8, "height": 8}},
+     ]},
 ]
 
 
 # A channel long enough to need several pages: 120 filler messages (ids
-# 100..219) *before* the two interesting ones. The client asks for history with
+# 100..219) *before* the interesting ones. The client asks for history with
 # ?before=<id>&limit=50, so walking to the top takes three requests and the last
 # one is short - which is exactly how "there is nothing older" is detected.
 OLDER = [
@@ -99,6 +152,30 @@ AVATAR_PNG = _png(8, 8, lambda y: bytes([255, (y * 32) & 0xFF, 60, 255]))
 ICON_PNG = _png(8, 8, lambda y: bytes([60, (y * 30) & 0xFF, 255, 255]))
 # A custom emoji picture: yellow, so it stands out in a screenshot.
 EMOJI_PNG = _png(8, 8, lambda y: bytes([255, 210, (y * 5) & 0xFF, 255]))
+# Message pictures: a large PNG attachment, an embed preview and its thumbnail.
+PIC_PNG = _png(160, 120, lambda y: bytes([(y * 2) & 0xFF, 80, 200, 255]))
+PREVIEW_PNG = _png(48, 24, lambda y: bytes([200, (y * 8) & 0xFF, 80, 255]))
+THUMB_PNG = _png(8, 8, lambda y: bytes([80, 200, (y * 20) & 0xFF, 255]))
+# An animated GIF (2 frames, 100 ms each) and a JPEG, generated once and
+# embedded: CI has no Pillow, and stb_image must prove it decodes all three.
+GIF = base64.b64decode(
+    "R0lGODlhCAAIAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAA"
+    "ACwAAAAACAAIAAAIDwABCBxIsKDBgwgTKkwYEAAh+QQBCgABACwAAAAACAAIAIEA/wAA"
+    "AAAAAAAAAAAIDwABCBxIsKDBgwgTKkwYEAA7")
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYI"
+    "DAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkF"
+    "BQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+    "FBQUFBT/wAARCAAIAAwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQF"
+    "BgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEI"
+    "I0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNk"
+    "ZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLD"
+    "xMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEB"
+    "AQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJB"
+    "UQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZH"
+    "SElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaan"
+    "qKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oA"
+    "DAMBAAIRAxEAPwDTooor+cj99P/Z")
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PORT = [8443]  # set by main(); the gateway URL has to point back at us
@@ -120,6 +197,13 @@ MESSAGE_CREATE = {
     "op": 0, "t": "MESSAGE_CREATE", "s": 3,
     "d": MESSAGES[0],
 }
+
+
+def encode_json(obj):
+    """JSON with the mock CDN hostname filled in; the port is only known once
+    the listener is up, so fixtures use https://cdn.local as a placeholder."""
+    text = json.dumps(obj)
+    return text.replace("https://cdn.local", "https://localhost:%d" % PORT[0])
 
 
 def ws_frame(opcode, payload):
@@ -160,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("mock: %s %s\n" % (self.command, self.path))
 
     def send_chunked(self, code, obj):
-        body = json.dumps(obj).encode()
+        body = encode_json(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Transfer-Encoding", "chunked")
@@ -189,6 +273,25 @@ class Handler(BaseHTTPRequestHandler):
         # The client is pointed at us with CLAYCORD_CDN_BASE, so avatar and
         # icon URLs land here: /avatars/<id>/<hash>.png?size=64 and
         # /icons/<id>/<hash>.png?size=64.
+        if path.startswith("/attachments/") or path.startswith("/embeds/"):
+            if path.endswith(".gif"):
+                body, ctype = GIF, "image/gif"
+            elif path.endswith(".jpg") or path.endswith(".jpeg"):
+                body, ctype = JPEG, "image/jpeg"
+            elif "thumb" in path:
+                body, ctype = THUMB_PNG, "image/png"
+            elif path.startswith("/embeds/"):
+                body, ctype = PREVIEW_PNG, "image/png"
+            else:
+                body, ctype = PIC_PNG, "image/png"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path.startswith("/avatars/") or path.startswith("/icons/") or \
                 path.startswith("/emojis/"):
             if path.startswith("/icons/"):
@@ -268,11 +371,11 @@ class Handler(BaseHTTPRequestHandler):
                 op = msg.get("op")
                 if op == 2:  # IDENTIFY
                     sys.stderr.write("mock: ws identify\n")
-                    self.connection.sendall(ws_frame(0x1, json.dumps(READY)))
-                    self.connection.sendall(ws_frame(0x1, json.dumps(GUILD_CREATE)))
+                    self.connection.sendall(ws_frame(0x1, encode_json(READY)))
+                    self.connection.sendall(ws_frame(0x1, encode_json(GUILD_CREATE)))
                     for m in MESSAGES:
                         ev = {"op": 0, "t": "MESSAGE_CREATE", "s": 4, "d": m}
-                        self.connection.sendall(ws_frame(0x1, json.dumps(ev)))
+                        self.connection.sendall(ws_frame(0x1, encode_json(ev)))
                 elif op == 1:  # heartbeat
                     self.connection.sendall(ws_frame(0x1, json.dumps({"op": 11, "d": None})))
             elif opcode == 0x9:  # ping

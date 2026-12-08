@@ -19,6 +19,47 @@
 #include "config.h"
 
 #define MAX_REACTIONS 4
+#define MAX_ATTACHMENTS 4
+#define MAX_EMBEDS 3
+#define MAX_EMBED_FIELDS 4
+
+/* One file attached to a message. Discord serves the picture at `url`; the
+ * dimensions are the ones it reported (0 when it did not), which the UI uses
+ * to reserve the right amount of space before the download finishes. */
+typedef struct {
+    char id[32];
+    char filename[96];
+    char url[384];
+    char content_type[48];
+    int width, height;
+    long size;
+} Attachment;
+
+/* One field of an embed, the "name / value" pairs bots and link previews use. */
+typedef struct {
+    char name[96];
+    char value[384];
+    bool inline_field;
+} EmbedField;
+
+/* A Discord embed: a link preview or a bot card. Only the parts Claycord can
+ * draw are kept; unknown fields are ignored. `color` is 0 when the embed did
+ * not ask for an accent colour. */
+typedef struct {
+    char type[16];   /* "rich", "image", "gifv", "video", "link", ... */
+    char title[192];
+    char description[384];
+    char url[320];
+    char author[128];
+    char footer[128];
+    char image_url[384];
+    char thumbnail_url[384];
+    int image_w, image_h;
+    int thumbnail_w, thumbnail_h;
+    unsigned color;
+    EmbedField fields[MAX_EMBED_FIELDS];
+    int field_count;
+} Embed;
 
 /* One reaction on a message. `emoji` is the unicode emoji when `emoji_id` is
  * empty (custom emoji live on the CDN by id), `count` is what Discord last
@@ -52,7 +93,17 @@ typedef struct {
 
     Reaction reactions[MAX_REACTIONS];
     int reaction_count;
+
+    Attachment attachments[MAX_ATTACHMENTS];
+    int attachment_count;
+    Embed embeds[MAX_EMBEDS];
+    int embed_count;
 } Message;
+
+/* True when an attachment is a picture/gif the client can decode. */
+bool attachment_is_image(const Attachment *a);
+/* True for an animated GIF (the image cache plays all of its frames). */
+bool attachment_is_gif(const Attachment *a);
 
 typedef struct {
     Message *items;
@@ -65,6 +116,9 @@ typedef struct {
     char name[USERNAME_MAX];
     int type;       /* Discord channel type (0=text, 2=voice, 4=category, ...) */
     char topic[1024];
+    /* Newest message id Discord told us about (channel payload or a live
+     * MESSAGE_CREATE). Direct-message channels are kept newest-first by it. */
+    char last_message_id[32];
     MessageList messages;
     /* History pagination: set once a request came back with a short page,
      * which means there is nothing older to ask for. */
@@ -130,6 +184,12 @@ Guild *state_add_guild(const char *id, const char *name, bool is_dm);
 void state_set_guild_icon(const char *guild_id, const char *icon);
 Channel *state_add_channel(const char *guild_id, const char *id,
                            const char *name, int type, const char *topic);
+
+/* Record the newest message id for a channel (Discord's `last_message_id`,
+ * or the id of a live message). Direct-message channels are re-sorted
+ * newest-first, and the selection follows its channel when it moves. */
+void state_set_channel_last_message(const char *channel_id, const char *message_id);
+
 void state_add_message(const char *channel_id, const Message *m);
 
 /* Insert a message *in front* of the ones we hold - history pages fetched with
@@ -221,5 +281,10 @@ void state_seed_demo(void);
  * request. */
 bool state_take_auto_scroll(void);
 void state_request_auto_scroll(void);
+
+/* Unit checks for `--self-test`: DM channels stay ordered newest-first and the
+ * selection follows its channel when a live message moves it. Leaves the model
+ * empty. */
+bool state_selftest(void);
 
 #endif /* CLAYCORD_STATE_H */

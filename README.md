@@ -14,6 +14,16 @@ presented through **OpenGL** when the X server offers GLX.
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
   bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+- **Markdown in messages**: bold, italic, underline, strikethrough, spoilers,
+  inline and fenced code, quotes, lists, headings and masked links, parsed and
+  wrapped by our own layout engine (`src/markdown.c`).
+- **Pictures and animated GIFs**: PNG, JPEG and GIF attachments are decoded on
+  the background thread, letterboxed in the conversation and clickable for a
+  full-size preview (click outside or press Esc to close); GIF frames are timed
+  from the wall clock. A bare GIF link is shown as the GIF, not as an embed
+  card or a visible URL.
+- **Embeds**: link previews and bot cards with author, title, description,
+  fields, footer, thumbnail, picture and the embed's accent colour.
 - **Sending**: one text box at the bottom of the conversation - `Enter` posts to
   whatever is open, a server channel or a direct message. The message appears
   the moment Discord answers, and a rejected send says why instead of losing
@@ -171,12 +181,13 @@ The same thing from the command line:
 ./claycord --theme list
 ```
 
-Switching fades over ~220 ms instead of flashing: every colour goes through
-`theme_color()`, which returns the current interpolation rather than a palette
-entry, and `theme_advance()` moves it on once per frame. `make e2e` pins that
-down — the frame right after a switch must differ from the settled one, and the
-settled frame must be byte-identical to what `--theme light` draws from the
-start.
+Switching reveals the new palette in a growing, feathered circle from the
+control you pressed instead of flashing: the previous frame is kept, the new
+palette is drawn underneath, and `reveal_composite()` uncovers it over ~450 ms.
+`theme_advance()` still provides the ordinary cross-fade when the UI cannot keep
+a previous frame. `make e2e` pins that down — the frame right after a switch
+must differ from the settled one, and the settled frame must be byte-identical
+to what `--theme light` draws from the start.
 
 `system` is resolved by asking the desktop, in order: `gsettings get
 org.gnome.desktop.interface color-scheme`, `GTK_THEME`, `COLORFGBG`, then dark
@@ -274,15 +285,15 @@ Claycord connects to discord.com directly.
 ### Text size and sharpness
 
 The layout is authored for a ~620px-tall window and scaled with the window
-height (quarter steps, 1.0x-2.0x), so a 1280x800 window runs at 1.25x and a
-1080p window at 1.75x: text, padding and fixed sizes all grow together instead
-of the text shrinking into the corner. `--scale` overrides the automatic value.
+height (0.85x-1.6x, clamped): text, padding and fixed sizes all grow together
+instead of the text shrinking into the corner. `--scale` overrides the automatic
+value.
 
-Seven pixel sizes (11, 13, 15, 17, 20, 26, 34) are baked from one TrueType font
-into a single glyph atlas at startup, with oversampling and pixel snapping off:
-each glyph is rasterised at exactly the size it is drawn at, so the software
-blitter copies it 1:1 instead of scaling (which is what makes CPU-rendered text
-look fuzzy). `nk_app_font()` snaps every request to the nearest baked size.
+Glyphs are rasterised on demand at exactly the pixel size the layout asks for
+and packed into one shared 8-bit atlas. The same em size drives both HarfBuzz
+shaping and stb_truetype rasterisation, so the advances and the bitmaps agree,
+and each glyph is snapped to a whole pixel and blitted 1:1 - no resampling,
+which is what makes CPU-rendered text look fuzzy.
 
 Testing / scripting options (no user-facing effect on normal use):
 
@@ -317,11 +328,14 @@ session screen actually renders content.
 
 It also sends messages (in a server channel and in a direct message, including a
 rejected one that has to put the text back) and pages back through a
-122-message channel until the beginning is reached, checking that the line being
+124-message channel until the beginning is reached, checking that the line being
 read stays where it was.
 
 It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
-so avatars and guild icons are really downloaded and PNG-decoded offline. Run
+so avatars, guild icons and the pictures in a rich message are really downloaded
+and decoded offline. That message carries Markdown, a PNG, a JPEG, an animated
+GIF, a file chip and an embed with its own image and thumbnail, so the format
+decoders, the Markdown layout and the embed card are all exercised. Run
 `make e2e` and read its last line; each clause is a check that failed at least
 once during development.
 
@@ -365,16 +379,24 @@ drew, so it cannot present a stale or undefined buffer.
 Discord sends avatars and server icons as *hashes*, not pixels; the images live
 on the CDN. `src/imagecache.c` owns one worker thread: the UI asks for a URL with
 `image_request()`, gets an id back immediately (0 = "not yet"), and the worker
-downloads and decodes the PNG in the background. Decoding is `stb_image` with
-only the PNG codec compiled in. Clay has no concept of a bitmap, so each avatar
-is declared as an ordinary Clay element - that is what gives it a position and a
-place inside the scroll containers - and `gfx_image()` blits the pixels into the
-box after layout, clipped to the same rectangle as the pane it lives in.
+downloads and decodes the picture in the background. `stb_image` is built with
+PNG, JPEG and GIF support; oversized photos are scaled down with a bilinear
+pass instead of being refused, so a 4000 px camera JPEG still previews. Clay has
+no concept of a bitmap, so each picture is declared as an ordinary Clay element
+- that is what gives it a position and a place inside the scroll containers -
+and `gfx_image()` blits the pixels into the box after layout, clipped to the
+same rectangle as the pane it lives in.
 
 Server icons appear in the guild rail and next to the selected server's name;
 user avatars on messages and in the user panel. Anything without an icon keeps
-the coloured initial it always had, so nothing is ever an empty hole. The
-64-bit cache holds 96 images and evicts the least recently used one.
+the coloured initial it always had, so nothing is ever an empty hole. The cache
+holds up to 192 pictures and evicts the least recently used one.
+
+An animated GIF keeps every frame and its delay. `image_frame_at()` picks the
+frame that belongs to the current wall-clock time, so the picture loops, and
+`image_animation_active()`/the UI's on-screen check keep the frame loop drawing
+only while a GIF is actually in the message viewport. Still images ask for
+frame 0 and cost nothing extra.
 
 The user panel is pinned to the bottom of the sidebar, outside the scroll
 container, so it stays put while the channel list scrolls under it.
@@ -457,6 +479,38 @@ sets it as the reply target: a strip appears above the composer, and Send posts
 `message_reference` with the text. A message that is itself a reply shows the
 parent's author and the start of its text on one quiet line above the body.
 
+## Markdown, pictures and embeds
+
+Discord messages are Markdown, but Clay draws one style per text element. Rather
+than teach Clay about spans, `src/markdown.c` parses a message into styled byte
+ranges (the markers never reach the screen), wraps those ranges with the same
+HarfBuzz shaper the renderer uses, and returns lines that `md_draw()` paints
+after Clay has laid the row out. Each body therefore gets a real height in the
+scroll container while bold, italic, underline, strikethrough, spoiler, link,
+quote, inline-code and code-block spans keep their own colours and decorations.
+The parser also turns `<@id>`, `<#id>` and `<@&id>` into readable mentions,
+handles escaped markers, bullets and headings, and splits a word that is wider
+than the column at UTF-8 boundaries instead of letting it run off the edge.
+
+Pictures attached to a message are declared as Clay elements whose size follows
+the dimensions Discord reported (letterboxed with `gfx_image()`), so the row
+height is right before the download finishes and an image never reflows the
+conversation. Clicking one opens the same full-size preview the composer uses;
+the preview overlay takes either a local path or a CDN URL and stays open while
+you click the picture — a click outside it, or Escape, closes it. A non-picture
+attachment is a chip with its filename and size.
+
+An embed becomes a card with a 3 px accent rule in the embed's own colour (or
+the theme accent): author, title, Markdown description, fields, picture,
+footer, and a thumbnail on the right when the embed has one. `attachment://`
+image URLs inside an embed are resolved against the message's attachments, which
+is how a bot can upload a picture and show it in the card.
+
+A media embed is the exception: `gifv`, `image` and `video` embeds (a Tenor or
+Giphy link, a bare `.gif`) are drawn as a plain picture with no card, title,
+footer or visible URL, exactly like an attachment. When the whole message body
+is only that link, the text is hidden too, so a GIF message is just the GIF.
+
 ## Attachments
 
 Three ways in, one list out:
@@ -473,11 +527,11 @@ hovers the window it marks the window with a "drop to attach" frame and a
 label - the data only arrives on release, so that is as much preview as XDND
 allows before the drop.
 
-A file that is a picture (PNG, the decoder the client ships with) gets a
-thumbnail in its chip instead of a bare name, and clicking the chip opens the
-full-size preview on a scrim - click anywhere or press Escape to close. Local
-pictures are decoded through `image_load_file()` in `imagecache.c`, cached by
-path, and never touch the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
+A file that is a picture (PNG, JPEG or GIF) gets a thumbnail in its chip
+instead of a bare name, and clicking the chip opens the full-size preview on a
+scrim - click anywhere or press Escape to close. Local pictures are decoded
+through `image_load_file()` in `imagecache.c`, cached by path, and never touch
+the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
 attaches files at startup and `CLAYCORD_UI_PREVIEW=1` opens the preview, which
 is how the screenshots and CI cover the two.
 
@@ -496,6 +550,7 @@ rather than failing the whole message.
 | Clay render commands -> primitives | `src/render.c` |
 | Software rasteriser (rects, borders, clips, masks) | `src/gfx.c`, `src/gfx.h` |
 | Text: bidi, shaping, glyph atlas, drawing | `src/font.c`, `src/font.h` |
+| Markdown parser, span layout and drawing | `src/markdown.c`, `src/markdown.h` |
 | Single-line text editor model | `src/textfield.c`, `src/textfield.h` |
 | Palettes | `src/theme.c` |
 | Window/event platform (X11) | `src/platform_x11.c` |
@@ -547,7 +602,9 @@ claycord prints `window teardown is taking too long, exiting anyway` and exits.
 - **Servers and DMs:** `READY` only carries guild *ids* (names come later with
   `GUILD_CREATE`) and no longer lists DM channels at all, so after `READY` the
   client also asks REST for `/users/@me/guilds` and `/users/@me/channels`. New
-  DMs arrive as `CHANNEL_CREATE`. "Direct Messages" sits at the top of the rail.
+  DMs arrive as `CHANNEL_CREATE`. "Direct Messages" sits at the top of the rail,
+  and the conversations inside it are ordered by their most recent message,
+  moving up as live messages arrive.
 
 > Discord's user-account gateway requires the appropriate intents (see
 > `src/config.h`). This project is an experiment and is not affiliated with Discord.

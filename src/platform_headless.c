@@ -82,13 +82,34 @@ int platform_pick_files(Platform *p, char (*out)[512], int max) {
 
 bool platform_take_drop(Platform *p, char *out, size_t out_sz) {
     (void)p;
-    if (out && out_sz) out[0] = '\0';
-    return false;
+    /* Testing hook: CLAYCORD_UI_DROP=a:b lets a headless run exercise the same
+     * drop queue the XDND code fills, so the attach-and-send path is covered
+     * by the end-to-end test. */
+    static char list[1024];
+    static char *cursor;
+    static bool loaded;
+    if (!loaded) {
+        loaded = true;
+        const char *env = getenv("CLAYCORD_UI_DROP");
+        if (env && env[0]) {
+            snprintf(list, sizeof list, "%s", env);
+            cursor = list;
+        }
+    }
+    if (!cursor || !cursor[0]) {
+        if (out && out_sz) out[0] = '\0';
+        return false;
+    }
+    char *colon = strchr(cursor, ':');
+    if (colon) *colon = '\0';
+    snprintf(out, out_sz, "%s", cursor);
+    cursor = colon ? colon + 1 : NULL;
+    return out[0] != '\0';
 }
 
 bool platform_drop_active(Platform *p) {
     (void)p;
-    return false;
+    return getenv("CLAYCORD_UI_DROP") != NULL;
 }
 
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
@@ -100,4 +121,9 @@ bool platform_clipboard_get(Platform *p, char *out, size_t out_sz) {
 bool platform_clipboard_set(Platform *p, const char *text, size_t len) {
     (void)p; (void)text; (void)len;
     return false;
+}
+
+int platform_clipboard_get_files(Platform *p, char (*out)[512], int max) {
+    (void)p; (void)out; (void)max;
+    return 0;
 }

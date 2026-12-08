@@ -137,6 +137,7 @@ bool font_shaping_available(void) {
 }
 
 bool font_init(void) {
+    if (g_font.ready) return true; /* already loaded by an earlier caller */
     const char *forced = getenv("CLAYCORD_FONT");
     char chosen[512] = "";
 
@@ -188,18 +189,27 @@ bool font_init(void) {
 
 /* ---- metrics ------------------------------------------------------------ */
 
+/* Scale a font unit to pixels with `px` as the em size. The shaper already
+ * works in em units (hb_font_set_scale(px * 64)), so rasterising at the same
+ * scale keeps glyph bitmaps exactly under the advances HarfBuzz measured -
+ * rasterising by ascent+descent instead drew every glyph ~16% too small for
+ * the spacing it was placed at, which made the text look thin and fuzzy. */
+static float em_scale(int px) {
+    return stbtt_ScaleForMappingEmToPixels(&g_font.info, (float)px);
+}
+
 float font_ascent(int px) {
     if (!g_font.ready) return (float)px * 0.8f;
     int a = 0, d = 0, g = 0;
     stbtt_GetFontVMetrics(&g_font.info, &a, &d, &g);
-    return stbtt_ScaleForPixelHeight(&g_font.info, (float)px) * (float)a;
+    return em_scale(px) * (float)a;
 }
 
 float font_descent(int px) {
     if (!g_font.ready) return (float)px * 0.2f;
     int a = 0, d = 0, g = 0;
     stbtt_GetFontVMetrics(&g_font.info, &a, &d, &g);
-    return stbtt_ScaleForPixelHeight(&g_font.info, (float)px) * (float)-d;
+    return em_scale(px) * (float)-d;
 }
 
 float font_line_height(int px) { return font_ascent(px) + font_descent(px); }
@@ -233,7 +243,7 @@ static GlyphEnt *glyph_get(int px, unsigned gid) {
     GlyphEnt *hit = cache_slot(key);
     if (hit && hit->key == key) return hit->w ? hit : NULL;
 
-    float scale = stbtt_ScaleForPixelHeight(&g_font.info, (float)px);
+    float scale = em_scale(px);
     int adv = 0, lsb = 0;
     stbtt_GetGlyphHMetrics(&g_font.info, (int)gid, &adv, &lsb);
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -383,7 +393,7 @@ static int shape_text(const char *s, int len, int px, ShapedGlyph *out, int cap)
 static int shape_text(const char *s, int len, int px, ShapedGlyph *out, int cap) {
     uint32_t cp[MAX_CP];
     int n = utf8_decode(s, len, cp, MAX_CP);
-    float scale = stbtt_ScaleForPixelHeight(&g_font.info, (float)px);
+    float scale = em_scale(px);
     int written = 0;
     for (int i = 0; i < n && written < cap; i++) {
         int gid = stbtt_FindGlyphIndex(&g_font.info, (int)cp[i]);
@@ -433,8 +443,31 @@ static float font_measure_plain(int px, const char *s, int len) {
     return w;
 }
 
-static void font_draw_plain(Surface *surf, float x, float baseline, int px, Color c,
-                            const char *s, int len) {
+static void blit_glyph(Surface *surf, const GlyphEnt *g, float x, float baseline,
+                       float yo, Color c, bool italic) {
+    const unsigned char *mask = g_atlas + (size_t)g->ay * ATLAS_W + g->ax;
+    /* yoff is negative for a bitmap above the baseline (the usual case), so it
+     * is added, not subtracted. */
+    int top = (int)floorf(baseline + (float)g->yoff - yo + 0.5f);
+    int left = (int)floorf(x + (float)g->xoff + 0.5f);
+    if (!italic) {
+        gfx_mask(surf, left, top, g->w, g->h, ATLAS_W, mask, c);
+        return;
+    }
+    /* Synthetic oblique: shift each scanline by its distance above the
+     * baseline. One row at a time keeps the shear inside the glyph bitmap and
+     * needs no scaled copy. */
+    for (int row = 0; row < g->h; row++) {
+        int y = top + row;
+        float shift = 0.22f * (baseline - (float)y);
+        gfx_mask(surf, left + (int)floorf(shift + 0.5f), y, g->w, 1,
+                 ATLAS_W, mask + (size_t)row * ATLAS_W, c);
+    }
+}
+
+static void font_draw_plain_style(Surface *surf, float x, float baseline, int px,
+                                  Color c, const char *s, int len, bool bold,
+                                  bool italic) {
     if (!surf || !s || !s[0] || px <= 0 || !g_font.ready || c.a == 0) return;
     if (len < 0) len = (int)strlen(s);
 
@@ -444,12 +477,10 @@ static void font_draw_plain(Surface *surf, float x, float baseline, int px, Colo
     for (int i = 0; i < n; i++) {
         GlyphEnt *g = glyph_get(px, glyphs[i].gid);
         if (g) {
-            const unsigned char *mask = g_atlas + (size_t)g->ay * ATLAS_W + g->ax;
-            /* yoff is negative for a bitmap above the baseline (the usual
-             * case), so it is added, not subtracted. */
-            gfx_mask(surf, (int)floorf(pen + glyphs[i].xo + (float)g->xoff + 0.5f),
-                     (int)floorf(baseline + (float)g->yoff - glyphs[i].yo + 0.5f),
-                     g->w, g->h, ATLAS_W, mask, c);
+            float gx = pen + glyphs[i].xo;
+            blit_glyph(surf, g, gx, baseline, glyphs[i].yo, c, italic);
+            if (bold)
+                blit_glyph(surf, g, gx + 0.6f, baseline, glyphs[i].yo, c, italic);
         }
         pen += glyphs[i].xa;
     }
@@ -567,8 +598,8 @@ float font_measure(int px, const char *s, int len) {
     return w;
 }
 
-void font_draw(Surface *surf, float x, float baseline, int px, Color c,
-               const char *s, int len) {
+void font_draw_styled(Surface *surf, float x, float baseline, int px, Color c,
+                      const char *s, int len, bool bold, bool italic) {
     if (!surf || !s || !s[0] || px <= 0 || !g_font.ready) return;
     if (len < 0) len = (int)strlen(s);
 
@@ -577,7 +608,8 @@ void font_draw(Surface *surf, float x, float baseline, int px, Color c,
     float pen = x;
     for (int i = 0; i < n; i++) {
         if (!segs[i].emoji) {
-            font_draw_plain(surf, pen, baseline, px, c, s + segs[i].start, segs[i].len);
+            font_draw_plain_style(surf, pen, baseline, px, c,
+                                  s + segs[i].start, segs[i].len, bold, italic);
             pen += font_measure_plain(px, s + segs[i].start, segs[i].len);
             continue;
         }
@@ -589,6 +621,11 @@ void font_draw(Surface *surf, float x, float baseline, int px, Color c,
         }
         pen += emoji_advance(px);
     }
+}
+
+void font_draw(Surface *surf, float x, float baseline, int px, Color c,
+               const char *s, int len) {
+    font_draw_styled(surf, x, baseline, px, c, s, len, false, false);
 }
 
 /* ---- probe -------------------------------------------------------------- */

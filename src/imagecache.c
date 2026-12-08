@@ -1,5 +1,6 @@
 /*
- * imagecache.c - background PNG download + decode for avatars and icons.
+ * imagecache.c - background image download + decode for avatars, icons,
+ * message attachments, embed pictures and animated GIFs.
  *
  * One worker thread, one mutex, a fixed table of slots. The UI thread only ever
  * touches the table through image_request()/image_pixels(), both of which take
@@ -7,6 +8,8 @@
  * underneath a draw call.
  */
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -27,15 +30,18 @@
 #include <unistd.h>
 
 #define IMAGE_MAX      192
-#define IMAGE_URL_MAX  200
+#define IMAGE_URL_MAX  1024
 #define IMAGE_QUEUE    128
+#define IMAGE_MAX_FRAMES 96
 
 enum { IMG_FREE = 0, IMG_QUEUED, IMG_LOADING, IMG_READY, IMG_FAILED };
 
 typedef struct {
     char url[IMAGE_URL_MAX];
-    unsigned char *px;
-    int w, h;
+    unsigned char *px;      /* frame 0, followed by the other frames */
+    int w, h;               /* size of one frame */
+    int frames;
+    int *delays;            /* milliseconds per frame, owned */
     int state;
     unsigned long last_used;
 } ImageEntry;
@@ -56,10 +62,13 @@ static int  g_q_head, g_q_tail;
 
 static unsigned long g_clock;
 
-/* ---- PNG decode ---------------------------------------------------------- */
+/* ---- image decode -------------------------------------------------------- */
 
-/* Take a decoded bitmap and park it in a free (or recycled) slot. */
-static ImageId adopt(unsigned char *px, int w, int h) {
+/* Take decoded frames and park them in a free (or recycled) slot. `px` is the
+ * frame stack (frame n starts at n*w*h*4); `delays` is owned by the cache from
+ * here on. */
+static ImageId adopt_frames(unsigned char *px, int w, int h, int frames,
+                            int *delays) {
     ImageId id = -1;
     pthread_mutex_lock(&g_mu);
     for (int i = 1; i < IMAGE_MAX; i++) {
@@ -72,12 +81,19 @@ static ImageId adopt(unsigned char *px, int w, int h) {
             if (g_slots[i].state != IMG_READY) continue;
             if (g_slots[i].last_used < best) { best = g_slots[i].last_used; id = i; }
         }
-        if (id > 0) { free(g_slots[id].px); g_slots[id].px = NULL; }
+        if (id > 0) {
+            free(g_slots[id].px);
+            free(g_slots[id].delays);
+            g_slots[id].px = NULL;
+            g_slots[id].delays = NULL;
+        }
     }
     if (id > 0) {
         g_slots[id].px = px;
         g_slots[id].w = w;
         g_slots[id].h = h;
+        g_slots[id].frames = frames > 0 ? frames : 1;
+        g_slots[id].delays = delays;
         g_slots[id].state = IMG_READY;
         g_slots[id].last_used = ++g_clock;
         g_slots[id].url[0] = '\0'; /* not reachable by URL any more */
@@ -87,25 +103,145 @@ static ImageId adopt(unsigned char *px, int w, int h) {
     return id;
 }
 
-/* Decode PNG bytes, refusing anything with a side over `maxdim` - a 4K splash
- * image would cost 64 MB and buy nothing. */
-static ImageId decode_png(const unsigned char *data, int len, int maxdim) {
+static ImageId adopt(unsigned char *px, int w, int h) {
+    return adopt_frames(px, w, h, 1, NULL);
+}
+
+/* Bilinear resize of one RGBA frame, used to keep a 4K phone photo from
+ * eating tens of megabytes in the cache. Alpha is interpolated like colour;
+ * the pictures Discord serves are opaque or pre-multiplied UI art. */
+static void resize_rgba(const unsigned char *src, int sw, int sh,
+                        unsigned char *dst, int dw, int dh) {
+    for (int y = 0; y < dh; y++) {
+        float sy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+        int y0 = (int)floorf(sy);
+        float fy = sy - (float)y0;
+        if (y0 < 0) { y0 = 0; fy = 0.0f; }
+        int y1 = y0 + 1 < sh ? y0 + 1 : y0;
+        for (int x = 0; x < dw; x++) {
+            float sx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+            int x0 = (int)floorf(sx);
+            float fx = sx - (float)x0;
+            if (x0 < 0) { x0 = 0; fx = 0.0f; }
+            int x1 = x0 + 1 < sw ? x0 + 1 : x0;
+            const unsigned char *p00 = src + ((size_t)y0 * sw + x0) * 4;
+            const unsigned char *p10 = src + ((size_t)y0 * sw + x1) * 4;
+            const unsigned char *p01 = src + ((size_t)y1 * sw + x0) * 4;
+            const unsigned char *p11 = src + ((size_t)y1 * sw + x1) * 4;
+            unsigned char *d = dst + ((size_t)y * dw + x) * 4;
+            for (int c = 0; c < 4; c++) {
+                float top = p00[c] + (p10[c] - p00[c]) * fx;
+                float bot = p01[c] + (p11[c] - p01[c]) * fx;
+                d[c] = (unsigned char)(top + (bot - top) * fy + 0.5f);
+            }
+        }
+    }
+}
+
+/* Downscale a decoded frame stack until it fits `maxdim` on the long side and
+ * a total pixel budget. Returns the new buffer (the old one is freed), or NULL
+ * when the allocation fails. */
+static unsigned char *limit_frames(unsigned char *px, int *w, int *h,
+                                   int frames, int maxdim) {
+    int side = maxdim;
+    /* 96 frames at 1024x1024 would be 384 MB; keep a whole animation under
+     * 16 M pixels (64 MB). */
+    while (side > 32 &&
+           (double)side * side * (double)frames > 16.0 * 1024.0 * 1024.0)
+        side = side * 3 / 4;
+    if (*w <= side && *h <= side && *w > 0 && *h > 0) return px;
+
+    float sc = (float)side / (float)(*w > *h ? *w : *h);
+    int dw = (int)((float)*w * sc);
+    int dh = (int)((float)*h * sc);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    unsigned char *out = malloc((size_t)dw * dh * 4u * (size_t)frames);
+    if (!out) {
+        stbi_image_free(px);
+        return NULL;
+    }
+    for (int f = 0; f < frames; f++)
+        resize_rgba(px + (size_t)f * *w * *h * 4, *w, *h,
+                    out + (size_t)f * dw * dh * 4, dw, dh);
+    stbi_image_free(px);
+    *w = dw;
+    *h = dh;
+    return out;
+}
+
+/* Decode PNG/JPEG/GIF bytes. Large pictures are resized down instead of being
+ * refused: a modern phone photo is 4000 px wide, and a thumbnail is all the
+ * message list can show anyway. GIFs keep their animation: stb hands back all
+ * frames stacked vertically plus one delay per frame. */
+static ImageId decode_image(const unsigned char *data, int len, int maxdim) {
     if (!data || len <= 0) return 0;
+
+    /* Refuse decompression bombs before stb allocates the bitmap. */
+    int iw = 0, ih = 0, ic = 0;
+    if (stbi_info_from_memory(data, len, &iw, &ih, &ic)) {
+        if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384) return 0;
+    }
+
+    if (len >= 6 && (memcmp(data, "GIF87a", 6) == 0 ||
+                     memcmp(data, "GIF89a", 6) == 0)) {
+        int *delays = NULL;
+        int w = 0, h = 0, z = 0, n = 0;
+        unsigned char *px = stbi_load_gif_from_memory(data, len, &delays, &w,
+                                                      &h, &z, &n, 4);
+        if (px) {
+            if (w <= 0 || h <= 0 || z <= 0 || z > IMAGE_MAX_FRAMES) {
+                stbi_image_free(px);
+                free(delays);
+                return 0;
+            }
+            px = limit_frames(px, &w, &h, z, maxdim);
+            if (!px) {
+                free(delays);
+                return 0;
+            }
+            int *copy = (int *)malloc((size_t)z * sizeof(int));
+            if (!copy) {
+                stbi_image_free(px);
+                free(delays);
+                return 0;
+            }
+            for (int i = 0; i < z; i++) {
+                int d = delays ? delays[i] : 100;
+                if (d < 20) d = 100;      /* 0 is common; browsers choose */
+                if (d > 2000) d = 2000;
+                copy[i] = d;
+            }
+            free(delays);
+            ImageId id = adopt_frames(px, w, h, z, copy);
+            if (id <= 0) {
+                stbi_image_free(px);
+                free(copy);
+            }
+            return id;
+        }
+        free(delays);
+        /* A malformed GIF can still have a usable first frame; fall through. */
+    }
+
     int w = 0, h = 0, n = 0;
     unsigned char *px = stbi_load_from_memory(data, len, &w, &h, &n, 4);
     if (!px) return 0;
-    if (w <= 0 || h <= 0 || w > maxdim || h > maxdim) {
+    if (w <= 0 || h <= 0) {
         stbi_image_free(px);
         return 0;
     }
+    px = limit_frames(px, &w, &h, 1, maxdim);
+    if (!px) return 0;
     ImageId id = adopt(px, w, h);
     if (id <= 0) stbi_image_free(px);
     return id;
 }
 
 ImageId image_load_png(const unsigned char *data, int len) {
-    /* 40 px avatar bubbles; keep the old 256 px ceiling for the network path. */
-    return decode_png(data, len, 256);
+    /* Message pictures are shown at up to a few hundred pixels; 1024 keeps a
+     * retina-scale attachment sharp without letting a 4K photo through. */
+    return decode_image(data, len, 1024);
 }
 
 /* Local files attached to a message: read, decode, remember. The cache is by
@@ -142,9 +278,9 @@ ImageId image_load_file(const char *path) {
         static unsigned char buf[8 * 1024 * 1024];
         size_t len = fread(buf, 1, sizeof buf, f);
         fclose(f);
-        /* Screenshots and pasted pictures are the common case, and the decoder
-         * is the PNG-only build: a JPEG simply does not preview. */
-        id = decode_png(buf, (int)len, 1024);
+        /* Screenshots, pasted pictures and GIFs all come through the same
+         * decoder; a JPEG previews just like a PNG now. */
+        id = decode_image(buf, (int)len, 1024);
     }
 
     pthread_mutex_lock(&g_mu);
@@ -202,13 +338,20 @@ static void *worker(void *arg) {
                     g_slots[i].px = g_slots[id].px;
                     g_slots[i].w = g_slots[id].w;
                     g_slots[i].h = g_slots[id].h;
+                    g_slots[i].frames = g_slots[id].frames;
+                    g_slots[i].delays = g_slots[id].delays;
                     g_slots[i].state = IMG_READY;
                     g_slots[i].last_used = ++g_clock;
                     g_slots[id].px = NULL;
+                    g_slots[id].delays = NULL;
                     g_slots[id].state = IMG_FREE;
                 } else {
                     g_slots[i].state = IMG_FAILED;
                 }
+                /* The decode adopted a temporary slot before this one owned
+                 * the pixels; bump again so a UI that already consumed the
+                 * first bump still sees the picture arrive. */
+                g_generation++;
                 break;
             }
         }
@@ -263,6 +406,7 @@ void image_shutdown(void) {
     g_worker_done = false;
     for (int i = 1; i < IMAGE_MAX; i++) {
         free(g_slots[i].px);
+        free(g_slots[i].delays);
         memset(&g_slots[i], 0, sizeof g_slots[i]);
     }
     g_thread_live = false;
@@ -304,13 +448,20 @@ ImageId image_request(const char *url) {
             if (g_slots[i].state != IMG_READY) continue;
             if (g_slots[i].last_used < best) { best = g_slots[i].last_used; slot = i; }
         }
-        if (slot > 0) { free(g_slots[slot].px); g_slots[slot].px = NULL; }
+        if (slot > 0) {
+            free(g_slots[slot].px);
+            free(g_slots[slot].delays);
+            g_slots[slot].px = NULL;
+            g_slots[slot].delays = NULL;
+        }
     }
     if (slot <= 0) { pthread_mutex_unlock(&g_mu); return -1; }
 
     str_cpy(g_slots[slot].url, IMAGE_URL_MAX, url);
     g_slots[slot].state = IMG_QUEUED;
     g_slots[slot].px = NULL;
+    g_slots[slot].delays = NULL;
+    g_slots[slot].frames = 1;
     g_slots[slot].w = g_slots[slot].h = 0;
     g_slots[slot].last_used = ++g_clock;
 
@@ -320,10 +471,16 @@ ImageId image_request(const char *url) {
         g_q_tail = next;
         g_slots[slot].state = IMG_LOADING;
         pthread_cond_signal(&g_cv);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
     }
-    pthread_mutex_unlock(&g_mu);
 
-    return 0;
+    /* Queue full: give the slot back so the next frame can ask again instead
+     * of leaving a request that will never be downloaded. */
+    g_slots[slot].state = IMG_FREE;
+    g_slots[slot].url[0] = '\0';
+    pthread_mutex_unlock(&g_mu);
+    return -1;
 }
 
 const unsigned char *image_pixels(ImageId id, int *w, int *h) {
@@ -341,6 +498,77 @@ const unsigned char *image_pixels(ImageId id, int *w, int *h) {
     }
     pthread_mutex_unlock(&g_mu);
     return px;
+}
+
+int image_frame_count(ImageId id) {
+    if (id <= 0 || id >= IMAGE_MAX) return 0;
+    pthread_mutex_lock(&g_mu);
+    int n = 0;
+    if (g_slots[id].state == IMG_READY) n = g_slots[id].frames;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+int image_frame_delay(ImageId id, int frame) {
+    if (id <= 0 || id >= IMAGE_MAX) return 0;
+    pthread_mutex_lock(&g_mu);
+    int d = 0;
+    if (g_slots[id].state == IMG_READY && frame >= 0 &&
+        frame < g_slots[id].frames) {
+        d = g_slots[id].delays ? g_slots[id].delays[frame] : 100;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return d;
+}
+
+int image_frame_at(ImageId id, double ms) {
+    if (id <= 0 || id >= IMAGE_MAX) return 0;
+    pthread_mutex_lock(&g_mu);
+    int frame = 0;
+    if (g_slots[id].state == IMG_READY && g_slots[id].frames > 1) {
+        double total = 0.0;
+        for (int i = 0; i < g_slots[id].frames; i++)
+            total += g_slots[id].delays ? g_slots[id].delays[i] : 100;
+        if (total > 0.0) {
+            double t = fmod(ms, total);
+            if (t < 0.0) t += total;
+            for (int i = 0; i < g_slots[id].frames; i++) {
+                double d = g_slots[id].delays ? g_slots[id].delays[i] : 100;
+                if (t < d) { frame = i; break; }
+                t -= d;
+                frame = i;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return frame;
+}
+
+const unsigned char *image_frame_pixels(ImageId id, int frame, int *w, int *h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (id <= 0 || id >= IMAGE_MAX) return NULL;
+
+    pthread_mutex_lock(&g_mu);
+    const unsigned char *px = NULL;
+    ImageEntry *e = &g_slots[id];
+    if (e->state == IMG_READY && frame >= 0 && frame < e->frames) {
+        e->last_used = ++g_clock;
+        px = e->px + (size_t)frame * (size_t)e->w * (size_t)e->h * 4u;
+        if (w) *w = e->w;
+        if (h) *h = e->h;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return px;
+}
+
+bool image_animation_active(void) {
+    pthread_mutex_lock(&g_mu);
+    bool any = false;
+    for (int i = 1; i < IMAGE_MAX && !any; i++)
+        if (g_slots[i].state == IMG_READY && g_slots[i].frames > 1) any = true;
+    pthread_mutex_unlock(&g_mu);
+    return any;
 }
 
 bool image_write_test_png(const char *path) {
@@ -396,6 +624,56 @@ bool image_selftest(void) {
     } else if (!px) {
         fprintf(stderr, "image: decoded image is not readable\n");
     }
-    if (ok) printf("image self-test: ok (PNG decode, cache lookup)\n");
+
+    /* An animated GIF: two 8x8 frames (red, green), 100 ms each. */
+    static const unsigned char gif[] = {
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x08, 0x00, 0x08, 0x00, 0x81, 0x00,
+        0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x21, 0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45,
+        0x32, 0x2e, 0x30, 0x03, 0x01, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x00,
+        0x0a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08,
+        0x00, 0x00, 0x08, 0x0f, 0x00, 0x01, 0x08, 0x1c, 0x48, 0xb0, 0xa0, 0xc1,
+        0x83, 0x08, 0x13, 0x2a, 0x4c, 0x18, 0x10, 0x00, 0x21, 0xf9, 0x04, 0x01,
+        0x0a, 0x00, 0x01, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08,
+        0x00, 0x81, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x08, 0x0f, 0x00, 0x01, 0x08, 0x1c, 0x48, 0xb0, 0xa0, 0xc1,
+        0x83, 0x08, 0x13, 0x2a, 0x4c, 0x18, 0x10, 0x00, 0x3b,
+    };
+    ImageId gid = image_load_png(gif, (int)sizeof gif);
+    if (gid <= 0) {
+        fprintf(stderr, "image: GIF decode failed\n");
+        return false;
+    }
+    if (image_frame_count(gid) != 2) {
+        fprintf(stderr, "image: GIF has %d frame(s), wanted 2\n",
+                image_frame_count(gid));
+        ok = false;
+    }
+    int gw = 0, gh = 0;
+    const unsigned char *f0 = image_frame_pixels(gid, 0, &gw, &gh);
+    const unsigned char *f1 = image_frame_pixels(gid, 1, &gw, &gh);
+    if (!f0 || !f1 || gw != 8 || gh != 8) {
+        fprintf(stderr, "image: GIF frames are not readable\n");
+        ok = false;
+    } else if (f0[0] < 200 || f1[1] < 200) {
+        fprintf(stderr, "image: GIF frame colours are wrong (%u,%u,%u / %u,%u,%u)\n",
+                f0[0], f0[1], f0[2], f1[0], f1[1], f1[2]);
+        ok = false;
+    }
+    if (image_frame_delay(gid, 0) != 100) {
+        fprintf(stderr, "image: GIF delay is %d ms, wanted 100\n",
+                image_frame_delay(gid, 0));
+        ok = false;
+    }
+    if (image_frame_at(gid, 50.0) != 0 || image_frame_at(gid, 150.0) != 1) {
+        fprintf(stderr, "image: GIF frame timing is wrong\n");
+        ok = false;
+    }
+    if (!image_animation_active()) {
+        fprintf(stderr, "image: the GIF did not report an active animation\n");
+        ok = false;
+    }
+
+    if (ok) printf("image self-test: ok (PNG/GIF decode, animation, cache)\n");
     return ok;
 }

@@ -91,6 +91,7 @@ APP_CPPFLAGS := -Isrc -Isrc/net -Ivendor -Ivendor/cjson -Ivendor/stb \
 COMMON_SRC := \
     src/main.c \
     src/ui.c \
+    src/markdown.c \
     src/render.c \
     src/gfx.c \
     src/font.c \

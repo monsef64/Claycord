@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -289,6 +290,20 @@ static void handle_key_release(Platform *p, XKeyEvent *ke) {
 
 /* ---- clipboard ----------------------------------------------------------- */
 
+/* Wait (briefly) for the SelectionNotify answering our request. A paste that
+ * never answers must not freeze the UI thread. */
+static bool selection_wait(X11 *x, Atom prop) {
+    for (int i = 0; i < 200; i++) {
+        XEvent ev;
+        while (XCheckTypedWindowEvent(x->dpy, x->win, SelectionNotify, &ev)) {
+            if (ev.xselection.property == None) return false;
+            if (ev.xselection.property == prop) return true;
+        }
+        usleep(2000);
+    }
+    return false;
+}
+
 static bool read_selection(X11 *x, Atom prop, char *out, size_t out_sz) {
     Atom type = None;
     int format = 0;
@@ -311,6 +326,139 @@ static bool read_selection(X11 *x, Atom prop, char *out, size_t out_sz) {
     return n > 0;
 }
 
+/* The whole property as bytes. Used for images, which do not fit the text
+ * helper's fixed buffer. */
+static unsigned char *selection_bytes(X11 *x, Atom prop, size_t *len) {
+    Atom type = None;
+    int format = 0;
+    unsigned long nitems = 0, after = 0;
+    unsigned char *data = NULL;
+    long words = (long)((64u * 1024u * 1024u) / 4u);
+
+    *len = 0;
+    if (XGetWindowProperty(x->dpy, x->win, prop, 0, words, True,
+                           AnyPropertyType, &type, &format, &nitems, &after,
+                           &data) != Success || !data) {
+        if (data) XFree(data);
+        XDeleteProperty(x->dpy, x->win, prop);
+        return NULL;
+    }
+    unsigned char *copy = NULL;
+    if (format == 8 && nitems > 0 && after == 0) {
+        copy = malloc(nitems);
+        if (copy) {
+            memcpy(copy, data, nitems);
+            *len = nitems;
+        }
+    }
+    XFree(data);
+    XDeleteProperty(x->dpy, x->win, prop);
+    return copy;
+}
+
+static Atom *selection_atoms(X11 *x, Atom prop, int *count) {
+    Atom type = None;
+    int format = 0;
+    unsigned long nitems = 0, after = 0;
+    unsigned char *data = NULL;
+
+    *count = 0;
+    if (XGetWindowProperty(x->dpy, x->win, prop, 0, 256, True, XA_ATOM,
+                           &type, &format, &nitems, &after, &data) != Success ||
+        !data || format != 32 || nitems == 0 || after != 0) {
+        if (data) XFree(data);
+        XDeleteProperty(x->dpy, x->win, prop);
+        return NULL;
+    }
+    Atom *copy = malloc(nitems * sizeof *copy);
+    if (copy) {
+        memcpy(copy, data, nitems * sizeof *copy);
+        *count = (int)nitems;
+    }
+    XFree(data);
+    XDeleteProperty(x->dpy, x->win, prop);
+    return copy;
+}
+
+static bool atom_has(const Atom *a, int n, Atom want) {
+    for (int i = 0; i < n; i++)
+        if (a[i] == want) return true;
+    return false;
+}
+
+/* file://host/path -> /path, with %XX escapes decoded. */
+static bool uri_path(const char *p, size_t len, char *out, size_t cap) {
+    if (!p || len <= 7 || strncmp(p, "file://", 7) != 0 || cap == 0) return false;
+    const char *path = p + 7;
+    size_t plen = len - 7;
+    if (plen >= 10 && strncmp(path, "localhost/", 10) == 0) {
+        path += 9;
+        plen -= 9;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < plen && o + 1 < cap; i++) {
+        if (path[i] == '%' && i + 2 < plen) {
+            char hex[3] = {path[i + 1], path[i + 2], 0};
+            char *end = NULL;
+            long v = strtol(hex, &end, 16);
+            if (end && *end == 0) {
+                out[o++] = (char)v;
+                i += 2;
+                continue;
+            }
+        }
+        out[o++] = path[i];
+    }
+    out[o] = '\0';
+    return o > 0;
+}
+
+/* text/uri-list is one URI per line; x-special/gnome-copied-files starts with
+ * "copy" or "cut" and then carries the same list. Anything that is not a local
+ * file (http:// from a copied link) is ignored, so the text paste still works. */
+static int parse_uri_list(const char *list, size_t len, char (*out)[512], int max) {
+    int n = 0;
+    const char *p = list, *end = list + len;
+    while (p < end && n < max) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *line_end = eol ? eol : end;
+        size_t l = (size_t)(line_end - p);
+        while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == ' ' || p[l - 1] == '\t'))
+            l--;
+        if (l > 7 && p[0] != '#' && uri_path(p, l, out[n], 512)) n++;
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return n;
+}
+
+static bool save_clipboard_image(const unsigned char *data, size_t len,
+                                 const char *ext, char *out, size_t cap) {
+    if (!data || len == 0 || !ext || !ext[0]) return false;
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    char tmpl[600];
+    snprintf(tmpl, sizeof tmpl, "%s/%sXXXXXX%s", dir, PLATFORM_PASTE_PREFIX, ext);
+    int fd = mkstemps(tmpl, (int)strlen(ext));
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w <= 0) {
+            close(fd);
+            unlink(tmpl);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        unlink(tmpl);
+        return false;
+    }
+    snprintf(out, cap, "%s", tmpl);
+    return true;
+}
+
 static bool clipboard_get(Platform *p, char *out, size_t out_sz) {
     X11 *x = p->impl;
     if (!x || !out || out_sz == 0) return false;
@@ -322,19 +470,71 @@ static bool clipboard_get(Platform *p, char *out, size_t out_sz) {
 
     XConvertSelection(x->dpy, clip, utf8, prop, x->win, CurrentTime);
     XFlush(x->dpy);
+    if (!selection_wait(x, prop)) return false;
+    bool ok = read_selection(x, prop, out, out_sz);
+    XDeleteProperty(x->dpy, x->win, prop);
+    return ok;
+}
 
-    /* Bounded wait: a paste that never answers must not freeze the UI thread. */
-    for (int i = 0; i < 200; i++) {
-        XEvent ev;
-        if (XCheckTypedWindowEvent(x->dpy, x->win, SelectionNotify, &ev)) {
-            if (ev.xselection.property == (Atom)None) return false;
-            bool ok = read_selection(x, ev.xselection.property, out, out_sz);
-            XDeleteProperty(x->dpy, x->win, ev.xselection.property);
-            return ok;
+int platform_clipboard_get_files(Platform *p, char (*out)[512], int max) {
+    X11 *x = p ? p->impl : NULL;
+    if (!x || !out || max <= 0) return 0;
+
+    Atom clip = intern(x->dpy, "CLIPBOARD");
+    Atom targets = intern(x->dpy, "TARGETS");
+    Atom prop = intern(x->dpy, "CLAYCORD_CLIPBOARD_FILES");
+
+    XConvertSelection(x->dpy, clip, targets, prop, x->win, CurrentTime);
+    XFlush(x->dpy);
+    if (!selection_wait(x, prop)) return 0;
+    int nt = 0;
+    Atom *have = selection_atoms(x, prop, &nt);
+    if (!have) return 0;
+
+    int result = 0;
+    Atom uri_list = intern(x->dpy, "text/uri-list");
+    Atom gnome = intern(x->dpy, "x-special/gnome-copied-files");
+    Atom files_target = atom_has(have, nt, uri_list) ? uri_list
+                        : atom_has(have, nt, gnome) ? gnome : None;
+    if (files_target != None) {
+        XConvertSelection(x->dpy, clip, files_target, prop, x->win, CurrentTime);
+        XFlush(x->dpy);
+        if (selection_wait(x, prop)) {
+            size_t n = 0;
+            unsigned char *data = selection_bytes(x, prop, &n);
+            if (data) {
+                result = parse_uri_list((const char *)data, n, out, max);
+                free(data);
+            }
         }
-        usleep(2000);
+        if (result > 0) {
+            free(have);
+            return result;
+        }
     }
-    return false;
+
+    /* A screenshot or "Copy image": ask for the picture bytes and drop them
+     * into the same private temp file an attachment uses. */
+    static const struct { const char *mime; const char *ext; } images[] = {
+        {"image/png", ".png"}, {"image/jpeg", ".jpg"},
+        {"image/jpg", ".jpg"}, {"image/gif", ".gif"},
+    };
+    for (size_t i = 0; i < sizeof images / sizeof images[0]; i++) {
+        Atom want = intern(x->dpy, images[i].mime);
+        if (!atom_has(have, nt, want)) continue;
+        XConvertSelection(x->dpy, clip, want, prop, x->win, CurrentTime);
+        XFlush(x->dpy);
+        if (!selection_wait(x, prop)) continue;
+        size_t n = 0;
+        unsigned char *data = selection_bytes(x, prop, &n);
+        if (!data) continue;
+        if (save_clipboard_image(data, n, images[i].ext, out[0], 512)) result = 1;
+        free(data);
+        if (result) break;
+    }
+
+    free(have);
+    return result;
 }
 
 static bool clipboard_set(Platform *p, const char *text, size_t len) {
@@ -547,32 +747,13 @@ static void drop_push(X11 *x, const char *uri_list) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
-        if (len > 7 && strncmp(p, "file://", 7) == 0) {
-            const char *path = p + 7;
-            size_t plen = len - 7;
-            if (plen > 9 && strncmp(path, "localhost/", 10) == 0) {
-                path += 9;
-                plen -= 9;
-            }
+        char path[512];
+        if (uri_path(p, len, path, sizeof path)) {
             int next = (x->drop_tail + 1) % 8;
             if (next != x->drop_head) {
-                char *out = x->drops[x->drop_tail];
-                size_t o = 0;
-                for (size_t i = 0; i < plen && o + 1 < 512; i++) {
-                    if (path[i] == '%' && i + 2 < plen) {
-                        char hex[3] = {path[i + 1], path[i + 2], 0};
-                        char *end = NULL;
-                        long v = strtol(hex, &end, 16);
-                        if (end && *end == 0) {
-                            out[o++] = (char)v;
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    out[o++] = path[i];
-                }
-                out[o] = '\0';
-                if (o > 0) x->drop_tail = next;
+                snprintf(x->drops[x->drop_tail], sizeof x->drops[x->drop_tail],
+                         "%s", path);
+                x->drop_tail = next;
             }
         }
         if (!eol) break;

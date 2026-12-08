@@ -1,5 +1,6 @@
 /*
- * imagecache.h - a tiny image cache for avatars and server icons.
+ * imagecache.h - the background image store: avatars, icons, attachments,
+ * embed pictures and animated GIFs.
  *
  * Discord sends avatars and guild icons as *hashes* on the user/guild object;
  * the pixels live on the CDN. The UI thread must never block on a network
@@ -7,8 +8,9 @@
  * and returns an id immediately, the worker downloads + decodes it in the
  * background, and image_pixels() starts returning data a frame or two later.
  *
- * Decoding is PNG (stb_image, PNG-only build) because Discord's CDN always
- * serves PNG when the URL asks for it (?size=64).
+ * PNG, JPEG and GIF are decoded (stb_image). A GIF keeps every frame and its
+ * per-frame delay, so the UI can ask for the frame that should be showing at a
+ * given time; still images have one frame.
  */
 #ifndef CLAYCORD_IMAGECACHE_H
 #define CLAYCORD_IMAGECACHE_H
@@ -37,16 +39,34 @@ ImageId image_request(const char *url);
  * is not ready (or is not an id this cache handed out). */
 const unsigned char *image_pixels(ImageId id, int *w, int *h);
 
+/* Number of frames: 1 for a still image, more for an animated GIF. */
+int image_frame_count(ImageId id);
+
+/* Delay of one frame, in milliseconds (already clamped to a sane range). */
+int image_frame_delay(ImageId id, int frame);
+
+/* Frame that should be visible at `ms` milliseconds into the animation. */
+int image_frame_at(ImageId id, double ms);
+
+/* Pixels of one frame: RGBA8, w*h*4 bytes, top row first. */
+const unsigned char *image_frame_pixels(ImageId id, int frame, int *w, int *h);
+
+/* True while at least one ready image is animated, so the frame loop knows it
+ * has to keep drawing. */
+bool image_animation_active(void);
+
 /* Bumped every time an image finishes decoding, so a frame loop can tell that
  * something new arrived without comparing every slot. */
 unsigned long image_generation(void);
 
-/* Decode a PNG that is already in memory (used by --self-test, and by the
- * worker internally). Returns a new id, or 0 on failure. */
+/* Decode PNG/JPEG/GIF bytes already in memory (used by --self-test, and by
+ * the worker internally). Returns a new id, or 0 on failure. The historic
+ * name is kept because avatars and icons still funnel through it. */
 ImageId image_load_png(const unsigned char *data, int len);
 
-/* Decode a PNG from the local disk, for attachment previews. Cached by path,
- * including failures (0). Images larger than 1024 px on a side are refused. */
+/* Decode an image from the local disk, for attachment previews. Cached by
+ * path, including failures (0). Images larger than 1024 px on a side are
+ * refused. */
 ImageId image_load_file(const char *path);
 
 /* Write a tiny PNG the self-test can attach; used by --self-test to exercise

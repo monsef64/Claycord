@@ -20,6 +20,7 @@
 #include "gfx.h"
 #include "emoji.h"
 #include "imagecache.h"
+#include "markdown.h"
 #include "render.h"
 #include "state.h"
 #include "profile.h"
@@ -55,6 +56,19 @@ static Platform *g_pl;
 static double g_time;
 static float g_scale;
 static float g_scale_override;
+
+/* ---- palette reveal ------------------------------------------------------
+ * A theme switch spreads out from the control that was clicked: the previous
+ * frame is kept and the fully-new palette is revealed inside a growing circle.
+ * ui_frame() starts this as soon as theme_set() has left a transition behind,
+ * so it also covers a theme chosen with --theme/CLAYCORD_UI_THEME_SWITCH. */
+#define REVEAL_SECONDS 0.45f
+static unsigned char *g_reveal_from;
+static size_t g_reveal_cap;
+static int g_reveal_w, g_reveal_h;
+static bool g_reveal_active;
+static float g_reveal_t;
+static float g_reveal_ox = -1.0f, g_reveal_oy = -1.0f;
 
 static int  g_focus = F_TOKEN;
 static bool g_focus_requested;
@@ -106,14 +120,44 @@ enum { IMG_CLIP_NONE = 0, IMG_CLIP_SIDEBAR, IMG_CLIP_MESSAGES };
 
 typedef struct {
     Clay_ElementId id;
-    char url[200];
+    char url[384];
     char path[ATTACH_PATH_MAX];  /* local file (attachment previews) */
+    char link[384];              /* click opens this URL in the preview */
     int clip;
     float radius;   /* < 0 means "circle": radius = half the drawn width */
+    bool fit;       /* letterbox inside the box instead of stretching */
 } UIImageSlot;
 
 static UIImageSlot g_img[IMG_MAX];
 static int g_img_count;
+
+/* ---- rich text -----------------------------------------------------------
+ * Clay draws text in one style, so message bodies are parsed and wrapped by
+ * src/markdown.c and painted after Clay, exactly like the text fields. Each
+ * body owns a placeholder element (which reserves its height in the scroll
+ * container) and a slot pairing that element with the laid-out text. The
+ * arena is reset every frame; a body that does not fit falls back to Clay's
+ * plain text rather than disappearing. */
+#define MD_SLOTS 256
+#define MD_ARENA_BYTES (8u * 1024u * 1024u)
+
+typedef struct {
+    Clay_ElementId id;
+    const MdText *text;
+} MdSlot;
+
+static MdSlot g_md[MD_SLOTS];
+static int g_md_count;
+static char g_md_mem[MD_ARENA_BYTES];
+static MdArena g_md_arena;
+
+/* Width of the text column inside one message row, recomputed when the frame
+ * starts; Markdown needs a width before Clay has laid anything out. */
+static float g_msg_text_width;
+
+/* True when an animated GIF was drawn in the message viewport last frame, so
+ * the frame loop keeps ticking. */
+static bool g_anim_visible;
 
 static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
 
@@ -152,9 +196,16 @@ typedef struct {
 static LoginSubmission g_last_login;
 static bool g_login_capture;
 
-/* The picture preview: one path, opened by clicking an attached image and
- * closed with a click or Escape. */
+/* The picture preview: one local path or one CDN url, opened by clicking a
+ * picture. Clicking the picture keeps it open; a click outside (or Escape)
+ * closes it. `g_preview_pic`/`g_preview_has_pic` describe the element that was
+ * laid out last frame, so the click router can tell inside from outside before
+ * the new layout exists. */
 static char g_preview[ATTACH_PATH_MAX];
+static char g_preview_url[384];
+static Clay_ElementId g_preview_pic;
+static bool g_preview_has_pic;
+static bool g_preview_loading;
 /* True while a drag hovers the window, so the list can show where it lands. */
 static bool g_drop_hint;
 static bool g_test_sent;
@@ -222,9 +273,30 @@ static void attach_remove(int idx) {
     g_attach_count--;
 }
 
+static void preview_close(void) {
+    g_preview[0] = '\0';
+    g_preview_url[0] = '\0';
+    g_preview_has_pic = false;
+    g_preview_loading = false;
+}
+
+static void preview_open_local(const char *path) {
+    snprintf(g_preview, sizeof g_preview, "%s", path ? path : "");
+    g_preview_url[0] = '\0';
+    g_preview_has_pic = false;
+    g_preview_loading = false;
+}
+
+static void preview_open_remote(const char *url) {
+    g_preview[0] = '\0';
+    str_cpy(g_preview_url, sizeof g_preview_url, url ? url : "");
+    g_preview_has_pic = false;
+    g_preview_loading = false;
+}
+
 static void attach_clear(void) {
     g_attach_count = 0;
-    g_preview[0] = '\0';
+    preview_close();
 }
 
 static const char *attach_label(int idx) {
@@ -264,6 +336,8 @@ static Clay_ElementId img_slot(const char *url, int clip, float radius) {
     g_img[i].id = Clay_GetElementIdWithIndex(CLAY_STRING("Img"), (uint32_t)i);
     g_img[i].clip = clip;
     g_img[i].radius = radius;
+    g_img[i].fit = false;
+    g_img[i].link[0] = '\0';
     str_cpy(g_img[i].url, sizeof g_img[i].url, url ? url : "");
     g_img[i].path[0] = '\0';
     if (url && url[0]) image_request(url);
@@ -278,10 +352,37 @@ static Clay_ElementId img_slot_file(const char *path, int clip, float radius) {
     g_img[i].id = Clay_GetElementIdWithIndex(CLAY_STRING("Img"), (uint32_t)i);
     g_img[i].clip = clip;
     g_img[i].radius = radius;
+    g_img[i].fit = false;
+    g_img[i].link[0] = '\0';
     g_img[i].url[0] = '\0';
     str_cpy(g_img[i].path, sizeof g_img[i].path, path ? path : "");
     if (path && path[0]) image_load_file(path);
     return g_img[i].id;
+}
+
+/* A picture inside a message: it is letterboxed in its box (the box follows
+ * the attachment's aspect ratio) and a click opens it full-size. */
+static Clay_ElementId img_slot_link(const char *url, int clip, float radius,
+                                    bool fit, const char *link) {
+    int i = g_img_count;
+    Clay_ElementId id = img_slot(url, clip, radius);
+    if (i < IMG_MAX && g_img_count == i + 1) {
+        g_img[i].fit = fit;
+        str_cpy(g_img[i].link, sizeof g_img[i].link, link ? link : "");
+    }
+    return id;
+}
+
+/* Same idea for a local file (the preview of a dropped/attached picture). */
+static Clay_ElementId img_slot_file_link(const char *path, int clip, float radius,
+                                         bool fit, const char *link) {
+    int i = g_img_count;
+    Clay_ElementId id = img_slot_file(path, clip, radius);
+    if (i < IMG_MAX && g_img_count == i + 1) {
+        g_img[i].fit = fit;
+        str_cpy(g_img[i].link, sizeof g_img[i].link, link ? link : "");
+    }
+    return id;
 }
 
 /* Is there a picture behind this attachment? Drives the thumbnail and the
@@ -357,8 +458,7 @@ static const char *fs(const char *fmt, ...) {
 static float ui_f(float v) { return v * g_scale; }
 
 static float scale_for_height(int height) {
-    /* 800 px tall is the design size. */
-    float s = (float)height / 800.0f;
+    float s = (float)height / UI_SCALE_BASE_H;
     if (s < 0.85f) s = 0.85f;
     if (s > 1.6f) s = 1.6f;
     return s;
@@ -635,11 +735,71 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 /* One id per saved login, and one to forget it: 16..23 and 24..31. */
 #define ACT_PROFILE       16
 #define ACT_PROFILE_FORGET (ACT_PROFILE + PROFILE_MAX)
-/* Clicking an attached picture: 48..51 open it, 52 closes the overlay. */
+/* Clicking an attached picture: 48..51 open it. */
 #define ACT_ATTACH_PREVIEW 48
-#define ACT_PREVIEW_CLOSE  (ACT_ATTACH_PREVIEW + ATTACH_MAX)
+/* Emoji picker: 64..64+EMOJI_PICKER_COUNT-1 insert, then attach/close. */
+#define ACT_EMOJI_INSERT  64
+#define ACT_EMOJI_ATTACH  (ACT_EMOJI_INSERT + 64)
+#define ACT_EMOJI_CLOSE   (ACT_EMOJI_ATTACH + 1)
+
+/* A compact, fixed palette of unicode emoji for the picker. The emoji font
+ * draws them as pictures; there is no network involved and no ordering that
+ * depends on the locale. */
+static const char *const EMOJI_PICKER[] = {
+    "\xF0\x9F\x98\x80", /* grinning */
+    "\xF0\x9F\x98\x82", /* joy */
+    "\xF0\x9F\xA4\xA3", /* rofl */
+    "\xF0\x9F\x98\x8A", /* blush */
+    "\xF0\x9F\x98\x8D", /* heart eyes */
+    "\xF0\x9F\x98\x98", /* kiss */
+    "\xF0\x9F\x98\x8E", /* cool */
+    "\xF0\x9F\xA4\x94", /* thinking */
+    "\xF0\x9F\x98\x85", /* sweat smile */
+    "\xF0\x9F\x98\xAD", /* sob */
+    "\xF0\x9F\x98\xA2", /* cry */
+    "\xF0\x9F\x98\xA1", /* rage */
+    "\xF0\x9F\xA5\xBA", /* pleading */
+    "\xF0\x9F\x98\xB4", /* sleep */
+    "\xF0\x9F\xA4\xAF", /* exploding head */
+    "\xF0\x9F\xA5\xB3", /* party face */
+    "\xF0\x9F\x91\x8D", /* thumbs up */
+    "\xF0\x9F\x91\x8E", /* thumbs down */
+    "\xF0\x9F\x91\x8F", /* clap */
+    "\xF0\x9F\x99\x8F", /* pray */
+    "\xF0\x9F\x92\xAA", /* muscle */
+    "\xF0\x9F\x91\x80", /* eyes */
+    "\xF0\x9F\xA4\x9D", /* handshake */
+    "\xE2\x9C\x8C\xEF\xB8\x8F", /* victory */
+    "\xF0\x9F\x91\x8B", /* wave */
+    "\xF0\x9F\x99\x8C", /* raised hands */
+    "\xF0\x9F\x94\xA5", /* fire */
+    "\xE2\x9C\xA8", /* sparkles */
+    "\xF0\x9F\x8E\x89", /* tada */
+    "\xF0\x9F\x92\xAF", /* hundred */
+    "\xE2\x9D\xA4\xEF\xB8\x8F", /* heart */
+    "\xF0\x9F\x92\x94", /* broken heart */
+    "\xE2\xAD\x90", /* star */
+    "\xF0\x9F\x8C\x9F", /* glowing star */
+    "\xE2\x9C\x85", /* check */
+    "\xE2\x9D\x8C", /* cross */
+    "\xE2\x9A\xA0\xEF\xB8\x8F", /* warning */
+    "\xE2\x9D\x93", /* question */
+    "\xE2\x9D\x97", /* exclamation */
+    "\xF0\x9F\x92\xA1", /* bulb */
+    "\xF0\x9F\x93\x8C", /* pin */
+    "\xF0\x9F\x8E\xB5", /* music */
+    "\xE2\x98\x95", /* coffee */
+    "\xF0\x9F\x8D\x95", /* pizza */
+    "\xF0\x9F\x8D\xBA", /* beer */
+    "\xF0\x9F\x90\xB1", /* cat */
+    "\xF0\x9F\x90\xB6", /* dog */
+    "\xF0\x9F\x8C\x88", /* rainbow */
+};
+#define EMOJI_PICKER_COUNT \
+    ((int)(sizeof EMOJI_PICKER / sizeof EMOJI_PICKER[0]))
 
 static int g_pending_action;
+static bool g_emoji_open;
 
 /* Saved logins, decrypted once at startup (and after any change). */
 static Profile g_profiles[PROFILE_MAX];
@@ -660,6 +820,7 @@ static void on_hover(Clay_ElementId id, Clay_PointerData pd, void *userData) {
 /* Forward: build_main() lays these out before their bodies in the file. */
 static void build_preview(void);
 static void build_drop_hint(void);
+static void build_emoji_picker(void);
 static bool attach_is_image(int idx);
 
 /* ---- login screen -------------------------------------------------------- */
@@ -1111,6 +1272,306 @@ static const char *reaction_label(const Reaction *r) {
     return fs("%s %d", r->emoji[0] ? r->emoji : "?", r->count);
 }
 
+/* ---- rich message bodies ------------------------------------------------- */
+
+static MdColors md_theme_colors(void) {
+    MdColors c;
+    c.text = color(T_TEXT_NORMAL);
+    c.muted = color(T_TEXT_MUTED);
+    c.accent = color(T_ACCENT);
+    c.code_bg = color(T_BG_COMPOSER);
+    c.code_text = color(T_TEXT_BRIGHT);
+    c.spoiler = color(T_TEXT_MUTED);
+    c.quote_bar = color(T_ACCENT_SOFT);
+    return c;
+}
+
+static bool md_slot_add(const MdText *t, Clay_ElementId *out) {
+    if (!t || g_md_count >= MD_SLOTS) return false;
+    MdSlot *s = &g_md[g_md_count];
+    s->id = Clay_GetElementIdWithIndex(CLAY_STRING("MdText"),
+                                       (uint32_t)g_md_count);
+    s->text = t;
+    g_md_count++;
+    *out = s->id;
+    return true;
+}
+
+/* Reserve room for a Markdown body at `width` pixels. The element itself is
+ * empty: the painted glyphs arrive after render_clay(), which is what lets
+ * message rows keep one style per span without Clay knowing about styles. */
+static void md_block(const char *src, int px, float width) {
+    if (!src || !src[0] || width < 8.0f) return;
+    MdText *t = md_layout(&g_md_arena, src, -1, px, width);
+    Clay_ElementId id;
+    if (t && md_slot_add(t, &id)) {
+        CLAY(id, {.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                        CLAY_SIZING_FIXED(t->height)}}}) {
+        }
+        return;
+    }
+    /* Arena full (or nothing drawable): keep the message readable. */
+    CLAY_TEXT(DSTR(fs("%s", src)), CLAY_TEXT_CONFIG(
+        {.fontSize = (uint16_t)px, .textColor = slot(T_TEXT_NORMAL),
+         .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+}
+
+/* Choose the on-screen box for a picture. Known dimensions keep their aspect
+ * ratio inside max_w x max_h; unknown ones get a 16:9 preview slot that the
+ * decoder fills when the download lands. Tiny images are lifted to a legible
+ * thumbnail, the way Discord does. */
+static void image_box_size(int iw, int ih, float max_w, float max_h,
+                           float *out_w, float *out_h) {
+    float w, h;
+    if (iw > 0 && ih > 0) {
+        w = (float)iw;
+        h = (float)ih;
+        float sc = 1.0f;
+        if (w > max_w) sc = max_w / w;
+        if (h * sc > max_h) sc = max_h / h;
+        w *= sc;
+        h *= sc;
+        if (w < ui_f(48) && h < ui_f(48) && max_w >= ui_f(48)) {
+            float up = ui_f(48) / (w < h ? w : h);
+            w *= up;
+            h *= up;
+        }
+    } else {
+        w = max_w < ui_f(300) ? max_w : ui_f(300);
+        h = w * 9.0f / 16.0f;
+        if (h > max_h) {
+            h = max_h;
+            w = h * 16.0f / 9.0f;
+        }
+    }
+    if (w > max_w) w = max_w;
+    if (h > max_h) h = max_h;
+    if (w < ui_f(32)) w = ui_f(32);
+    if (h < ui_f(24)) h = ui_f(24);
+    *out_w = w;
+    *out_h = h;
+}
+
+static void image_element(const char *url, int iw, int ih, float max_w,
+                          float max_h, const char *link) {
+    if (!url || !url[0]) return;
+    float dw, dh;
+    image_box_size(iw, ih, max_w, max_h, &dw, &dh);
+    Clay_ElementId id = img_slot_link(url, IMG_CLIP_MESSAGES, ui_f(4), true,
+                                      link);
+    CLAY(id, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
+                                    CLAY_SIZING_FIXED(dh)}},
+              .backgroundColor = slot(T_BG_INPUT),
+              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+        /* Pixels come from draw_images(). */
+    }
+}
+
+/* A non-picture attachment: the name, its size, and a paperclip. */
+static void attachment_block(const Attachment *a, float max_w) {
+    if (attachment_is_image(a)) {
+        image_element(a->url, a->width, a->height, max_w, ui_f(320), a->url);
+        return;
+    }
+    char size[24] = "";
+    if (a->size >= 1024 * 1024)
+        snprintf(size, sizeof size, "%.1f MB", (double)a->size / (1024.0 * 1024.0));
+    else if (a->size >= 1024)
+        snprintf(size, sizeof size, "%.0f KB", (double)a->size / 1024.0);
+    else if (a->size > 0)
+        snprintf(size, sizeof size, "%ld B", a->size);
+
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
+                             .padding = {ui_f(9), ui_f(9), ui_f(5), ui_f(5)},
+                             .childGap = (uint16_t)ui_f(6),
+                             .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                CLAY_ALIGN_Y_CENTER}},
+                  .backgroundColor = slot(T_BG_INPUT),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(5)),
+                  .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        CLAY_TEXT(CLAY_STRING("\xF0\x9F\x93\x8E"), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_MUTED)}));
+        CLAY_TEXT(DSTR(a->filename[0] ? a->filename : "attachment"),
+                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(13),
+                                    .textColor = slot(T_TEXT_NORMAL)}));
+        if (size[0]) {
+            CLAY_TEXT(DSTR(size), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+        }
+    }
+}
+
+/* An embed's accent: the colour the bot chose, or the theme's accent. */
+static Clay_Color embed_accent(const Embed *e) {
+    if (e->color) {
+        return (Clay_Color){(float)((e->color >> 16) & 0xFF),
+                            (float)((e->color >> 8) & 0xFF),
+                            (float)(e->color & 0xFF), 255.0f};
+    }
+    return slot(T_ACCENT);
+}
+
+static bool url_has_suffix(const char *url, const char *ext) {
+    if (!url || !url[0]) return false;
+    size_t n = strcspn(url, "?#");
+    size_t e = strlen(ext);
+    if (n < e) return false;
+    return strncasecmp(url + n - e, ext, e) == 0;
+}
+
+/* A GIF / picture preview: Discord marks it "gifv", "image" or "video" and
+ * shows the media on its own, without the link-preview card around it. */
+static bool embed_is_media(const Embed *e) {
+    if (!e) return false;
+    if (!strcasecmp(e->type, "gifv") || !strcasecmp(e->type, "image") ||
+        !strcasecmp(e->type, "video"))
+        return true;
+    /* Some bots omit the type. A lone .gif with no card text is still a GIF,
+     * so render it like one instead of wrapping it in a title/footer card. */
+    if (e->image_url[0] && !e->title[0] && !e->description[0] &&
+        !e->author[0] && !e->footer[0] &&
+        (url_has_suffix(e->image_url, ".gif") ||
+         url_has_suffix(e->url, ".gif")))
+        return true;
+    return false;
+}
+
+static bool message_has_media_embed(const Message *m) {
+    for (int i = 0; i < m->embed_count; i++)
+        if (embed_is_media(&m->embeds[i])) return true;
+    return false;
+}
+
+/* True when the whole body is one or more bare URLs. Discord hides that text
+ * when the preview already shows the picture, so a message that is only a GIF
+ * link must not display the link above the GIF. */
+static bool text_is_only_urls(const char *s) {
+    bool any = false;
+    while (s && *s) {
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (!*s) break;
+        if (*s == '<') {
+            s++;
+            if (strncmp(s, "http://", 7) != 0 && strncmp(s, "https://", 8) != 0)
+                return false;
+            while (*s && *s != '>' && *s != ' ' && *s != '\t' &&
+                   *s != '\r' && *s != '\n')
+                s++;
+            if (*s != '>') return false;
+            s++;
+            any = true;
+            continue;
+        }
+        if (strncmp(s, "http://", 7) != 0 && strncmp(s, "https://", 8) != 0)
+            return false;
+        any = true;
+        while (*s && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') s++;
+    }
+    return any;
+}
+
+static void embed_text_column(const Embed *e, float text_w) {
+    if (e->author[0]) {
+        CLAY_TEXT(DSTR(e->author), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED),
+             .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+    }
+    if (e->title[0]) {
+        CLAY_TEXT(DSTR(e->title), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(15), .textColor = slot(T_TEXT_BRIGHT),
+             .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+    }
+    if (e->description[0])
+        md_block(e->description, (int)ui_f(14), text_w);
+
+    for (int i = 0; i < e->field_count; i++) {
+        const EmbedField *f = &e->fields[i];
+        if (f->name[0]) {
+            CLAY_TEXT(DSTR(f->name), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(12), .textColor = slot(T_TEXT_BRIGHT),
+                 .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+        }
+        if (f->value[0]) {
+            CLAY_TEXT(DSTR(f->value), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_NORMAL),
+                 .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+        }
+    }
+
+    if (e->image_url[0])
+        image_element(e->image_url, e->image_w, e->image_h, text_w,
+                      ui_f(240), e->image_url);
+
+    if (e->footer[0]) {
+        CLAY_TEXT(DSTR(e->footer), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED),
+             .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+    }
+}
+
+/* One embed card: accent rule, author/title/description, fields, picture and
+ * footer, with the thumbnail on the right when Discord sent one. Media embeds
+ * (GIFs and single pictures) skip the card entirely and are drawn as a plain
+ * picture, the way Discord shows them. */
+static void embed_block(const Embed *e, float max_w) {
+    if (embed_is_media(e)) {
+        const char *pic = e->image_url[0] ? e->image_url : e->thumbnail_url;
+        if (pic[0]) {
+            int iw = e->image_url[0] ? e->image_w : e->thumbnail_w;
+            int ih = e->image_url[0] ? e->image_h : e->thumbnail_h;
+            image_element(pic, iw, ih, max_w, ui_f(360), pic);
+        }
+        return;
+    }
+
+    float pad = ui_f(10);
+    float gap = ui_f(8);
+    float text_w = max_w - pad * 2.0f - ui_f(3);
+    bool thumb = e->thumbnail_url[0] != '\0';
+    if (thumb) text_w -= ui_f(64) + gap;
+    if (text_w < ui_f(80)) text_w = ui_f(80);
+    Clay_Color accent = embed_accent(e);
+
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                             .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                             .padding = CLAY_PADDING_ALL((uint16_t)pad),
+                             .childGap = (uint16_t)ui_f(3)},
+                  .backgroundColor = slot(T_BG_INPUT),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6)),
+                  .border = {.width = {3, 0, 0, 0}, .color = accent}}) {
+        if (thumb) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                CLAY_SIZING_FIT()},
+                                     .childGap = (uint16_t)gap,
+                                     .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                        CLAY_ALIGN_Y_TOP}}}) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                    CLAY_SIZING_FIT()},
+                                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                         .childGap = (uint16_t)ui_f(3)}}) {
+                    embed_text_column(e, text_w);
+                }
+                Clay_ElementId thumb_id = img_slot_link(
+                    e->thumbnail_url, IMG_CLIP_MESSAGES, ui_f(4), true,
+                    e->thumbnail_url);
+                CLAY(thumb_id, {
+                    .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(64)),
+                                          CLAY_SIZING_FIXED(ui_f(64))}},
+                    .backgroundColor = slot(T_BG_COMPOSER),
+                    .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+                }
+            }
+        } else {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                CLAY_SIZING_FIT()},
+                                     .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                     .childGap = (uint16_t)ui_f(3)}}) {
+                embed_text_column(e, text_w);
+            }
+        }
+    }
+}
+
 static void message_row(const Message *m, void *ud) {
     (void)ud;
     char timebuf[16];
@@ -1191,13 +1652,25 @@ static void message_row(const Message *m, void *ud) {
                     }
                 }
             }
-            if (m->content[0]) {
+            /* A message that is only a media URL (Tenor, Giphy, a direct .gif)
+             * keeps the URL out of the transcript: the picture below is the
+             * message, exactly as Discord shows it. */
+            if (m->content[0] &&
+                !(message_has_media_embed(m) && text_is_only_urls(m->content)))
+                md_block(m->content, (int)ui_f(15), g_msg_text_width);
+
+            if (m->attachment_count > 0 || m->embed_count > 0) {
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
-                                                    CLAY_SIZING_FIT()}}}) {
-                    CLAY_TEXT(DSTR(m->content), CLAY_TEXT_CONFIG(
-                        {.fontSize = (uint16_t)ui_f(15),
-                         .textColor = slot(T_TEXT_NORMAL),
-                         .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+                                                    CLAY_SIZING_FIT()},
+                                         .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                                         .childGap = (uint16_t)ui_f(6),
+                                         .padding = {0, 0, ui_f(2), 0}}}) {
+                    for (int a = 0; a < m->attachment_count; a++) {
+                        if (!m->attachments[a].url[0]) continue;
+                        attachment_block(&m->attachments[a], g_msg_text_width);
+                    }
+                    for (int e = 0; e < m->embed_count; e++)
+                        embed_block(&m->embeds[e], g_msg_text_width);
                 }
             }
             if (m->reaction_count > 0) {
@@ -1429,24 +1902,55 @@ static void theme_option(const char *label, const char *mode, int action) {
     }
 }
 
-/* Full-size view of an attached picture. The scrim swallows the click that
- * closes it, the picture is centred and scaled to fit with room around it. */
+/* Full-size view of a picture. The scrim is a floating root, so it swallows
+ * clicks meant for the panes; handle_click() decides whether a press landed on
+ * the picture (keep it open) or outside it (close it). The overlay is built
+ * even before the download finishes, so the first frame already blocks input
+ * and shows "Loading picture..." instead of letting the click fall through. */
 static void build_preview(void) {
-    if (!g_preview[0]) return;
+    bool remote = g_preview_url[0] != '\0';
+    if (!remote && !g_preview[0]) {
+        g_preview_has_pic = false;
+        g_preview_loading = false;
+        return;
+    }
+
     int iw = 0, ih = 0;
-    ImageId id = image_load_file(g_preview);
-    const unsigned char *px = id > 0 ? image_pixels(id, &iw, &ih) : NULL;
-    if (!px || iw <= 0 || ih <= 0) return;
+    ImageId id = remote ? image_request(g_preview_url) : image_load_file(g_preview);
+    int frame = id > 0 ? image_frame_at(id, platform_time() * 1000.0) : 0;
+    const unsigned char *px = id > 0 ? image_frame_pixels(id, frame, &iw, &ih)
+                                     : NULL;
+    g_preview_loading = (px == NULL);
 
-    float avail_w = (float)g_pl->width * 0.82f;
-    float avail_h = (float)g_pl->height * 0.78f;
-    float scale = avail_w / (float)iw;
-    if (avail_h / (float)ih < scale) scale = avail_h / (float)ih;
-    if (scale > 2.0f) scale = 2.0f;   /* a 24 px icon should not fill the screen */
-    float dw = (float)iw * scale;
-    float dh = (float)ih * scale;
+    float dw, dh;
+    if (px && iw > 0 && ih > 0) {
+        float avail_w = (float)g_pl->width * 0.82f;
+        float avail_h = (float)g_pl->height * 0.78f;
+        float scale = avail_w / (float)iw;
+        if (avail_h / (float)ih < scale) scale = avail_h / (float)ih;
+        if (scale > 2.0f) scale = 2.0f;   /* a 24 px icon should not fill the screen */
+        dw = (float)iw * scale;
+        dh = (float)ih * scale;
+    } else {
+        /* No dimensions yet: a neutral portrait-ish box, so the scrim has a
+         * visible centre and the user knows the click was received. */
+        dw = (float)g_pl->width * 0.46f;
+        dh = (float)g_pl->height * 0.50f;
+        if (dw < ui_f(260)) dw = ui_f(260);
+        if (dh < ui_f(170)) dh = ui_f(170);
+        if (dw > (float)g_pl->width * 0.82f) dw = (float)g_pl->width * 0.82f;
+        if (dh > (float)g_pl->height * 0.78f) dh = (float)g_pl->height * 0.78f;
+    }
 
-    Clay_ElementId pic = img_slot_file(g_preview, IMG_CLIP_NONE, ui_f(6));
+    Clay_ElementId pic = {0};
+    bool have_pic = px != NULL;
+    if (have_pic) {
+        pic = remote
+            ? img_slot_link(g_preview_url, IMG_CLIP_NONE, ui_f(6), true, "")
+            : img_slot_file_link(g_preview, IMG_CLIP_NONE, ui_f(6), true, "");
+    }
+    g_preview_pic = pic;
+    g_preview_has_pic = have_pic;
 
     CLAY(CLAY_ID("PreviewOverlay"), {
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
@@ -1455,15 +1959,34 @@ static void build_preview(void) {
                    .childGap = (uint16_t)ui_f(10)},
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 30},
         .backgroundColor = {0, 0, 0, 200}}) {
-        Clay_OnHover(on_hover, (void *)(intptr_t)ACT_PREVIEW_CLOSE);
-        CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw), CLAY_SIZING_FIXED(dh)}},
-                   .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
-            /* Pixels come from draw_images(). */
+        if (have_pic) {
+            CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
+                                             CLAY_SIZING_FIXED(dh)}},
+                       .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                /* Pixels come from draw_images(). */
+            }
+        } else {
+            CLAY(CLAY_ID("PreviewLoading"), {
+                .layout = {.sizing = {CLAY_SIZING_FIXED(dw), CLAY_SIZING_FIXED(dh)},
+                           .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                              CLAY_ALIGN_Y_CENTER}},
+                .backgroundColor = slot(T_BG_MODAL),
+                .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                CLAY_TEXT(CLAY_STRING("Loading picture..."), CLAY_TEXT_CONFIG(
+                    {.fontSize = (uint16_t)ui_f(14),
+                     .textColor = slot(T_TEXT_MUTED)}));
+            }
         }
-        CLAY_TEXT(DSTR(fs("%dx%d - click anywhere or press Esc to close",
-                          iw, ih)),
-                  CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
-                                    .textColor = {230, 230, 235, 220}}));
+        if (have_pic) {
+            CLAY_TEXT(DSTR(fs("%dx%d - click outside or press Esc to close",
+                              iw, ih)),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                        .textColor = {230, 230, 235, 220}}));
+        } else {
+            CLAY_TEXT(CLAY_STRING("click outside or press Esc to close"),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                        .textColor = {230, 230, 235, 220}}));
+        }
     }
 }
 
@@ -1630,6 +2153,24 @@ static void handle_click(void) {
     if (!p->mouse_pressed) return;
     g_stat_clicks++;
 
+    /* A full-size picture is modal: a press on the picture keeps it open, any
+     * other press closes it and is swallowed. This is checked by hand instead
+     * of with Clay_OnHover because the same press that opens the preview would
+     * also be seen by the freshly-built overlay and close it in that frame. */
+    if (g_preview[0] || g_preview_url[0]) {
+        bool inside = false;
+        if (g_preview_has_pic) {
+            Clay_ElementData d = Clay_GetElementData(g_preview_pic);
+            if (d.found && p->mouse_x >= d.boundingBox.x &&
+                p->mouse_x <= d.boundingBox.x + d.boundingBox.width &&
+                p->mouse_y >= d.boundingBox.y &&
+                p->mouse_y <= d.boundingBox.y + d.boundingBox.height)
+                inside = true;
+        }
+        if (!inside) preview_close();
+        return;
+    }
+
     /* With the settings sheet up, the only clickable things are its own rows
      * (handled by Clay's hover callbacks); a click must not also land on the
      * channel list behind it. */
@@ -1737,6 +2278,23 @@ static void handle_click(void) {
         }
     }
 
+    /* A picture in a message opens full-size. This is checked before the row
+     * hit test because the picture sits inside the row and would otherwise
+     * turn the click into a reply. */
+    for (int i = 0; i < g_img_count; i++) {
+        if (!g_img[i].link[0]) continue;
+        Clay_ElementData d = Clay_GetElementData(g_img[i].id);
+        if (!d.found) continue;
+        if (p->mouse_x < d.boundingBox.x ||
+            p->mouse_x > d.boundingBox.x + d.boundingBox.width ||
+            p->mouse_y < d.boundingBox.y ||
+            p->mouse_y > d.boundingBox.y + d.boundingBox.height)
+            continue;
+        preview_open_remote(g_img[i].link);
+        g_focus = F_COMPOSER;
+        return;
+    }
+
     /* A click on a message row answers it. Clay's bounding boxes already have
      * the scroll offset applied, so this agrees with what is on screen. */
     for (int i = 0; i < g_msg_count; i++) {
@@ -1757,8 +2315,9 @@ static void handle_click(void) {
 static void handle_keys(void) {
     Platform *p = g_pl;
 
-    if (platform_key_pressed(p, PK_ESCAPE) && g_preview[0]) {
-        g_preview[0] = '\0';
+    if (platform_key_pressed(p, PK_ESCAPE) &&
+        (g_preview[0] || g_preview_url[0])) {
+        preview_close();
         return;
     }
     if (g_settings_open && platform_key_pressed(p, PK_ESCAPE)) {
@@ -1829,13 +2388,9 @@ static void apply_actions(void) {
     if (g_pending_action >= ACT_ATTACH_PREVIEW &&
         g_pending_action < ACT_ATTACH_PREVIEW + ATTACH_MAX) {
         int i = g_pending_action - ACT_ATTACH_PREVIEW;
-        if (i < g_attach_count && attach_is_image(i))
-            snprintf(g_preview, sizeof g_preview, "%s", g_attach[i]);
-        g_pending_action = ACT_NONE;
-        return;
-    }
-    if (g_pending_action == ACT_PREVIEW_CLOSE) {
-        g_preview[0] = '\0';
+        if (i < g_attach_count && attach_is_image(i)) {
+            preview_open_local(g_attach[i]);
+        }
         g_pending_action = ACT_NONE;
         return;
     }
@@ -1876,6 +2431,9 @@ static void apply_actions(void) {
             const char *mode = g_pending_action == ACT_THEME_LIGHT ? "light"
                                : g_pending_action == ACT_THEME_DARK ? "dark"
                                                                     : "system";
+            /* The reveal spreads from the control the user just pressed. */
+            g_reveal_ox = g_pl->mouse_x;
+            g_reveal_oy = g_pl->mouse_y;
             const char *resolved = theme_set(mode);
             if (resolved) {
                 theme_save_preference();
@@ -2004,6 +2562,7 @@ bool ui_init(Platform *p) {
     scroll_track(CLAY_ID("Messages"));
     scroll_track(CLAY_ID("ChannelScroll"));
     scroll_track(CLAY_ID("GuildScroll"));
+    md_arena_init(&g_md_arena, g_md_mem, sizeof g_md_mem);
     g_scale = g_scale_override > 0.0f ? g_scale_override
                                       : scale_for_height(p->height);
 
@@ -2071,9 +2630,9 @@ bool ui_init(Platform *p) {
     if (preview_env && preview_env[0] && preview_env[0] != '0') {
         if (preview_env[0] == '1') {
             if (g_attach_count > 0)
-                str_cpy(g_preview, sizeof g_preview, g_attach[0]);
+                preview_open_local(g_attach[0]);
         } else {
-            str_cpy(g_preview, sizeof g_preview, preview_env);
+            preview_open_local(preview_env);
         }
     }
 
@@ -2085,6 +2644,10 @@ void ui_shutdown(void) {
     image_shutdown();
     free(g_clay_mem);
     g_clay_mem = NULL;
+    free(g_reveal_from);
+    g_reveal_from = NULL;
+    g_reveal_cap = 0;
+    g_reveal_active = false;
 }
 
 /* One history step per frame, after the layout: boxes for the rows are fresh,
@@ -2274,8 +2837,13 @@ static void draw_images(void) {
 
         ImageId id = g_img[i].path[0] ? image_load_file(g_img[i].path)
                                       : image_request(g_img[i].url);
+
+        /* Animated GIFs pick their frame from the wall clock, so every copy of
+         * the same picture is in step. Still images ask for frame 0. */
+        int frame = id > 0 ? image_frame_at(id, platform_time() * 1000.0) : 0;
         int w = 0, h = 0;
-        const unsigned char *px = id > 0 ? image_pixels(id, &w, &h) : NULL;
+        const unsigned char *px =
+            id > 0 ? image_frame_pixels(id, frame, &w, &h) : NULL;
         if (!px) continue;
 
         bool clipped = false;
@@ -2293,13 +2861,148 @@ static void draw_images(void) {
             clipped = true;
         }
 
+        /* Message pictures letterbox inside their slot (the slot follows the
+         * attachment's aspect ratio when Discord reported it). */
+        float dx = d.boundingBox.x, dy = d.boundingBox.y;
+        float dw = d.boundingBox.width, dh = d.boundingBox.height;
+        if (g_img[i].fit && w > 0 && h > 0) {
+            float sc = dw / (float)w;
+            if (dh / (float)h < sc) sc = dh / (float)h;
+            float fw = (float)w * sc, fh = (float)h * sc;
+            dx += (dw - fw) * 0.5f;
+            dy += (dh - fh) * 0.5f;
+            dw = fw;
+            dh = fh;
+        }
         float radius = g_img[i].radius < 0.0f
                            ? d.boundingBox.width * 0.5f
                            : g_img[i].radius;
-        gfx_image(&surf, d.boundingBox.x, d.boundingBox.y, d.boundingBox.width,
-                  d.boundingBox.height, px, w, h, radius);
+
+        /* Keep the loop ticking only for animated GIFs that are actually in
+         * the message viewport. */
+        if (frame > 0 || (id > 0 && image_frame_count(id) > 1)) {
+            bool on_screen = true;
+            if (messages.found && g_img[i].clip == IMG_CLIP_MESSAGES) {
+                on_screen =
+                    d.boundingBox.x + d.boundingBox.width > messages.boundingBox.x &&
+                    d.boundingBox.x < messages.boundingBox.x + messages.boundingBox.width &&
+                    d.boundingBox.y + d.boundingBox.height > messages.boundingBox.y &&
+                    d.boundingBox.y < messages.boundingBox.y + messages.boundingBox.height;
+            }
+            if (on_screen) g_anim_visible = true;
+        }
+
+        gfx_image(&surf, dx, dy, dw, dh, px, w, h, radius);
         if (clipped) gfx_scissor_pop();
     }
+}
+
+/* Paint the Markdown bodies reserved by md_block() into the boxes Clay laid
+ * out for them. Runs after render_clay(), clipped to the message viewport for
+ * the same reason avatars are. */
+static void draw_markdown(void) {
+    if (g_md_count == 0) return;
+    Surface surf = platform_surface(g_pl);
+    Clay_ElementData messages = Clay_GetElementData(CLAY_ID("Messages"));
+    bool clipped = false;
+    if (messages.found) {
+        gfx_scissor_push((int)floorf(messages.boundingBox.x),
+                         (int)floorf(messages.boundingBox.y),
+                         (int)ceilf(messages.boundingBox.width),
+                         (int)ceilf(messages.boundingBox.height));
+        clipped = true;
+    }
+    MdColors colors = md_theme_colors();
+    for (int i = 0; i < g_md_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(g_md[i].id);
+        if (!d.found) continue;
+        md_draw(g_md[i].text, &surf, d.boundingBox.x, d.boundingBox.y, &colors);
+    }
+    if (clipped) gfx_scissor_pop();
+}
+
+/* Copy the frame currently on screen (the palette being left) and start the
+ * circle from the setting that was clicked. */
+static bool reveal_begin(Platform *p) {
+    Surface s = platform_surface(p);
+    if (!s.px || s.w <= 0 || s.h <= 0 || s.pitch <= 0) return false;
+    size_t need = (size_t)s.w * 4u * (size_t)s.h;
+    if (need != g_reveal_cap) {
+        unsigned char *nb = realloc(g_reveal_from, need);
+        if (!nb) return false;
+        g_reveal_from = nb;
+        g_reveal_cap = need;
+    }
+    for (int y = 0; y < s.h; y++)
+        memcpy(g_reveal_from + (size_t)y * (size_t)s.w * 4u,
+               s.px + (size_t)y * (size_t)s.pitch, (size_t)s.w * 4u);
+    g_reveal_w = s.w;
+    g_reveal_h = s.h;
+    if (!(g_reveal_ox >= 0.0f && g_reveal_oy >= 0.0f &&
+          g_reveal_ox < (float)s.w && g_reveal_oy < (float)s.h)) {
+        g_reveal_ox = (float)s.w * 0.5f;
+        g_reveal_oy = (float)s.h * 0.42f;
+    }
+    g_reveal_t = 0.0f;
+    g_reveal_active = true;
+    theme_complete_transition();
+    return true;
+}
+
+/* Composite the old frame back outside a growing circle. The edge is feathered
+ * over a few dozen pixels so it reads as light spreading, not a hard wipe. */
+static void reveal_composite(Surface *s, float dt) {
+    if (!g_reveal_active || !g_reveal_from) return;
+    if (!s || s->w != g_reveal_w || s->h != g_reveal_h) {
+        g_reveal_active = false;  /* resized mid-animation: show the new frame */
+        return;
+    }
+    g_reveal_t += dt / REVEAL_SECONDS;
+    if (g_reveal_t > 1.0f) g_reveal_t = 1.0f;
+    float e = 1.0f - powf(1.0f - g_reveal_t, 3.0f);
+
+    float maxd = 0.0f;
+    const float cx[4] = {0.0f, (float)s->w, 0.0f, (float)s->w};
+    const float cy[4] = {0.0f, 0.0f, (float)s->h, (float)s->h};
+    for (int i = 0; i < 4; i++) {
+        float dx = cx[i] - g_reveal_ox, dy = cy[i] - g_reveal_oy;
+        float d = dx * dx + dy * dy;
+        if (d > maxd) maxd = d;
+    }
+    maxd = sqrtf(maxd);
+    /* Grow past the farthest corner by one feather width, so the final frame
+     * is entirely the new palette instead of leaving an old sliver in a corner. */
+    float feather = maxd * 0.03f + 2.0f;
+    float radius = e * (maxd + feather);
+    float inner = radius - feather;
+    float outer = radius + feather;
+    float span = outer - inner;
+
+    for (int y = 0; y < s->h; y++) {
+        const unsigned char *old_row =
+            g_reveal_from + (size_t)y * (size_t)s->w * 4u;
+        unsigned char *new_row = s->px + (size_t)y * (size_t)s->pitch;
+        float dy = (float)y - g_reveal_oy;
+        for (int x = 0; x < s->w; x++) {
+            float dx = (float)x - g_reveal_ox;
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d <= inner) continue;            /* new palette shows here */
+            unsigned char *np = new_row + (size_t)x * 4u;
+            const unsigned char *op = old_row + (size_t)x * 4u;
+            if (d >= outer) {                     /* old palette still here */
+                memcpy(np, op, 4u);
+                continue;
+            }
+            /* Feathered edge: 0 at the inner edge (new), 1 at the outer (old). */
+            float k = (d - inner) / span;
+            k = k * k * (3.0f - 2.0f * k);
+            float keep = 1.0f - k;
+            for (int c = 0; c < 4; c++)
+                np[c] = (unsigned char)((float)np[c] * keep +
+                                        (float)op[c] * (1.0f - keep) + 0.5f);
+        }
+    }
+    if (g_reveal_t >= 1.0f) g_reveal_active = false;
 }
 
 /* Does this frame have anything to show?
@@ -2337,7 +3040,7 @@ bool ui_need_frame(Platform *p) {
     last_down = p->mouse_down;
     last_drop = drop;
 
-    bool animating = theme_transition_active();
+    bool animating = theme_transition_active() || g_reveal_active;
     for (int i = 0; i < g_scroll_count; i++)
         if (g_scroll[i].value != g_scroll[i].target) animating = true;
 
@@ -2348,7 +3051,8 @@ bool ui_need_frame(Platform *p) {
     last_images = im;
 
     frames_since_draw++;
-    if (first || input || animating || changed || frames_since_draw >= 30) {
+    if (first || input || animating || changed || g_anim_visible ||
+        frames_since_draw >= 30) {
         frames_since_draw = 0;
         return true;
     }
@@ -2368,9 +3072,19 @@ void ui_frame(Platform *p, float dt) {
         if (p->key_pressed[k]) g_stat_keys++;
 
     if (g_test_theme[0] && ++g_test_theme_frame == 3) {
+        g_reveal_ox = (float)p->width * 0.5f;
+        g_reveal_oy = (float)p->height * 0.5f;
         const char *resolved = theme_set(g_test_theme);
         fprintf(stderr, "claycord: theme -> %s (%s)\n", g_test_theme,
                 resolved ? resolved : "?");
+    }
+
+    /* A palette switch is revealed as a growing circle. The surface still holds
+     * the previous frame here (nothing has cleared it yet), which is exactly
+     * the old palette we need to keep outside the circle. */
+    if (theme_transition_active()) {
+        g_reveal_active = false;
+        reveal_begin(p);
     }
     theme_advance(dt);
 
@@ -2418,8 +3132,16 @@ void ui_frame(Platform *p, float dt) {
     }
 
     strpool_reset();
+    md_arena_reset(&g_md_arena);
     g_img_count = 0;
+    g_md_count = 0;
     g_msg_count = 0;
+    g_anim_visible = false;
+    /* Message rows lose 72 px of rail, 240 px of sidebar and 84 px of avatar,
+     * padding and gap; knowing the width up front lets Markdown wrap before
+     * Clay asks how tall the row is. */
+    g_msg_text_width = (float)p->width - ui_f(396.0f);
+    if (g_msg_text_width < ui_f(120.0f)) g_msg_text_width = ui_f(120.0f);
     Clay_BeginLayout();
     if (g_app.logged_in) build_main();
     else build_login();
@@ -2432,7 +3154,9 @@ void ui_frame(Platform *p, float dt) {
 
     cache_boxes();
     draw_images();
+    draw_markdown();
     draw_fields();
+    reveal_composite(&surf, dt);
     /* Auto-scroll the message list to the bottom when a channel opens, before
      * asking for history: a fresh list sitting at 0 for one frame is not the
      * reader scrolling to the top. */
@@ -2540,6 +3264,69 @@ bool ui_selftest(void) {
     /* Two frames: the first lays out, the second gives every box a position. */
     ui_frame(&p, dt);
     ui_frame(&p, dt);
+
+    /* The demo channel carries a Markdown body and an embed; both go through
+     * the per-frame text arena, and the style markers must be gone from the
+     * visible string. */
+    {
+        /* The login flow lands on the DMs; open the demo server's channel so
+         * the rich message and the embed are actually built. */
+        state_select_guild(1);
+        state_select_channel(0);
+        state_request_auto_scroll();
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+
+        bool quote = false, spoiler = false, embed = false;
+        for (int i = 0; i < g_md_count; i++) {
+            const MdText *t = g_md[i].text;
+            if (strstr(t->text, "quoted text")) quote = true;
+            if (strstr(t->text, "spoilers")) spoiler = true;
+            if (strstr(t->text, "embeds now render")) embed = true;
+            if (strstr(t->text, "**") || strstr(t->text, "](")) {
+                fprintf(stderr, "ui: Markdown markers leaked into '%s'\n",
+                        t->text);
+                ok = false;
+            }
+        }
+        if (g_md_count < 2 || !quote || !spoiler || !embed) {
+            fprintf(stderr, "ui: rich text was not laid out (bodies=%d quote=%d "
+                            "spoiler=%d embed=%d)\n", g_md_count, quote, spoiler,
+                    embed);
+            ok = false;
+        }
+    }
+
+    /* Media embeds: a GIF link is a picture, not a card, and its URL is hidden
+     * when the body is only that link. */
+    {
+        Embed gif = {0};
+        str_cpy(gif.type, sizeof gif.type, "gifv");
+        str_cpy(gif.title, sizeof gif.title, "Tenor");
+        str_cpy(gif.description, sizeof gif.description, "card text");
+        str_cpy(gif.image_url, sizeof gif.image_url, "https://x/y.gif");
+        if (!embed_is_media(&gif)) {
+            fprintf(stderr, "ui: a gifv embed was not treated as media\n");
+            ok = false;
+        }
+        Embed card = {0};
+        str_cpy(card.type, sizeof card.type, "rich");
+        str_cpy(card.title, sizeof card.title, "An article");
+        str_cpy(card.image_url, sizeof card.image_url, "https://x/y.png");
+        if (embed_is_media(&card)) {
+            fprintf(stderr, "ui: a rich embed was treated as a bare picture\n");
+            ok = false;
+        }
+        if (!text_is_only_urls("https://tenor.com/view/x \n"
+                               " <https://giphy.com/y>")) {
+            fprintf(stderr, "ui: a GIF-only body was not recognised as links\n");
+            ok = false;
+        }
+        if (text_is_only_urls("look at https://tenor.com/view/x")) {
+            fprintf(stderr, "ui: prose with a link was treated as a GIF-only body\n");
+            ok = false;
+        }
+    }
 
     /* 0. The login screen. The Login button used to be wired to the same
      * action as the "use a token instead" link, so pressing it flipped the
@@ -2870,6 +3657,7 @@ bool ui_selftest(void) {
                 ok = false;
             } else {
                 g_preview[0] = '\0';
+                g_preview_url[0] = '\0';
                 ui_frame(&p, dt);
                 ui_frame(&p, dt);
                 Clay_ElementData thumb = Clay_GetElementData(
@@ -2898,6 +3686,51 @@ bool ui_selftest(void) {
                         fprintf(stderr, "ui: the preview overlay was not drawn\n");
                         ok = false;
                     }
+
+                    /* A press on the picture keeps the viewer open; a press
+                     * outside it closes it and is swallowed. */
+                    Clay_ElementData shown = Clay_GetElementData(g_preview_pic);
+                    if (!g_preview_has_pic || !shown.found) {
+                        fprintf(stderr, "ui: the preview picture was not laid out\n");
+                        ok = false;
+                    } else {
+                        p.mouse_x = shown.boundingBox.x +
+                                    shown.boundingBox.width * 0.5f;
+                        p.mouse_y = shown.boundingBox.y +
+                                    shown.boundingBox.height * 0.5f;
+                        p.mouse_pressed = true;
+                        p.mouse_down = true;
+                        ui_frame(&p, dt);
+                        p.mouse_pressed = false;
+                        p.mouse_down = false;
+                        ui_frame(&p, dt);
+                        if (!g_preview[0]) {
+                            fprintf(stderr, "ui: clicking the picture closed the preview\n");
+                            ok = false;
+                        }
+                    }
+                    p.mouse_x = 2.0f;
+                    p.mouse_y = 2.0f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
+                    if (g_preview[0]) {
+                        fprintf(stderr, "ui: clicking outside did not close the preview\n");
+                        ok = false;
+                    }
+
+                    /* Re-open it and check Escape still closes the viewer. */
+                    p.mouse_x = thumb.boundingBox.x + ui_f(10);
+                    p.mouse_y = thumb.boundingBox.y + thumb.boundingBox.height * 0.5f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
                     p.key_pressed[PK_ESCAPE] = true;
                     ui_frame(&p, dt);
                     p.key_pressed[PK_ESCAPE] = false;
@@ -2983,15 +3816,15 @@ bool ui_selftest(void) {
         ui_frame(&p, dt);
     }
 
-    /* 8. A palette switch has to start a fade and finish on the palette. */
+    /* 8. A palette switch has to start a reveal and finish on the palette. */
     if (theme_set("light")) {
         if (!theme_transition_active()) {
-            fprintf(stderr, "ui: switching to light did not start a fade\n");
+            fprintf(stderr, "ui: switching to light did not start a reveal\n");
             ok = false;
         }
         for (int i = 0; i < 30; i++) ui_frame(&p, dt);
         if (theme_transition_active()) {
-            fprintf(stderr, "ui: the palette fade never finished\n");
+            fprintf(stderr, "ui: the palette reveal never finished\n");
             ok = false;
         }
         theme_set("dark");
@@ -3014,7 +3847,7 @@ bool ui_selftest(void) {
 
     if (ok)
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
-               "settings, reply, attach, preview, idle, fade)\n");
+               "settings, reply, attach, preview, idle, reveal)\n");
     return ok;
 }
 

@@ -23,6 +23,7 @@
 #include "emoji.h"
 #include "gfx.h"
 #include "imagecache.h"
+#include "markdown.h"
 #include "pixfmt.h"
 #include "discord.h"
 #include "http.h"
@@ -268,6 +269,7 @@ int main(int argc, char **argv) {
         ok = ws_selftest() && ok;
         ok = json_selftest() && ok;
         ok = tf_selftest() && ok;
+        ok = state_selftest() && ok;
         ok = gfx_selftest() && ok;
         ok = image_selftest() && ok;
         ok = profile_selftest() && ok;
@@ -279,6 +281,7 @@ int main(int argc, char **argv) {
          * any TrueType file. Without one the drawing checks are skipped. */
         if (font_init()) {
             ok = font_selftest() && ok;
+            ok = markdown_selftest() && ok;
             emoji_init(NULL);
             ok = emoji_selftest() && ok;
         } else {
@@ -333,6 +336,10 @@ int main(int argc, char **argv) {
 #endif
         return 1;
     }
+
+    /* Load the font before the banner: it is what makes font_path() and the
+     * shaping status meaningful, and ui_init() then reuses this instance. */
+    font_init();
 
     printf("Claycord %s - renderer: Clay + software rasteriser (CPU only), "
            "theme: %s\n", CLAYCORD_VERSION, theme_name());

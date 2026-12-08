@@ -103,6 +103,15 @@ bool platform_drop_active(Platform *p);
 bool platform_clipboard_get(Platform *p, char *out, size_t out_sz);
 bool platform_clipboard_set(Platform *p, const char *text, size_t len);
 
+/* Files or pictures on the clipboard. A file manager publishes its selection
+ * as text/uri-list; screenshots and "Copy image" publish PNG/JPEG/GIF data.
+ * Up to `max` local paths are written into `out` and the count is returned.
+ * Pictures are saved into a private temp file named with PASTE_PREFIX, so the
+ * UI can send them like any other attachment and clean them up afterwards.
+ * Returns 0 when the clipboard only holds text. */
+#define PLATFORM_PASTE_PREFIX "claycord-paste-"
+int platform_clipboard_get_files(Platform *p, char (*out)[512], int max);
+
 /* Convenience wrappers, valid after platform_poll(). */
 static inline bool platform_key_down(const Platform *p, int key) {
     return key > 0 && key < PK_MAX && p->key_down[key];

@@ -89,6 +89,29 @@ grep -q "image: loaded 8x8 .*/icons/" "$SESSION_LOG" ||
 grep -q "image: loaded 8x8 .*/emojis/4242" "$SESSION_LOG" ||
     fail "the custom emoji in a message was never fetched"
 
+# 2a. Rich messages: message 302 carries Markdown, PNG/JPEG attachments, an
+# animated GIF, a file chip and an embed whose picture and thumbnail are also
+# downloaded. Each decode logs its dimensions, which proves the format parsed.
+CLAYCORD_UI_GUILD=0 "$BIN" --token mocktoken123 --width 1100 --height 800 \
+    --frames 150 --fps 30 --screenshot "$TMP/rich.png" >"$TMP/rich.log" 2>&1 ||
+    fail "rich-content run exited non-zero"
+grep -q "image: loaded 160x120 .*/attachments/1/pic.png" "$TMP/rich.log" ||
+    fail "the PNG attachment was not downloaded and decoded"
+grep -q "image: loaded 8x8 .*/attachments/2/anim.gif" "$TMP/rich.log" ||
+    fail "the animated GIF attachment was not downloaded and decoded"
+grep -q "image: loaded 12x8 .*/attachments/3/photo.jpg" "$TMP/rich.log" ||
+    fail "the JPEG attachment was not downloaded and decoded"
+grep -q "image: loaded 48x24 .*/embeds/1/preview.png" "$TMP/rich.log" ||
+    fail "the embed image was not downloaded and decoded"
+grep -q "image: loaded 8x8 .*/embeds/1/thumb.png" "$TMP/rich.log" ||
+    fail "the embed thumbnail was not downloaded and decoded"
+grep -q "image: loaded 8x8 .*/embeds/2/anim.gif" "$TMP/rich.log" ||
+    fail "the GIF embed was not downloaded and decoded as a picture"
+rich_colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$TMP/rich.log" | head -1)
+[ -n "$rich_colours" ] || fail "no colour count for the rich message screen"
+[ "$rich_colours" -gt 30 ] ||
+    fail "the rich message screen looks empty ($rich_colours colours)"
+
 colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$SESSION_LOG" | head -1)
 [ -n "$colours" ] || fail "no colour count"
 [ "$colours" -gt 20 ] || fail "the session screen looks empty ($colours colours)"
@@ -178,7 +201,7 @@ steps=$(grep -c "ui: scroll messages value=" "$TMP/scroll.log" || true)
 [ "${steps:-0}" -ge 6 ] || fail "scrolling did not animate (${steps:-0} frames of movement)"
 grep -q "ui: scroll settled at" "$TMP/scroll.log" || fail "scrolling never settled"
 
-# 5. Light/dark switching fades instead of flashing. The frame just after the
+# 5. Light/dark switching reveals instead of flashing. The frame just after the
 # switch must differ from the settled one, and the settled frame must be exactly
 # what `--theme light` draws from the start (same pixels, same PNG bytes).
 CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 4 \
@@ -189,9 +212,9 @@ CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 \
     --screenshot "$TMP/fade_ref.png" >>"$TMP/fade.log" 2>&1 || fail "light run failed"
 grep -q "theme -> light (light)" "$TMP/fade.log" || fail "the theme switch never happened"
 cmp -s "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
-    fail "the finished fade is not the light palette"
+    fail "the finished reveal is not the light palette"
 if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
 fi
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, sending, history paging, encrypted saved login, light theme, smooth scroll, theme fade, $colours colours)"
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, pictures/GIFs/embeds, sending, history paging, encrypted saved login, light theme, smooth scroll, theme reveal, $colours colours)"

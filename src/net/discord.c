@@ -320,9 +320,116 @@ static bool get_me(void) {
     return g_app.user_id[0] != '\0';
 }
 
+/* Discord sends both a direct CDN URL and a media proxy. Prefer the direct one
+ * (the tests point it at their own server); fall back to the proxy. */
+static const char *media_url(cJSON *obj) {
+    const char *u = j_get_str(obj, "url");
+    if (u && u[0]) return u;
+    u = j_get_str(obj, "proxy_url");
+    return (u && u[0]) ? u : NULL;
+}
+
+static void resolve_attachment_url(const Message *msg, char *url, size_t cap) {
+    static const char PREFIX[] = "attachment://";
+    if (!url || strncmp(url, PREFIX, sizeof PREFIX - 1) != 0) return;
+    const char *name = url + sizeof PREFIX - 1;
+    for (int i = 0; i < msg->attachment_count; i++) {
+        if (strcmp(msg->attachments[i].filename, name) == 0) {
+            str_cpy(url, cap, msg->attachments[i].url);
+            return;
+        }
+    }
+    url[0] = '\0';
+}
+
+static void parse_attachments(cJSON *m, Message *msg) {
+    cJSON *atts = cJSON_GetObjectItemCaseSensitive(m, "attachments");
+    if (!cJSON_IsArray(atts)) return;
+    int n = cJSON_GetArraySize(atts);
+    for (int i = 0; i < n && msg->attachment_count < MAX_ATTACHMENTS; i++) {
+        cJSON *a = cJSON_GetArrayItem(atts, i);
+        if (!cJSON_IsObject(a)) continue;
+        Attachment *out = &msg->attachments[msg->attachment_count];
+        memset(out, 0, sizeof *out);
+        j_copy_str(a, "id", out->id, sizeof out->id);
+        j_copy_str(a, "filename", out->filename, sizeof out->filename);
+        j_copy_str(a, "content_type", out->content_type,
+                   sizeof out->content_type);
+        const char *url = media_url(a);
+        if (url) str_cpy(out->url, sizeof out->url, url);
+        if (!out->url[0]) continue;
+        out->width = (int)j_get_int(a, "width", 0);
+        out->height = (int)j_get_int(a, "height", 0);
+        out->size = j_get_int(a, "size", 0);
+        msg->attachment_count++;
+    }
+}
+
+static void parse_media(cJSON *parent, const char *key, char *url, size_t url_sz,
+                        int *w, int *h) {
+    cJSON *media = cJSON_GetObjectItemCaseSensitive(parent, key);
+    if (!cJSON_IsObject(media)) return;
+    const char *u = media_url(media);
+    if (u) str_cpy(url, url_sz, u);
+    *w = (int)j_get_int(media, "width", 0);
+    *h = (int)j_get_int(media, "height", 0);
+}
+
+static void parse_embeds(cJSON *m, Message *msg) {
+    cJSON *embeds = cJSON_GetObjectItemCaseSensitive(m, "embeds");
+    if (!cJSON_IsArray(embeds)) return;
+    int n = cJSON_GetArraySize(embeds);
+    for (int i = 0; i < n && msg->embed_count < MAX_EMBEDS; i++) {
+        cJSON *e = cJSON_GetArrayItem(embeds, i);
+        if (!cJSON_IsObject(e)) continue;
+        Embed *out = &msg->embeds[msg->embed_count];
+        memset(out, 0, sizeof *out);
+        j_copy_str(e, "type", out->type, sizeof out->type);
+        j_copy_str(e, "title", out->title, sizeof out->title);
+        j_copy_str(e, "description", out->description,
+                   sizeof out->description);
+        j_copy_str(e, "url", out->url, sizeof out->url);
+        out->color = (unsigned)(j_get_int(e, "color", 0) & 0xFFFFFF);
+
+        cJSON *author = cJSON_GetObjectItemCaseSensitive(e, "author");
+        if (cJSON_IsObject(author))
+            j_copy_str(author, "name", out->author, sizeof out->author);
+        cJSON *footer = cJSON_GetObjectItemCaseSensitive(e, "footer");
+        if (cJSON_IsObject(footer))
+            j_copy_str(footer, "text", out->footer, sizeof out->footer);
+        parse_media(e, "image", out->image_url, sizeof out->image_url,
+                    &out->image_w, &out->image_h);
+        parse_media(e, "thumbnail", out->thumbnail_url,
+                    sizeof out->thumbnail_url, &out->thumbnail_w,
+                    &out->thumbnail_h);
+        resolve_attachment_url(msg, out->image_url, sizeof out->image_url);
+        resolve_attachment_url(msg, out->thumbnail_url,
+                               sizeof out->thumbnail_url);
+
+        cJSON *fields = cJSON_GetObjectItemCaseSensitive(e, "fields");
+        if (cJSON_IsArray(fields)) {
+            int fn = cJSON_GetArraySize(fields);
+            for (int k = 0; k < fn && out->field_count < MAX_EMBED_FIELDS; k++) {
+                cJSON *f = cJSON_GetArrayItem(fields, k);
+                if (!cJSON_IsObject(f)) continue;
+                EmbedField *fld = &out->fields[out->field_count];
+                j_copy_str(f, "name", fld->name, sizeof fld->name);
+                j_copy_str(f, "value", fld->value, sizeof fld->value);
+                fld->inline_field = j_get_bool(f, "inline", false);
+                if (fld->name[0] || fld->value[0]) out->field_count++;
+            }
+        }
+
+        if (out->title[0] || out->description[0] || out->author[0] ||
+            out->footer[0] || out->image_url[0] || out->thumbnail_url[0] ||
+            out->field_count > 0)
+            msg->embed_count++;
+    }
+}
+
 /* One place that turns a Discord message object into our Message. Both the
- * REST history and MESSAGE_CREATE go through it, so a reply and a reaction set
- * look the same however the message arrived. */
+ * REST history and MESSAGE_CREATE go through it, so a reply, an attachment, an
+ * embed and a reaction set look the same however the message arrived. */
 static void message_from_json(cJSON *m, Message *msg) {
     if (!m || !msg) return;
     memset(msg, 0, sizeof *msg);
@@ -333,6 +440,9 @@ static void message_from_json(cJSON *m, Message *msg) {
     const char *content = j_get_str(m, "content");
     emoji_rewrite(content ? content : "", msg->content, (int)sizeof msg->content);
     j_copy_str(m, "timestamp", msg->timestamp, sizeof msg->timestamp);
+
+    parse_attachments(m, msg);
+    parse_embeds(m, msg);
 
     cJSON *author = cJSON_GetObjectItemCaseSensitive(m, "author");
     if (author) {
@@ -841,9 +951,10 @@ static void fetch_guild_list(void) {
 static void add_dm_channel(cJSON *c) {
     int type = (int)j_get_int(c, "type", 0);
     if (type != 1 && type != 3) return; /* 1 = DM, 3 = group DM */
-    char id[32], name[USERNAME_MAX] = "";
+    char id[32], name[USERNAME_MAX] = "", last_message_id[32] = "";
     j_copy_str(c, "id", id, sizeof id);
     if (!id[0]) return;
+    j_copy_str(c, "last_message_id", last_message_id, sizeof last_message_id);
 
     /* A named group DM has a name; otherwise use the other participant. */
     j_copy_str(c, "name", name, sizeof name);
@@ -859,6 +970,7 @@ static void add_dm_channel(cJSON *c) {
 
     state_add_guild(DM_GUILD_ID, DM_GUILD_NAME, true);
     state_add_channel(DM_GUILD_ID, id, name, type, "");
+    state_set_channel_last_message(id, last_message_id);
 }
 
 static void fetch_dm_list(void) {

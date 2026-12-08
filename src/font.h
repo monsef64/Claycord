@@ -43,6 +43,13 @@ float font_measure(int px, const char *s, int len);
 void font_draw(Surface *surf, float x, float baseline, int px, Color c,
                const char *s, int len);
 
+/* Same, with synthetic bold/italic for Markdown. The face itself is a single
+ * regular weight (carrying a bold face would double the atlas for one style),
+ * so bold is a sub-pixel second pass and italic shears the glyph mask over the
+ * baseline. Advances do not change, so wrapping stays exact. */
+void font_draw_styled(Surface *surf, float x, float baseline, int px, Color c,
+                      const char *s, int len, bool bold, bool italic);
+
 /* Print, for `s`, the bidi runs and the shaped glyphs: direction, glyph ids
  * and advances. `--text-probe` uses it so CI (and a bug report) can show what
  * the text pipeline actually did instead of only a picture. Returns false when

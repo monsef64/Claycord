@@ -43,13 +43,19 @@ enum ThemeSlot {
 Color theme_color(enum ThemeSlot slot);
 
 /* Switch palette. Accepts a palette name, "dark" (Discord's own dark look),
- * "light", or "system" (ask the desktop which it prefers). The change fades in
- * over ~220 ms: call theme_advance() every frame to animate it. Returns the
+ * "light", or "system" (ask the desktop which it prefers). The change is
+ * animated by theme_advance() (cross-fade) and, in the UI, by the circular
+ * reveal that composites the previous frame with the new palette. Returns the
  * canonical palette name, or NULL when `name` is unknown (nothing changes). */
 const char *theme_set(const char *name);
 
 /* Advance the light/dark cross-fade by `dt` seconds. Safe to call always. */
 void theme_advance(float dt);
+
+/* Snap straight to the target palette, skipping the rest of the cross-fade.
+ * The UI's circular reveal uses this: it composites the previous frame with a
+ * fully-new one, so the colours must not also be interpolating underneath. */
+void theme_complete_transition(void);
 
 /* Is a palette transition still running? */
 bool theme_transition_active(void);
