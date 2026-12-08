@@ -46,6 +46,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
               build-essential libssl-dev pkg-config python3 xvfb \
               libinput10 libudev1 libseat1 libwayland-client0 \
+              x11-apps imagemagick \
               libfontconfig1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
               libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
               libxkbcommon0 libgl1-mesa-dri libegl1 libglib2.0-0
@@ -128,9 +129,13 @@ jobs:
               echo "the client exited on its own"
               exit 1
           fi
+          # A picture of what it actually drew, kept with the artifact.
+          xwd -root -display :99 > /tmp/shot.xwd
+          convert /tmp/shot.xwd screenshot.png
           kill "$CLIENT" 2>/dev/null || true
           wait "$CLIENT" 2>/dev/null || true
           cat windowed.log
+          ls -l screenshot.png
 
       - name: Package
         run: |
@@ -139,6 +144,7 @@ jobs:
           cp build/claycord build/claycord-engine dist/claycord/
           cp "$SLINT_DIR/lib/libslint_cpp.so"* dist/claycord/
           cp README.md dist/claycord/
+          [ -f screenshot.png ] && cp screenshot.png dist/claycord/
           tar czf "claycord-linux-x86_64.tar.gz" -C dist claycord
           ls -l claycord-linux-x86_64.tar.gz
 
@@ -165,7 +171,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: claycord-linux-x86_64
-          path: claycord-linux-x86_64.tar.gz
+          path: |
+            claycord-linux-x86_64.tar.gz
+            screenshot.png
           if-no-files-found: error
 
   release:
@@ -179,4 +187,6 @@ jobs:
           name: claycord-linux-x86_64
       - uses: softprops/action-gh-release@v2
         with:
-          files: claycord-linux-x86_64.tar.gz
+          files: |
+            claycord-linux-x86_64.tar.gz
+            screenshot.png
