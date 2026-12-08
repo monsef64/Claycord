@@ -410,6 +410,56 @@ void state_update_reaction(const char *channel_id, const char *message_id,
     state_unlock();
 }
 
+/* ---- one message at a time (context menu) ------------------------------- */
+
+/* Everything the message context menu needs in one lock: the text for "Copy",
+ * who wrote it, and whether it is ours (only our own messages can be deleted
+ * without a moderation permission the client does not track). */
+bool state_message_menu_info(const char *channel_id, const char *message_id,
+                             char *text, size_t text_sz, char *author,
+                             size_t author_sz, bool *is_self) {
+    if (text && text_sz) text[0] = '\0';
+    if (author && author_sz) author[0] = '\0';
+    if (is_self) *is_self = false;
+    if (!channel_id || !message_id) return false;
+    bool found = false;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c) {
+        for (size_t i = 0; i < c->messages.count; i++) {
+            Message *m = &c->messages.items[i];
+            if (strcmp(m->id, message_id) != 0) continue;
+            if (text && text_sz) str_cpy(text, text_sz, m->content);
+            if (author && author_sz) str_cpy(author, author_sz, m->author_name);
+            if (is_self) *is_self = m->is_self;
+            found = true;
+            break;
+        }
+    }
+    state_unlock();
+    return found;
+}
+
+/* Drop a message from the model: Discord confirmed the deletion, or the
+ * MESSAGE_DELETE event says someone else's message is gone. */
+void state_remove_message(const char *channel_id, const char *message_id) {
+    if (!channel_id || !message_id || !message_id[0]) return;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c) {
+        MessageList *ml = &c->messages;
+        for (size_t i = 0; i < ml->count; i++) {
+            if (strcmp(ml->items[i].id, message_id) != 0) continue;
+            memmove(&ml->items[i], &ml->items[i + 1],
+                    (ml->count - i - 1) * sizeof(Message));
+            ml->count--;
+            g_version++;
+            break;
+        }
+    }
+    state_unlock();
+}
+
 void state_for_each_guild(StateGuildFn fn, void *userdata) {
     if (!fn) return;
     state_lock();

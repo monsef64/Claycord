@@ -31,6 +31,14 @@ presented through **OpenGL** when the X server offers GLX.
   the text.
 - **History on demand**: 50 messages arrive with the channel; scrolling to the
   top asks for the page before it, and the line you were reading stays put.
+- **The server list from the last run**: guilds and channels are written to
+  `<config>/cache-<user id>.json` after they arrive and read back the moment the
+  token is accepted, so the rail and sidebar are never empty while the gateway
+  connects; the fresh REST answer then corrects them in place.
+- **A menu on every message**: right-click for Reply, Add Reaction, Copy Text
+  and Copy Message Link - Delete Message joins them on messages you wrote.
+- **Profile cards**: click a message's avatar for a card with the name, the id
+  and a three-dot menu that copies the id, sends a friend request or blocks.
 - **Attachments**: drag a file onto the window, pick one from the `+` menu, or
   paste with Ctrl+V - files copied in a file manager and pictures copied from a
   screenshot tool both land in the attachment strip; files upload with the
@@ -170,6 +178,29 @@ something you keep in your head or your keyring if you want a secret that is
 not on the disk at all. Deleting the file simply forgets every saved login;
 `--self-test` round-trips the store in a temporary directory and fails if the
 token is readable on disk.
+
+### The server and DM list between runs
+
+A login is followed by a round trip for the guild list and another for the DM
+list, and both only start once the gateway has said `READY` - until they answer
+the rail is empty, which looks a lot like a broken login. So after the lists
+land they are written to `~/.config/claycord/cache-<user id>.json` (one file per
+account, next to the profiles) and read back the moment Discord accepts the
+token:
+
+* the rail and the DM list are drawn from the previous run immediately;
+* the REST answers that follow update the same entries in place
+  (`state_add_guild()` / `state_add_channel()` are add-or-get by id), so a renamed
+  server or a new channel appears without a restart and without a flash of
+  empty sidebar;
+* a channel that disappeared stays until the next save replaces the file.
+
+The file is plain JSON - guild and channel *names* are not secrets, and the
+token stays in the encrypted profile store. It is written atomically (temporary
+file, then `rename()`), so a crash mid-write leaves the previous copy intact,
+and a file that cannot be read is ignored: the client then waits for REST like
+it always did. `--self-test` saves an empty model in a temporary config dir,
+reads it back and checks the JSON.
 
 ### Appearance: light, dark, or the desktop
 
@@ -492,6 +523,32 @@ sets it as the reply target: a strip appears above the composer, and Send posts
 `message_reference` with the text. A message that is itself a reply shows the
 parent's author and the start of its text on one quiet line above the body.
 
+### The message menu and the profile card
+
+Right-clicking a message opens the menu for that row: **Reply** (the same reply
+strip a left click sets up), **Add Reaction** (which unfolds a row of the same
+emoji the picker offers, and a click sends `PUT .../reactions/<emoji>/@me`),
+**Copy Text**, **Copy Message Link** and - only on your own messages - **Delete
+Message**, which asks Discord first and removes the row when it answers. The
+menu opens at the pointer and is pushed back inside the window when it would
+hang over an edge, so it is never half off-screen; Escape or a click anywhere
+else closes it. Its first line names the author, so a right click in a busy
+channel is never ambiguous about the row it belongs to.
+
+A click on a message's avatar opens that user's **profile card** at the pointer:
+avatar, display name, `id: ...` and a three-dot button whose menu holds **Copy
+ID**, **Send Friend Request** and **Block** (red, because this client cannot
+undo it). Copy ID puts the snowflake on the clipboard; the other two call
+`POST /users/@me/relationships` and `PUT /users/@me/relationships/{id}` with
+`{"type":2}` and report what Discord answered. The card reserves the height of
+its menu when it opens, so the last row is never cut off by the bottom edge.
+
+Both are ordinary Clay elements in the same frame as the rest of the window - no
+second pass, no toolkit popup - which is why the picture and Markdown passes
+skip whatever falls under an open one (`overlay_covers()`); otherwise the
+message that was right-clicked would be painted on top of its own menu.
+
+
 ## Markdown, pictures and embeds
 
 Discord messages are Markdown, but Clay draws one style per text element. Rather
@@ -568,6 +625,9 @@ attaches files at startup, `CLAYCORD_UI_PREVIEW=1` opens the preview,
 `CLAYCORD_UI_EMOJI=1` opens the picker and `CLAYCORD_UI_PASTE=a:b` /
 `CLAYCORD_UI_DROP=a:b` pretend the clipboard and a drag brought files, which is
 how the screenshots and the self-test cover all of it without a desktop.
+`CLAYCORD_UI_CTX=1` right-clicks the newest row (adding `=2` then clicks Add
+Reaction, to show the emoji row) and `CLAYCORD_UI_CARD=1` opens the newest
+author's profile card (`=2` also presses its three dots).
 
 Send posts
 them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,

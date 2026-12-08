@@ -897,6 +897,7 @@ bool platform_poll(Platform *p) {
     /* Per-frame input, cleared before this frame's events are read. */
     p->mouse_pressed = false;
     p->mouse_released = false;
+    p->right_pressed = false;
     p->wheel = 0.0f;
     p->text_len = 0;
     p->text[0] = '\0';
@@ -951,6 +952,11 @@ bool platform_poll(Platform *p) {
                 if (ev.xbutton.button == Button1) {
                     p->mouse_down = true;
                     p->mouse_pressed = true;
+                } else if (ev.xbutton.button == Button3) {
+                    /* Right button: the message and profile context menus. The
+                     * position was set at the top of this branch, so it is the
+                     * pointer location the menu should open at. */
+                    p->right_pressed = true;
                 } else if (ev.xbutton.button == Button4) {
                     /* Wheel up. Clay's scroll offset is 0 at the top and
                      * negative further down, so "up" is a positive delta;

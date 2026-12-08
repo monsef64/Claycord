@@ -10,6 +10,7 @@
  * All REST + socket I/O happens on a single background thread; the UI thread
  * only reads g_app and pushes work through discord_fetch_messages()/send().
  */
+#include "cache.h"
 #include "discord.h"
 #include "http.h"
 #include "websocket.h"
@@ -64,6 +65,10 @@ static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define NETCMD_FETCH 1
 #define NETCMD_SEND  2
 #define NETCMD_CHANNELS 3
+#define NETCMD_DELETE 4   /* channel_id + reply_to = the message */
+#define NETCMD_REACT  5   /* channel_id + reply_to = message, content = emoji */
+#define NETCMD_BLOCK  6   /* content = user id */
+#define NETCMD_FRIEND 7   /* content = user id */
 
 static const char *SUPER_PROPERTIES =
     "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
@@ -209,6 +214,130 @@ static bool rest_get_json_code(const char *url, cJSON **out, long *code,
 
 static bool rest_get_json(const char *url, cJSON **out) {
     return rest_get_json_code(url, out, NULL, NULL, 0);
+}
+
+/* Percent-encode a UTF-8 string for a URL path segment. A reaction emoji is
+ * non-ASCII (👍) or a custom name:id pair, and putting either into the path
+ * unescaped makes Discord answer 400. */
+static void url_escape(const char *in, char *out, size_t cap) {
+    static const char *hex = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < cap; p++) {
+        unsigned char ch = *p;
+        bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                     (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+                     ch == '.' || ch == '~';
+        if (plain) {
+            out[o++] = (char)ch;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[ch >> 4];
+            out[o++] = hex[ch & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+/* One request whose answer only matters as worked/failed. Discord answers 204
+ * with no body to most of these; a refusal carries {"message": "..."}, which is
+ * put into the same error line the send path uses so the reason is on screen
+ * instead of only in the log. */
+static bool rest_send(const char *method, const char *url, const char *json,
+                      const char *what) {
+    char *hdrs[8];
+    int n = build_headers(hdrs, 8, true);
+    if (json && n < 8) hdrs[n++] = "Content-Type: application/json";
+    HttpResponse r;
+    if (!http_request(method, url, json, (const char **)hdrs, n, &r)) {
+        snprintf(g_app.error, sizeof g_app.error, "%s: no response from Discord", what);
+        fprintf(stderr, "claycord: %s %s -> no response\n", method, url);
+        return false;
+    }
+    long code = r.code;
+    bool ok = r.ok && code >= 200 && code < 300;
+    char why[192] = "";
+    if (!ok && r.body && r.body[0]) {
+        cJSON *j = cJSON_Parse(r.body);
+        const char *m = j ? j_get_str(j, "message") : NULL;
+        if (m) str_cpy(why, sizeof why, m);
+        if (j) cJSON_Delete(j);
+    }
+    http_response_free(&r);
+    if (!ok) {
+        snprintf(g_app.error, sizeof g_app.error, "%s%s%s (HTTP %ld)", what,
+                 why[0] ? ": " : "", why[0] ? why : "rejected", code);
+        fprintf(stderr, "claycord: %s %s -> HTTP %ld %s\n", method, url, code, why);
+        return false;
+    }
+    g_app.error[0] = '\0';
+    return true;
+}
+
+static void delete_message(const char *channel_id, const char *message_id) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/channels/%s/messages/%s", DISCORD_API_BASE,
+             channel_id, message_id);
+    if (rest_send("DELETE", url, NULL, "Delete failed")) {
+        /* Take it off screen at once; MESSAGE_DELETE will confirm it. */
+        state_remove_message(channel_id, message_id);
+        fprintf(stderr, "claycord: deleted message %s in %s\n", message_id, channel_id);
+    }
+}
+
+static void add_reaction(const char *channel_id, const char *message_id,
+                         const char *emoji) {
+    char enc[256], url[1024];
+    url_escape(emoji, enc, sizeof enc);
+    snprintf(url, sizeof url, "%s/channels/%s/messages/%s/reactions/%s/@me",
+             DISCORD_API_BASE, channel_id, message_id, enc);
+    /* The reaction itself comes back as MESSAGE_REACTION_ADD, so the model is
+     * updated by the gateway and not optimistically here. */
+    if (rest_send("PUT", url, NULL, "Reaction not added"))
+        fprintf(stderr, "claycord: reacted with %s\n", emoji);
+}
+
+static void block_user(const char *user_id) {
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/@me/relationships/%.64s",
+             DISCORD_API_BASE, user_id);
+    /* Type 2 is "blocked"; it also removes any existing friend relationship,
+     * which is what blocking means on Discord. */
+    if (rest_send("PUT", url, "{\"type\":2}", "Block failed"))
+        fprintf(stderr, "claycord: blocked %s\n", user_id);
+}
+
+static void friend_request(const char *user_id) {
+    /* Discord wants the username (and discriminator when it is not "0"), not
+     * the id, so the user is looked up first - which the profile card needs
+     * anyway. */
+    char url[512];
+    snprintf(url, sizeof url, "%s/users/%.64s", DISCORD_API_BASE, user_id);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        str_cpy(g_app.error, sizeof g_app.error,
+                "Friend request failed: could not look the user up");
+        return;
+    }
+    const char *uname = j_get_str(j, "username");
+    const char *disc = j_get_str(j, "discriminator");
+    cJSON *body = cJSON_CreateObject();
+    if (body && uname && uname[0]) {
+        cJSON_AddStringToObject(body, "username", uname);
+        if (disc && disc[0] && strcmp(disc, "0") != 0)
+            cJSON_AddStringToObject(body, "discriminator", disc);
+        char *text = cJSON_PrintUnformatted(body);
+        char rel[512];
+        snprintf(rel, sizeof rel, "%s/users/@me/relationships", DISCORD_API_BASE);
+        if (text && rest_send("POST", rel, text, "Friend request failed"))
+            fprintf(stderr, "claycord: friend request sent to %s\n", uname);
+        free(text);
+    } else {
+        str_cpy(g_app.error, sizeof g_app.error,
+                "Friend request failed: that account has no username");
+    }
+    if (body) cJSON_Delete(body);
+    cJSON_Delete(j);
 }
 
 /* ---- REST endpoints ------------------------------------------------------ */
@@ -806,6 +935,11 @@ static void process_queue(void) {
         else if (cmd.type == NETCMD_SEND)
             post_message(cmd.channel_id, cmd.content, cmd.reply_to, &cmd);
         else if (cmd.type == NETCMD_CHANNELS) fetch_channels(cmd.channel_id);
+        else if (cmd.type == NETCMD_DELETE) delete_message(cmd.channel_id, cmd.reply_to);
+        else if (cmd.type == NETCMD_REACT)
+            add_reaction(cmd.channel_id, cmd.reply_to, cmd.content);
+        else if (cmd.type == NETCMD_BLOCK) block_user(cmd.content);
+        else if (cmd.type == NETCMD_FRIEND) friend_request(cmd.content);
         pthread_mutex_lock(&g_q_mutex);
     }
     pthread_mutex_unlock(&g_q_mutex);
@@ -837,6 +971,29 @@ void discord_send_attachments(const char *channel_id, const char *content,
                               int npaths) {
     if (g_running)
         enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, paths, npaths, NULL);
+}
+
+void discord_delete_message(const char *channel_id, const char *message_id) {
+    if (!channel_id || !channel_id[0] || !message_id || !message_id[0]) return;
+    if (g_running)
+        enqueue_ex(NETCMD_DELETE, channel_id, NULL, message_id, NULL, 0, NULL);
+}
+
+void discord_add_reaction(const char *channel_id, const char *message_id,
+                          const char *emoji) {
+    if (!channel_id || !message_id || !emoji || !emoji[0]) return;
+    if (g_running)
+        enqueue_ex(NETCMD_REACT, channel_id, emoji, message_id, NULL, 0, NULL);
+}
+
+void discord_block_user(const char *user_id) {
+    if (!user_id || !user_id[0]) return;
+    if (g_running) enqueue_ex(NETCMD_BLOCK, "", user_id, NULL, NULL, 0, NULL);
+}
+
+void discord_friend_request(const char *user_id) {
+    if (!user_id || !user_id[0]) return;
+    if (g_running) enqueue_ex(NETCMD_FRIEND, "", user_id, NULL, NULL, 0, NULL);
 }
 
 /* ---- gateway frame sending ---------------------------------------------- */
@@ -1098,6 +1255,16 @@ static void on_channel_create(cJSON *d) {
     state_add_channel(guild_id, id, name, type, topic);
 }
 
+static void on_message_delete(cJSON *d) {
+    char id[32], channel_id[32];
+    j_copy_str(d, "id", id, sizeof id);
+    j_copy_str(d, "channel_id", channel_id, sizeof channel_id);
+    if (id[0] && channel_id[0]) {
+        state_remove_message(channel_id, id);
+        fprintf(stderr, "claycord: message %s deleted\n", id);
+    }
+}
+
 static void on_guild_update(cJSON *d) {
     if (!d) return;
     char id[32], name[USERNAME_MAX];
@@ -1115,6 +1282,7 @@ static int handle_dispatch(const char *t, cJSON *d, char **session_id) {
     else if (strcmp(t, "GUILD_UPDATE") == 0)    on_guild_update(d);
     else if (strcmp(t, "MESSAGE_REACTION_ADD") == 0)    on_reaction(d, true);
     else if (strcmp(t, "MESSAGE_REACTION_REMOVE") == 0) on_reaction(d, false);
+    else if (strcmp(t, "MESSAGE_DELETE") == 0)   on_message_delete(d);
     /* Other events (PRESENCE, TYPING, etc.) are intentionally ignored. */
     return HM_NORMAL;
 }
@@ -1178,6 +1346,10 @@ static void *net_thread(void *arg) {
     }
     g_app.logged_in = true;
     str_cpy(g_app.status_text, sizeof g_app.status_text, "Authenticated");
+    /* The token was accepted, so the account is known: show the guild and DM
+     * lists from the previous run right away instead of an empty rail while the
+     * gateway connects and the REST lists are on their way. */
+    cache_load(g_app.user_id);
     fetch_fingerprint();
 
     char gw_url[640];
@@ -1251,6 +1423,8 @@ static void *net_thread(void *arg) {
                     lists_synced = true;
                     fetch_guild_list();
                     fetch_dm_list();
+                    /* Fresh data is in: replace what the cache had. */
+                    cache_save(g_app.user_id);
                 }
             } else if (st == WS_CLOSED || st == WS_ERROR) {
                 inner_stop = true;

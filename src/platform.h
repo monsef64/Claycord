@@ -59,6 +59,8 @@ typedef struct Platform {
     bool mouse_down;
     bool mouse_pressed;    /* went down this frame */
     bool mouse_released;   /* went up this frame */
+    bool right_pressed;    /* the right button went down this frame; opens the
+                            * context menus (messages, profile cards) */
     float wheel;           /* +1 per notch up (towards the start of a list) */
     bool shift, ctrl, alt;
     bool key_down[PK_MAX];
