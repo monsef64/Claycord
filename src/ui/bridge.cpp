@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,9 @@ namespace {
  * channel; a screenful is what the window can draw, and rebuilding more than
  * that every 100 ms would copy text nobody sees. */
 constexpr size_t kMaxRows = 200;
+
+/* Slint's SharedString converts to a string_view, not to a std::string. */
+std::string from_slint(std::string_view s) { return std::string(s); }
 
 std::string str_of(const char *s) { return (s && s[0]) ? std::string(s) : std::string(); }
 
@@ -157,8 +161,9 @@ std::string clock_time(const char *timestamp) {
     return std::string(t + 1, 5);
 }
 
-Bridge::Bridge() {
-    ui_ = AppWindow::create();
+/* The window handle has no default constructor: it is built (and the markup's
+ * instances made) here, before any member that might want it is touched. */
+Bridge::Bridge() : ui_(AppWindow::create()) {
     wire_callbacks();
     refresh();
     seen_version_ = state_version();
@@ -175,11 +180,11 @@ Bridge::~Bridge() { tick_.stop(); }
 
 void Bridge::set_theme(const std::string &name) {
     theme_ = name;
-    Mode mode = Mode::discord;
-    if (name == "light") mode = Mode::light;
-    else if (name == "graphite") mode = Mode::graphite;
-    else if (name == "mono") mode = Mode::mono;
-    else if (name == "midnight") mode = Mode::midnight;
+    Mode mode = Mode::Discord;
+    if (name == "light") mode = Mode::Light;
+    else if (name == "graphite") mode = Mode::Graphite;
+    else if (name == "mono") mode = Mode::Mono;
+    else if (name == "midnight") mode = Mode::Midnight;
     ui_->global<Theme>().set_mode(mode);
 }
 
@@ -191,9 +196,9 @@ void Bridge::set_scale(float scale) {
 
 void Bridge::wire_callbacks() {
     ui_->on_sign_in([this] {
-        const std::string token = std::string(ui_->get_token_text().str());
-        const std::string email = std::string(ui_->get_email_text().str());
-        const std::string password = std::string(ui_->get_password_text().str());
+        const std::string token = from_slint(ui_->get_token_text());
+        const std::string email = from_slint(ui_->get_email_text());
+        const std::string password = from_slint(ui_->get_password_text());
 
         if (ui_->get_token_mode()) {
             if (token.empty()) {
@@ -226,7 +231,7 @@ void Bridge::wire_callbacks() {
     ui_->on_pick_guild([this](int index) { select_guild(index); });
     ui_->on_pick_channel([this](int index) { select_channel(index); });
     ui_->on_send([this](const slint::SharedString &text) {
-        send(std::string(text.str()));
+        send(from_slint(text));
     });
     ui_->on_load_older([this] { load_older(); });
 
@@ -390,7 +395,7 @@ void Bridge::build_messages() {
     char channel[32] = "";
     state_selected_channel_id(channel, sizeof channel);
     const std::string newest =
-        (!rows.empty() && !rows.back().note) ? std::string(rows.back().id.str()) : std::string();
+        (!rows.empty() && !rows.back().note) ? from_slint(rows.back().id) : std::string();
     const bool follow = (std::string(channel) != last_channel_id_) || (newest != last_newest_id_);
     last_channel_id_ = channel;
     last_newest_id_ = newest;
