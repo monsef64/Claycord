@@ -3249,6 +3249,13 @@ void ui_frame(Platform *p, float dt) {
     g_scale = g_scale_override > 0.0f ? g_scale_override
                                       : scale_for_height(p->height);
 
+    /* A drag hovering the window: the frame and the "drop to attach" label.
+     * The platform owns that state (XdndEnter/Position set it, Drop and Leave
+     * clear it) and the UI only mirrors it - nothing used to write this flag,
+     * so the hint it guards never appeared and a drag gave no sign that the
+     * window would take the file. Logged out there is nowhere to put it. */
+    g_drop_hint = g_app.logged_in && platform_drop_active(p);
+
     if (p->mouse_pressed) g_mouse_down_prev = true;
     if (!p->mouse_down) g_mouse_down_prev = false;
     if (p->text_len) { g_saw_text = true; g_stat_chars += (unsigned)p->text_len; }
@@ -4047,8 +4054,19 @@ bool ui_selftest(void) {
 
         setenv("CLAYCORD_UI_DROP", b, 1);
         ui_frame(&p, dt);
+        /* The same frame the drag is in also has to carry the hint: with the
+         * flag never written, a drag over the window used to look like nothing
+         * was going to happen. */
+        if (!Clay_GetElementData(CLAY_ID("DropHint")).found) {
+            fprintf(stderr, "ui: a drag over the window drew no drop hint\n");
+            ok = false;
+        }
         unsetenv("CLAYCORD_UI_DROP");
         ui_frame(&p, dt);
+        if (Clay_GetElementData(CLAY_ID("DropHint")).found) {
+            fprintf(stderr, "ui: the drop hint stayed after the drag\n");
+            ok = false;
+        }
         if (g_attach_count != 1 || strcmp(g_attach[0], b) != 0) {
             fprintf(stderr, "ui: a dropped file was not attached\n");
             ok = false;
@@ -4157,7 +4175,7 @@ bool ui_selftest(void) {
 
     if (ok)
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
-               "settings, reply, attach, preview, idle, reveal)\n");
+               "settings, reply, attach, preview, drop hint, idle, reveal)\n");
     return ok;
 }
 

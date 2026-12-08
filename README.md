@@ -13,7 +13,8 @@ presented through **OpenGL** when the X server offers GLX.
 - **No widget toolkit**: no raylib, no SDL, no GLFW, no Qt/GTK. Clay is the
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
-  bitmap (CBDT) colour emoji font - plus reaction chips and reply lines.
+  bitmap (CBDT) colour emoji font - with a picker behind the `+` button, plus
+  reaction chips and reply lines.
 - **Markdown in messages**: bold, italic, underline, strikethrough, spoilers,
   inline and fenced code, quotes, lists, headings and masked links, parsed and
   wrapped by our own layout engine (`src/markdown.c`).
@@ -30,8 +31,10 @@ presented through **OpenGL** when the X server offers GLX.
   the text.
 - **History on demand**: 50 messages arrive with the channel; scrolling to the
   top asks for the page before it, and the line you were reading stays put.
-- **Attachments**: drag a file onto the window, click the paperclip, or paste a
-  path with Ctrl+V; files upload with the message as a multipart POST.
+- **Attachments**: drag a file onto the window, pick one from the `+` menu, or
+  paste with Ctrl+V - files copied in a file manager and pictures copied from a
+  screenshot tool both land in the attachment strip; files upload with the
+  message as a multipart POST.
 - **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
   line is ordered right to left, and Latin words or numbers inside Arabic stay
   left to right (see [Text](#text-arabic-and-rtl)).
@@ -351,8 +354,9 @@ certificates only).
 `--self-test` includes a UI check that is worth knowing about: it drives the
 real interface through a headless surface - click the composer, type,
 Backspace, click a server in the rail, click Settings, Escape, switch palette
-and let the fade finish - because a screenshot cannot see whether the input
-handlers are still wired up. (They were silently dropped once during a
+and let the fade finish, paste and drop files, open the `+` picker, choose an
+emoji, and check the drop frame appears while a drag is over the window - because
+a screenshot cannot see whether the input handlers are still wired up. (They were silently dropped once during a
 refactor; the window kept rendering perfectly.)
 
 `CLAYCORD_DEMO=1` seeds a few guilds, channels and messages and skips the login
@@ -472,6 +476,15 @@ the picture out, scales it once to the size it is drawn at and caches it. If no
 such font is installed the client says so once and lays the text out correctly
 anyway; nothing crashes and nothing disappears from the line.
 
+The same glyphs are what the picker behind the `+` button offers: it opens a
+floating grid over the composer (attached to the button, so it sits where the
+click was) and clicking a cell inserts that emoji into the message at the
+caret. The cell is drawn by the ordinary text pipeline, so it is the identical
+CBDT picture the message will show - no second emoji table, no font fallback of
+its own. Below the grid sits **Attach a file**, the dialog the button used to
+run straight away. Escape, the `+` button again, or a click anywhere else closes
+the picker.
+
 Reactions come from the `reactions` array in a message and from
 `MESSAGE_REACTION_ADD` / `_REMOVE` on the gateway, and are drawn as chips under
 the message (accent-coloured when it was you who reacted). Clicking a message
@@ -516,24 +529,45 @@ is only that link, the text is hidden too, so a GIF message is just the GIF.
 Three ways in, one list out:
 
 * **drag and drop** - the window advertises `XdndAware` and reads `text/uri-list`
-  on drop (XDND, in `platform_x11.c`), so a file manager can hand files over;
-* **paperclip** - the `+` button next to the input runs `zenity` (or whatever
-  `CLAYCORD_FILE_DIALOG` points at) and takes the paths it prints;
-* **Ctrl+V** - if the clipboard holds a path or a `file://` URI instead of text,
-  it becomes an attachment instead of being typed into the message.
+  on drop (XDND, in `platform_x11.c`), so a file manager can hand files over.
+  A source that answers with nothing is asked for `text/plain` once, and a line
+  that is already an absolute path is taken as a path - some drag sources send
+  one form, never both, and the drop used to disappear when they did;
+* **the `+` menu** - the button next to the input opens the emoji picker, and
+  **Attach a file** in it runs `zenity` (or whatever `CLAYCORD_FILE_DIALOG`
+  points at) and takes the paths it prints;
+* **Ctrl+V** - the clipboard is asked what it holds (`TARGETS`) before anything
+  is read:
+
+  - `text/uri-list` (or `x-special/gnome-copied-files`) - files copied in a file
+    manager. Each path becomes an attachment;
+  - `image/png`, `image/jpeg` or `image/gif` - a picture copied from a
+    screenshot tool or an image editor. It has no path of its own, so it is
+    written to a temp file and attached from there;
+  - otherwise `UTF8_STRING` - ordinary text, where a path or a `file://` URI
+    still becomes an attachment instead of being typed into the message.
+
+  Asking `TARGETS` first is what keeps a paste instant: a clipboard whose owner
+  has exited cannot answer, and probing the types blindly would stall on each
+  one's timeout.
 
 Files show as chips above the input with their own remove button. While a drag
 hovers the window it marks the window with a "drop to attach" frame and a
 label - the data only arrives on release, so that is as much preview as XDND
-allows before the drop.
+allows before the drop. The frame follows the platform's own drag state
+(`platform_drop_active()`), set from `XdndEnter`/`XdndPosition` and cleared by
+the drop or a leave; the UI reads it once per frame, so a drag that leaves
+takes the frame with it.
 
 A file that is a picture (PNG, JPEG or GIF) gets a thumbnail in its chip
 instead of a bare name, and clicking the chip opens the full-size preview on a
 scrim - click anywhere or press Escape to close. Local pictures are decoded
 through `image_load_file()` in `imagecache.c`, cached by path, and never touch
 the network path avatars use. `CLAYCORD_UI_ATTACH=a.png:b.png`
-attaches files at startup and `CLAYCORD_UI_PREVIEW=1` opens the preview, which
-is how the screenshots and CI cover the two.
+attaches files at startup, `CLAYCORD_UI_PREVIEW=1` opens the preview,
+`CLAYCORD_UI_EMOJI=1` opens the picker and `CLAYCORD_UI_PASTE=a:b` /
+`CLAYCORD_UI_DROP=a:b` pretend the clipboard and a drag brought files, which is
+how the screenshots and the self-test cover all of it without a desktop.
 
 Send posts
 them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
@@ -693,7 +727,8 @@ Each job:
 4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
    JSON helpers, emoji decoding, the saved-login store, and a UI self-test that
    drives a real headless surface through logging in, clicking, typing,
-   replying, attaching and previewing), the headless render self-test, the
+   replying, attaching, previewing, pasting, dropping and the emoji picker), the
+   headless render self-test, the
    offline end-to-end test against a mock Discord (`tests/e2e.sh`, which also
    checks the encrypted saved login), and a windowed `Xvfb` render test that
    asserts the frame is neither blank nor missing a colour channel - and that
