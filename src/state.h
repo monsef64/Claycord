@@ -72,6 +72,10 @@ typedef struct {
     char emoji_id[24];
     int count;
     bool me;
+    /* +1 while our own add is counted here but Discord's event for it has not
+     * arrived, -1 for our own removal. The matching gateway event clears it
+     * instead of moving the count a second time. */
+    int pending;
 } Reaction;
 
 typedef struct {
@@ -291,6 +295,18 @@ unsigned long state_version(void);
 void state_update_reaction(const char *channel_id, const char *message_id,
                            const char *emoji, const char *emoji_id, int delta,
                            bool me);
+
+/* Our own reaction, applied the moment it is sent: the chip appears (or goes)
+ * with the click instead of waiting for the gateway to echo it back. The echo
+ * then finds `pending` set and leaves the count alone. */
+void state_reaction_mine(const char *channel_id, const char *message_id,
+                         const char *emoji, const char *emoji_id, bool add);
+
+/* What the model holds for one reaction: the count and whether it is ours.
+ * False when the message or the reaction is not there at all. */
+bool state_reaction_info(const char *channel_id, const char *message_id,
+                         const char *emoji, const char *emoji_id,
+                         int *count, bool *me);
 
 /* What the message context menu needs, read under one lock: the text ("Copy"),
  * the author name, and whether the message is ours ("Delete" is only offered

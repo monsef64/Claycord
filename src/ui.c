@@ -179,7 +179,49 @@ static float g_msg_text_width;
  * the frame loop keeps ticking. */
 static bool g_anim_visible;
 
-static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
+/* ---- loading -------------------------------------------------------------
+ * A channel that is still being fetched looks exactly like a channel with no
+ * history, which is the worst thing an empty pane can say. So the moment the
+ * selected channel changes, the client says "Loading messages..." over a
+ * three-dot spinner until the first page lands (or it gives up, on a slow or
+ * dead connection, after LOADING_GIVE_UP seconds). */
+#define LOADING_GIVE_UP 12.0
+static char g_load_cid[32];
+static double g_load_since;
+static bool g_load_active;
+/* Set while a spinner is on screen, so the loop keeps drawing it. */
+static bool g_spinner_visible;
+
+/* ---- arrival animation ---------------------------------------------------
+ * Every floating surface arrives the same way: its backdrop fades in and the
+ * panel itself travels a few pixels into place. The value is advanced by the
+ * frame's dt, not by a frame count, so the same 140 ms looks the same at 60 Hz
+ * and at 120 Hz. */
+enum { POP_SHEET, POP_PICKER, POP_MENU, POP_PREVIEW, POP_COUNT };
+#define POP_SECONDS 0.14f
+static float g_pop[POP_COUNT];
+static bool g_pop_busy;
+
+static void pop_step(int which, bool open, float dt) {
+    float target = open ? 1.0f : 0.0f;
+    float v = g_pop[which];
+    float step = dt / POP_SECONDS;
+    if (step > 1.0f) step = 1.0f;
+    if (v < target) v = (v + step > target) ? target : v + step;
+    else if (v > target) v = (v - step < target) ? target : v - step;
+    g_pop[which] = v;
+    if (v != target) g_pop_busy = true;
+}
+
+/* 0..1 arrival, eased out: quick off the mark, then settles. */
+static float pop_t(int which) {
+    float v = g_pop[which];
+    if (v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    float inv = 1.0f - v;
+    return 1.0f - inv * inv * inv;
+}
+
 
 /* ---- message rows -------------------------------------------------------
  * Each rendered row gets a stable Clay id and a slot here, so a click can be
@@ -337,6 +379,8 @@ static void preview_release(void) {
     image_forget(key);
 }
 
+static void preview_dismiss_menus(void);
+
 static void preview_close(void) {
     preview_release();
     g_preview[0] = '\0';
@@ -345,7 +389,10 @@ static void preview_close(void) {
     g_preview_loading = false;
 }
 
+/* A menu that was open when the lightbox opened has no way to be above it, so
+ * it is dismissed instead of being left to paint under the picture. */
 static void preview_open_local(const char *path) {
+    preview_dismiss_menus();
     preview_release();
     snprintf(g_preview, sizeof g_preview, "%s", path ? path : "");
     g_preview_url[0] = '\0';
@@ -354,6 +401,7 @@ static void preview_open_local(const char *path) {
 }
 
 static void preview_open_remote(const char *url) {
+    preview_dismiss_menus();
     preview_release();
     g_preview[0] = '\0';
     str_cpy(g_preview_url, sizeof g_preview_url, url ? url : "");
@@ -398,6 +446,7 @@ static int g_test_pending_frame;
  * frame, when the row has a box to point at. */
 static int g_test_menu;   /* 1 = context menu, 2 = profile card */
 static int g_test_menu_frame;
+static int g_test_react_stage;   /* 0 = looking for a chip, 1 = pressed it */
 
 /* ---- message context menu (right click) ---------------------------------
  * Reply, Add Reaction, Copy Text, Copy Message Link and Delete, on the message
@@ -408,7 +457,12 @@ static int g_test_menu_frame;
  * Copy, Clear. Separate from the message menu because it acts on the box, not
  * on a row, and because "there is nothing to paste" is otherwise a mystery. */
 static bool  g_comp_menu_open;
+/* Declared up here because the scroll step needs it: the picker floats over
+ * the window and owns the wheel while the pointer is inside it - and because
+ * opening the lightbox closes it. */
+static bool g_emoji_open;
 static float g_comp_menu_x, g_comp_menu_y;
+
 #define ACT_CM_PASTE 240
 #define ACT_CM_CUT   241
 #define ACT_CM_COPY  242
@@ -426,6 +480,14 @@ static bool g_ctx_mine;
 /* A right click can land on a picture instead of on the row, and a picture has
  * its own three things to offer. */
 static bool g_ctx_image;
+
+static void preview_dismiss_menus(void) {
+    g_ctx_open = false;
+    g_ctx_image = false;
+    g_ctx_reactions = false;
+    g_comp_menu_open = false;
+    g_emoji_open = false;
+}
 static char g_ctx_img_url[384];
 static char g_ctx_img_path[ATTACH_PATH_MAX];
 static float g_ctx_x, g_ctx_y;
@@ -556,9 +618,6 @@ static ScrollState *scroll_track(Clay_ElementId id) {
 static bool g_saw_text;
 static bool g_mouse_down_prev;
 
-/* Declared up here because the scroll step needs it: the picker floats over
- * the window and owns the wheel while the pointer is inside it. */
-static bool g_emoji_open;
 /* Which drawer of the picker is showing: 0 = the emoji keyboard, 1 = this
  * server's own emoji, 2 = the GIF favourites. */
 static int g_pick_tab;
@@ -934,6 +993,33 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 #define ACT_EMOJI_INSERT  400
 #define ACT_EMOJI_ATTACH  (ACT_EMOJI_INSERT + EMOJI_CELL_TOTAL + 1)
 #define ACT_EMOJI_CLOSE   (ACT_EMOJI_ATTACH + 1)
+/* Reaction chips are pressed like buttons: one action per chip *on screen this
+ * frame*, with the message and the emoji recorded in the table below while the
+ * row is built. */
+#define ACT_REACTION_BASE (ACT_EMOJI_CLOSE + 1)
+#define ACT_REACTION_MAX  128
+
+/* One entry per reaction chip laid out this frame: what a press on it should
+ * toggle. Filled in while the row is built, read by the click handler in the
+ * same frame, because the action id only carries an index. */
+typedef struct {
+    char channel[32];
+    char message[32];
+    char emoji[32];
+    char emoji_id[24];
+    bool me;
+    /* Where the chip was drawn last frame. The press is matched against this
+     * box by hand: the transcript's scroll offset is applied when the frame is
+     * painted, which Clay's own hit test does not know about. */
+    Clay_BoundingBox box;
+} ReactSlot;
+static ReactSlot g_react_slot[ACT_REACTION_MAX];
+static int g_react_slot_count;
+/* Frame of the last chip press handled by hand in handle_click(). Clay can
+ * report the same press as a hover a frame later; that echo must not toggle
+ * the reaction a second time (two toggles look like nothing happened). */
+static unsigned long g_react_handled_frame;
+static bool g_react_handled;
 
 /* The message context menu (right click) and the profile card (click on an
  * avatar). Kept clear of the emoji ids above. */
@@ -1041,7 +1127,11 @@ static void build_profile_card(void);
 static void build_emoji_picker(void);
 /* Declared here because the paint passes that run after Clay (fields, pictures,
  * Markdown) all consult it, and they are defined before the menus. */
-static bool overlay_covers(const Clay_BoundingBox *box);
+static Clay_Color fade(Clay_Color c, float t);
+static bool scrim_open(void);
+static float scrim_dim(void);
+static bool panel_covers(const Clay_BoundingBox *box);
+static Color dim_color(Color c, float dim);
 static bool pointer_on_settings_panel(void);
 static bool attach_is_image(int idx);
 
@@ -1517,6 +1607,20 @@ static MdColors md_theme_colors(void) {
     return c;
 }
 
+/* The same colours, darkened: used for message text that sits behind a modal's
+ * scrim (everything drawn after Clay is above the scrim, so it has to be dimmed
+ * by hand). */
+static void md_dim_colors(MdColors *c, float dim) {
+    if (!c || dim <= 0.0f) return;
+    c->text = dim_color(c->text, dim);
+    c->muted = dim_color(c->muted, dim);
+    c->accent = dim_color(c->accent, dim);
+    c->code_bg = dim_color(c->code_bg, dim);
+    c->code_text = dim_color(c->code_text, dim);
+    c->spoiler = dim_color(c->spoiler, dim);
+    c->quote_bar = dim_color(c->quote_bar, dim);
+}
+
 static bool md_slot_add(const MdText *t, Clay_ElementId *out, bool muted) {
     if (!t || g_md_count >= MD_SLOTS) return false;
     MdSlot *s = &g_md[g_md_count];
@@ -1983,7 +2087,9 @@ static void big_emoji_row(const uint32_t *cps, int n) {
 }
 
 static void message_row(const Message *m, void *ud) {
-    (void)ud;
+    /* The channel id is handed down rather than read here: this callback runs
+     * with the state lock held, so asking state_* for it would deadlock. */
+    const char *channel = (const char *)ud;
     char timebuf[16];
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
     const char *when = fs("%s", timebuf);
@@ -2138,16 +2244,45 @@ static void message_row(const Message *m, void *ud) {
                                          .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                             CLAY_ALIGN_Y_CENTER}}}) {
                     for (int r = 0; r < m->reaction_count; r++) {
-                        CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(),
-                                                            CLAY_SIZING_FIT()},
-                                                 .padding = {ui_f(7), ui_f(7),
-                                                             ui_f(2), ui_f(2)}},
-                                      .backgroundColor = slot(m->reactions[r].me
-                                                                  ? T_ACCENT_SOFT
-                                                                  : T_BG_INPUT),
-                                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
-                                      .border = {.width = {1, 1, 1, 1},
-                                                 .color = slot(T_DIVIDER)}}) {
+                        /* A chip is a button: clicking one of ours takes the
+                         * reaction back, clicking somebody else's adds ours.
+                         * The slot is recorded now because the action only
+                         * carries an index into this frame's table. */
+                        int cell = -1;
+                        if (g_react_slot_count < ACT_REACTION_MAX) {
+                            cell = g_react_slot_count++;
+                            memset(&g_react_slot[cell], 0, sizeof g_react_slot[cell]);
+                            str_cpy(g_react_slot[cell].channel,
+                                    sizeof g_react_slot[cell].channel,
+                                    channel ? channel : "");
+                            str_cpy(g_react_slot[cell].message,
+                                    sizeof g_react_slot[cell].message, m->id);
+                            str_cpy(g_react_slot[cell].emoji,
+                                    sizeof g_react_slot[cell].emoji,
+                                    m->reactions[r].emoji);
+                            str_cpy(g_react_slot[cell].emoji_id,
+                                    sizeof g_react_slot[cell].emoji_id,
+                                    m->reactions[r].emoji_id);
+                            g_react_slot[cell].me = m->reactions[r].me;
+                        }
+                        CLAY(cell >= 0
+                                 ? Clay_GetElementIdWithIndex(CLAY_STRING("Reaction"),
+                                                              (uint32_t)cell)
+                                 : Clay_GetElementIdWithIndex(CLAY_STRING("ReactionX"),
+                                                              (uint32_t)r),
+                             {.layout = {.sizing = {CLAY_SIZING_FIT(),
+                                                    CLAY_SIZING_FIT()},
+                                         .padding = {ui_f(7), ui_f(7),
+                                                     ui_f(2), ui_f(2)}},
+                              .backgroundColor = slot(m->reactions[r].me
+                                                          ? T_ACCENT_SOFT
+                                                          : T_BG_INPUT),
+                              .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
+                              .border = {.width = {1, 1, 1, 1},
+                                         .color = slot(T_DIVIDER)}}) {
+                            if (cell >= 0)
+                                Clay_OnHover(on_hover,
+                                             (void *)(intptr_t)(ACT_REACTION_BASE + cell));
                             CLAY_TEXT(DSTR(reaction_label(&m->reactions[r])),
                                       CLAY_TEXT_CONFIG(
                                           {.fontSize = (uint16_t)ui_f(13),
@@ -2159,6 +2294,51 @@ static void message_row(const Message *m, void *ud) {
         }
     }
 }
+
+static void loading_note_channel(void) {
+    char cid[32] = "";
+    state_selected_channel_id(cid, sizeof cid);
+    double now = platform_time();
+    if (strcmp(cid, g_load_cid) != 0) {
+        str_cpy(g_load_cid, sizeof g_load_cid, cid);
+        g_load_since = now;
+        g_load_active = cid[0] != '\0';
+    }
+    if (!g_load_active) return;
+    if (state_selected_message_count() > 0 || now - g_load_since > LOADING_GIVE_UP)
+        g_load_active = false;
+}
+
+/* Three dots breathing in turn. The phase comes from the wall clock, so two
+ * spinners on screen are in step and a redraw at any rate looks the same. */
+static void spinner_dots(int which, float size) {
+    g_spinner_visible = true;
+    /* g_time, not the wall clock: it is the frame clock the tests drive. */
+    float t = (float)g_time;
+    Clay_ElementId id = Clay_GetElementIdWithIndex(CLAY_STRING("Spinner"),
+                                                   (uint32_t)which);
+    CLAY(id, {.layout = {.sizing = {CLAY_SIZING_FIXED(size * 3.0f + ui_f(8)),
+                                    CLAY_SIZING_FIXED(size)},
+                         .childGap = (uint16_t)ui_f(4),
+                         .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                            CLAY_ALIGN_Y_CENTER}}}) {
+        for (int i = 0; i < 3; i++) {
+            float phase = t * 5.0f - (float)i * 0.6f;
+            float a = 0.2f + 0.8f * (0.5f + 0.5f * sinf(phase));
+            Color dotc = color(T_TEXT_MUTED);
+            Clay_Color dot = {dotc.r, dotc.g, dotc.b, (float)(255.0f * a)};
+            CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("SpinnerDot"),
+                                            (uint32_t)(which * 8 + i)),
+                 {.layout = {.sizing = {CLAY_SIZING_FIXED(size),
+                                        CLAY_SIZING_FIXED(size)}},
+                  .backgroundColor = dot,
+                  .cornerRadius = CLAY_CORNER_RADIUS(size * 0.5f)}) {
+            }
+        }
+    }
+}
+
+static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
 
 static void build_chat(void) {
     char cname[USERNAME_MAX] = "";
@@ -2202,7 +2382,21 @@ static void build_chat(void) {
                         * the composer when the list is scrolled to the end. */
                        .padding = {0, 0, ui_f(8), ui_f(22)}},
             .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
-            if (state_selected_message_count() == 0) {
+            loading_note_channel();
+            if (state_selected_message_count() == 0 && g_load_active) {
+                /* Nothing yet, but something is on its way: say so, moving. */
+                CLAY(CLAY_ID("LoadingRow"), {
+                    .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                               .padding = {ui_f(16), ui_f(16), ui_f(8), ui_f(8)},
+                               .childGap = (uint16_t)ui_f(10),
+                               .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                  CLAY_ALIGN_Y_CENTER}}}) {
+                    spinner_dots(0, ui_f(6));
+                    CLAY_TEXT(CLAY_STRING("Loading messages..."), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(14),
+                         .textColor = slot(T_TEXT_MUTED)}));
+                }
+            } else if (state_selected_message_count() == 0) {
                 /* Say where you are, not just that the box is empty: a DM with
                  * no history looks like a broken pane otherwise. */
                 const char *empty = state_selected_is_dm()
@@ -2217,7 +2411,10 @@ static void build_chat(void) {
                 }
             }
             group_reset();
-            state_for_each_message(message_row, NULL);
+            g_react_slot_count = 0;
+            char row_channel[32] = "";
+            state_selected_channel_id(row_channel, sizeof row_channel);
+            state_for_each_message(message_row, row_channel);
         }
 
         /* Files waiting to be sent, one chip each with its own remove box. */
@@ -2654,10 +2851,11 @@ static void build_emoji_picker(void) {
                      .zIndex = 24,
                      .attachPoints = {CLAY_ATTACH_POINT_RIGHT_BOTTOM,
                                       CLAY_ATTACH_POINT_RIGHT_TOP},
-                     .offset = {0, -ui_f(8)}},
-        .backgroundColor = slot(T_BG_SIDEBAR),
+                     .offset = {0, -ui_f(8) - (1.0f - pop_t(POP_PICKER)) * ui_f(12)}},
+        .backgroundColor = fade(slot(T_BG_SIDEBAR), pop_t(POP_PICKER)),
         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
-        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        .border = {.width = {1, 1, 1, 1},
+                   .color = fade(slot(T_DIVIDER), pop_t(POP_PICKER))}}) {
         /* Three drawers: the emoji keyboard, this server's own emoji, and the
          * GIFs somebody saved. `native` in Discord's sense: the custom ones are
          * the guild's, inserted as <:name:id> rather than as a picture. */
@@ -2802,7 +3000,7 @@ static void build_preview(void) {
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
                    .childGap = (uint16_t)ui_f(10)},
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 45},
-        .backgroundColor = {0, 0, 0, PREVIEW_SCRIM_ALPHA}}) {
+        .backgroundColor = {0, 0, 0, PREVIEW_SCRIM_ALPHA * pop_t(POP_PREVIEW)}}) {
         if (have_pic) {
             CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
                                              CLAY_SIZING_FIXED(dh)}},
@@ -2812,10 +3010,13 @@ static void build_preview(void) {
         } else {
             CLAY(CLAY_ID("PreviewLoading"), {
                 .layout = {.sizing = {CLAY_SIZING_FIXED(dw), CLAY_SIZING_FIXED(dh)},
+                           .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                           .childGap = (uint16_t)ui_f(10),
                            .childAlignment = {CLAY_ALIGN_X_CENTER,
                                               CLAY_ALIGN_Y_CENTER}},
                 .backgroundColor = slot(T_BG_MODAL),
                 .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
+                spinner_dots(1, ui_f(7));
                 CLAY_TEXT(CLAY_STRING("Loading picture..."), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(14),
                      .textColor = slot(T_TEXT_MUTED)}));
@@ -2897,7 +3098,9 @@ static void ctx_emoji_cell(int idx) {
 /* Every row in the menu is 30 tall, the author line 22, the emoji row 34, and
  * the panel has 6 of padding and 2 between children. */
 static float ctx_menu_height(void) {
-    int rows = g_ctx_image ? 3 : (g_ctx_reactions ? 1 : 4 + (g_ctx_mine ? 1 : 0));
+    /* The picture menu grew a fourth row when "Save to GIF Favourites" arrived;
+     * counting three here is what pushed it off the bottom of the window. */
+    int rows = g_ctx_image ? 4 : (g_ctx_reactions ? 1 : 4 + (g_ctx_mine ? 1 : 0));
     int children = g_ctx_reactions ? 3 : rows + 1;
     float h = ui_f(12) + ui_f(22) + (float)rows * ui_f(30) +
               (float)(children - 1) * ui_f(2);
@@ -2929,10 +3132,13 @@ static void build_ctx_menu(void) {
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
                    .padding = CLAY_PADDING_ALL((uint16_t)ui_f(6)),
                    .childGap = (uint16_t)ui_f(2)},
-        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {x, y}, .zIndex = 30},
-        .backgroundColor = slot(T_BG_SIDEBAR),
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
+                     .offset = {x, y + (1.0f - pop_t(POP_MENU)) * ui_f(6)},
+                     .zIndex = 30},
+        .backgroundColor = fade(slot(T_BG_SIDEBAR), pop_t(POP_MENU)),
         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
-        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        .border = {.width = {1, 1, 1, 1},
+                   .color = fade(slot(T_DIVIDER), pop_t(POP_MENU))}}) {
         /* Whose message this is, so a right click in a busy channel is never
          * ambiguous about which row the menu belongs to. */
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
@@ -2996,10 +3202,13 @@ static void build_composer_menu(void) {
                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
                    .padding = CLAY_PADDING_ALL((uint16_t)ui_f(6)),
                    .childGap = (uint16_t)ui_f(2)},
-        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {x, y}, .zIndex = 31},
-        .backgroundColor = slot(T_BG_SIDEBAR),
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
+                     .offset = {x, y + (1.0f - pop_t(POP_MENU)) * ui_f(6)},
+                     .zIndex = 31},
+        .backgroundColor = fade(slot(T_BG_SIDEBAR), pop_t(POP_MENU)),
         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
-        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        .border = {.width = {1, 1, 1, 1},
+                   .color = fade(slot(T_DIVIDER), pop_t(POP_MENU))}}) {
         ctx_item("Paste", ACT_CM_PASTE, false);
         ctx_item("Cut", ACT_CM_CUT, false);
         ctx_item("Copy", ACT_CM_COPY, false);
@@ -3133,14 +3342,18 @@ static void build_settings_sheet(void) {
     bool system_mode = strcasecmp(theme_mode(), "system") == 0;
 
     CLAY(CLAY_ID("SettingsOverlay"), {
+        /* The padding is the arrival: while the sheet is coming in it sits a
+         * few pixels lower and slides up into the middle. */
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
-                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
+                   .padding = {0, 0, (uint16_t)((1.0f - pop_t(POP_SHEET)) * ui_f(18)),
+                               0}},
         /* Above every popup: a modal that a menu can be drawn over is not a
          * modal. zIndex 40 clears the emoji picker (24), the drop hint (25),
          * the profile card (29) and the context menus (30). */
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
                      .offset = {0, 0}, .zIndex = 40},
-        .backgroundColor = {0, 0, 0, 130}}) {
+        .backgroundColor = {0, 0, 0, 130.0f * pop_t(POP_SHEET)}}) {
         CLAY(CLAY_ID("SettingsPanel"), {
             .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(340)), CLAY_SIZING_FIT()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
@@ -3308,6 +3521,25 @@ static bool inside_box(Clay_BoundingBox b, const Platform *p) {
            p->mouse_y >= b.y && p->mouse_y <= b.y + b.height;
 }
 
+/* Toggle our reaction on one chip: add when it was not ours, take it back when
+ * it was. Applied to the model first, so the chip answers the click even before
+ * the request comes back. */
+static void reaction_toggle(const ReactSlot *rs) {
+    if (!rs || !rs->message[0]) return;
+    bool add = !rs->me;
+    if (add) {
+        char token[80];
+        if (rs->emoji_id[0])
+            snprintf(token, sizeof token, "%s:%s", rs->emoji, rs->emoji_id);
+        else
+            snprintf(token, sizeof token, "%s", rs->emoji);
+        discord_add_reaction(rs->channel, rs->message, token);
+    } else {
+        discord_remove_reaction(rs->channel, rs->message, rs->emoji);
+    }
+    state_reaction_mine(rs->channel, rs->message, rs->emoji, rs->emoji_id, add);
+}
+
 /* Open the context menu for one row of the message list. */
 static bool ctx_open_for(const MsgSlot *slot) {
     char channel[32] = "";
@@ -3337,6 +3569,10 @@ static void handle_right_click(void) {
     Platform *p = g_pl;
     if (!p->right_pressed) return;
     if (!g_app.logged_in || g_settings_open || g_pc_open) return;
+    /* The lightbox is the top layer (zIndex 45): a menu opened over it could
+     * only paint underneath it, which is what made a right click inside the
+     * preview look like a menu stuck to the wrong picture. It has no menu. */
+    if (g_preview[0] || g_preview_url[0]) return;
 
     /* The message box has its own menu, and it is tested before anything else:
      * the composer sits at the bottom of the window, over the transcript. */
@@ -3456,6 +3692,17 @@ static void handle_click(void) {
         g_emoji_open = false;
     }
 
+    /* Reaction chips sit inside a message row, so they are tested first - and
+     * by hand, because the transcript's scroll offset is applied when the frame
+     * is painted and Clay's own hit test does not see it. */
+    for (int i = g_react_slot_count - 1; i >= 0; i--) {
+        if (!inside_box(g_react_slot[i].box, p)) continue;
+        reaction_toggle(&g_react_slot[i]);
+        g_react_handled = true;
+        g_react_handled_frame = g_frame_no;
+        return;
+    }
+
     int field = field_at(p->mouse_x, p->mouse_y);
     if (field != F_NONE) {
         char *buf = NULL;
@@ -3500,6 +3747,14 @@ static void handle_click(void) {
      * without this, clicking a row near the bottom of a scrolled list selects
      * whichever row happens to sit at that screen position. */
     if (p->mouse_x >= ui_f(72) && p->mouse_x < ui_f(72 + 240)) {
+        /* The user panel is pinned over the bottom of the sidebar: a press on
+         * your own avatar, name or the Settings button belongs to it, and the
+         * row arithmetic below must not turn it into "that DM, three rows from
+         * the bottom". The same goes for the space under the last row. */
+        Clay_ElementData prof = Clay_GetElementData(CLAY_ID("Profile"));
+        if (prof.found && inside_box(prof.boundingBox, p)) return;
+        Clay_ElementData list = Clay_GetElementData(CLAY_ID("ChannelScroll"));
+        if (list.found && !inside_box(list.boundingBox, p)) return;
         float rows_top = ui_f(48 + 8);
         float scrolled = scroll_value(CLAY_ID("ChannelScroll"));
         float content_y = p->mouse_y - rows_top - scrolled;
@@ -3800,12 +4055,32 @@ static void apply_actions(void) {
         return;
     }
 
+    /* ---- reaction chips -------------------------------------------------
+     * A press on a chip toggles our own reaction on that emoji: on when it was
+     * not ours, off when it was. Both halves are applied here and sent. */
+    if (g_pending_action >= ACT_REACTION_BASE &&
+        g_pending_action < ACT_REACTION_BASE + ACT_REACTION_MAX) {
+        int cell = g_pending_action - ACT_REACTION_BASE;
+        if (g_react_handled && g_frame_no - g_react_handled_frame <= 2) {
+            /* Already handled by the press path. */
+        } else if (cell < g_react_slot_count) {
+            reaction_toggle(&g_react_slot[cell]);
+        }
+        g_pending_action = ACT_NONE;
+        return;
+    }
+
     /* ---- the message context menu ------------------------------------- */
     if (g_pending_action >= ACT_CTX_EMOJI_BASE &&
         g_pending_action < ACT_CTX_EMOJI_BASE + ACT_CTX_COUNT) {
         int i = g_pending_action - ACT_CTX_EMOJI_BASE;
-        if (g_ctx_open && i >= 0 && i < EMOJI_PICKER_COUNT)
-            discord_add_reaction(g_ctx_channel, g_ctx_msg, EMOJI_PICKER[i]);
+        if (g_ctx_open && i >= 0 && i < EMOJI_PICKER_COUNT) {
+            const char *emoji = EMOJI_PICKER[i];
+            discord_add_reaction(g_ctx_channel, g_ctx_msg, emoji);
+            /* The chip is ours the moment the click happens; the gateway's
+             * event only confirms it. */
+            state_reaction_mine(g_ctx_channel, g_ctx_msg, emoji, "", true);
+        }
         g_ctx_open = false;
         g_ctx_image = false;
         g_ctx_reactions = false;
@@ -4264,6 +4539,9 @@ bool ui_init(Platform *p) {
         g_test_menu = ctx_env[0] == '2' ? 3 : ctx_env[0] == '3' ? 5 : 1;
     const char *card_env = getenv("CLAYCORD_UI_CARD");
     if (card_env && card_env[0] && card_env[0] != '0') g_test_menu = 2;
+    /* Press the first reaction chip that is on screen: the toggle, end to end. */
+    const char *react_env = getenv("CLAYCORD_UI_REACT");
+    if (react_env && react_env[0] && react_env[0] != '0') g_test_menu = 6;
 
     /* Screenshot/testing hooks: attach files (colon separated) and open the
      * picture preview, so the composer's chips and the overlay can be captured
@@ -4489,14 +4767,18 @@ static void draw_fields(void) {
         {"2FA code", &g_tf_mfa, g_mfa_input, 32, F_MFA, false, CLAY_ID("mfa_field")},
     };
     const FieldBox *boxes[4] = {&g_box_token, &g_box_email, &g_box_pass, &g_box_mfa};
+    float dim = scrim_dim();
+    Color fg_d = dim_color(fg, dim);
+    Color sel_d = dim_color(sel, dim);
+    Color bright_d = dim_color(color(T_TEXT_BRIGHT), dim);
     for (int i = 0; i < 4; i++) {
         if (!boxes[i]->found) continue;
-        if (overlay_covers(&boxes[i]->box)) continue;
-        draw_field(&specs[i], boxes[i], fg, sel, color(T_TEXT_BRIGHT), px);
+        if (panel_covers(&boxes[i]->box)) continue;
+        draw_field(&specs[i], boxes[i], fg_d, sel_d, bright_d, px);
     }
     (void)s;
 
-    if (g_box_composer.found && !overlay_covers(&g_box_composer.box)) {
+    if (g_box_composer.found && !panel_covers(&g_box_composer.box)) {
         /* The composer draws its own hint when empty. */
         FieldSpec spec = {"Message", &g_tf_composer, g_composer, CONTENT_MAX,
                           F_COMPOSER, false, CLAY_ID("composer_field")};
@@ -4529,12 +4811,12 @@ static void draw_fields(void) {
             else
                 snprintf(hint, sizeof hint, "Message");
             font_draw(&surf, g_box_composer.box.x + pad, baseline, px,
-                      color(T_TEXT_MUTED), hint, -1);
+                      dim_color(color(T_TEXT_MUTED), dim), hint, -1);
             gfx_scissor_pop();
         }
         /* Text, selection and the blinking caret. On an empty box this only
          * draws the caret, over the placeholder. */
-        draw_field(&spec, &g_box_composer, fg, sel, color(T_TEXT_BRIGHT), px);
+        draw_field(&spec, &g_box_composer, fg_d, sel_d, bright_d, px);
     }
 }
 
@@ -4545,6 +4827,24 @@ static void draw_fields(void) {
 /* True while a window-covering overlay is up: the settings sheet and the
  * picture preview both own the whole window, so nothing behind them belongs on
  * screen. */
+/* How much of a dimming scrim sits over the window right now, 0..1. Anything
+ * painted after Clay (pictures, message text, the fields) is *behind* that
+ * scrim, so it has to be darkened by the same amount - per pixel, inside its
+ * own shape. Dimming a picture by painting a black box over its bounding
+ * rectangle is what made every round avatar look broken while a modal was up. */
+static float scrim_dim(void) {
+    return scrim_open() ? (float)PREVIEW_SCRIM_ALPHA / 255.0f : 0.0f;
+}
+
+static Color dim_color(Color c, float dim) {
+    if (dim <= 0.0f) return c;
+    float keep = 1.0f - (dim > 1.0f ? 1.0f : dim);
+    c.r = (unsigned char)((float)c.r * keep);
+    c.g = (unsigned char)((float)c.g * keep);
+    c.b = (unsigned char)((float)c.b * keep);
+    return c;
+}
+
 static bool scrim_open(void) {
     /* The profile card counts too: it is a modal with a dimmed backdrop now,
      * and a message body painted over that backdrop at full brightness reads
@@ -4598,11 +4898,6 @@ static bool panel_covers(const Clay_BoundingBox *box) {
     return false;
 }
 
-static bool overlay_covers(const Clay_BoundingBox *box) {
-    if (scrim_open()) return true;
-    return panel_covers(box);
-}
-
 static void draw_images(void) {
     if (g_img_count == 0) return;
     Surface surf = platform_surface(g_pl);
@@ -4620,7 +4915,7 @@ static void draw_images(void) {
          * each one that is *behind* the scrim gets the scrim put back over its
          * own box. Only the modal's opaque panel hides what is under it. */
         if (!g_img[i].top && panel_covers(&d.boundingBox)) continue;
-        bool under_scrim = scrim_open() && !g_img[i].top;
+        float dim = g_img[i].top ? 0.0f : scrim_dim();
 
         ImageId id = g_img[i].path[0]
                          ? image_load_file(g_img[i].path)
@@ -4683,15 +4978,10 @@ static void draw_images(void) {
             if (on_screen) g_anim_visible = true;
         }
 
-        gfx_image(&surf, dx, dy, dw, dh, px, w, h, radius);
         /* Pictures are painted after Clay, so one that belongs *behind* an open
-         * scrim has to have the scrim put back on top of it - otherwise the
-         * server icons and avatars would either vanish (they used to be skipped
-         * outright) or float, undimmed, over the lightbox. */
-        if (under_scrim)
-            gfx_rect(&surf, d.boundingBox.x, d.boundingBox.y,
-                     d.boundingBox.width, d.boundingBox.height,
-                     gfx_color(0, 0, 0, PREVIEW_SCRIM_ALPHA));
+         * scrim is darkened as it is drawn - inside its own circle or rounded
+         * corners, not over its square box. */
+        gfx_image_dim(&surf, dx, dy, dw, dh, px, w, h, radius, dim);
         if (clipped) gfx_scissor_pop();
     }
 }
@@ -4711,15 +5001,22 @@ static void draw_markdown(void) {
                          (int)ceilf(messages.boundingBox.height));
         clipped = true;
     }
+    float dim = scrim_dim();
     MdColors colors = md_theme_colors();
     MdColors grey = md_theme_colors();
     grey.text = color(T_TEXT_MUTED);
     grey.code_text = color(T_TEXT_MUTED);
     grey.spoiler = color(T_TEXT_MUTED);
+    /* Behind a scrim the text is dimmed, not skipped: an empty pane behind a
+     * modal reads as a broken window. An opaque panel still hides it. */
+    if (dim > 0.0f) {
+        md_dim_colors(&colors, dim);
+        md_dim_colors(&grey, dim);
+    }
     for (int i = 0; i < g_md_count; i++) {
         Clay_ElementData d = Clay_GetElementData(g_md[i].id);
         if (!d.found) continue;
-        if (overlay_covers(&d.boundingBox)) continue;
+        if (panel_covers(&d.boundingBox)) continue;
         md_draw(g_md[i].text, &surf, d.boundingBox.x, d.boundingBox.y,
                 g_md[i].muted ? &grey : &colors);
     }
@@ -4740,17 +5037,18 @@ static void draw_big_emoji(void) {
                          (int)ceilf(messages.boundingBox.height));
         clipped = true;
     }
+    float dim = scrim_dim();
     for (int i = 0; i < g_big_emoji_count; i++) {
         Clay_ElementData d = Clay_GetElementData(g_big_emoji[i].id);
         if (!d.found) continue;
-        if (overlay_covers(&d.boundingBox)) continue;
+        if (panel_covers(&d.boundingBox)) continue;
         EmojiPixels ep;
         if (!emoji_pixels(g_big_emoji[i].cp, g_big_emoji[i].px, &ep)) continue;
         float bx = d.boundingBox.x, by = d.boundingBox.y;
         float bw = d.boundingBox.width, bh = d.boundingBox.height;
         float side = bw < bh ? bw : bh;
-        gfx_image(&surf, bx + (bw - side) * 0.5f, by + (bh - side) * 0.5f,
-                  side, side, ep.rgba, ep.w, ep.h, 0.0f);
+        gfx_image_dim(&surf, bx + (bw - side) * 0.5f, by + (bh - side) * 0.5f,
+                      side, side, ep.rgba, ep.w, ep.h, 0.0f, dim);
     }
     if (clipped) gfx_scissor_pop();
 }
@@ -4875,7 +5173,8 @@ bool ui_need_frame(Platform *p) {
     last_down = p->mouse_down;
     last_drop = drop;
 
-    bool animating = theme_transition_active() || g_reveal_active;
+    bool animating = theme_transition_active() || g_reveal_active ||
+                     g_spinner_visible || g_pop_busy;
     for (int i = 0; i < g_scroll_count; i++)
         if (g_scroll[i].value != g_scroll[i].target) animating = true;
 
@@ -5015,6 +5314,40 @@ void ui_frame(Platform *p, float dt) {
                 p->mouse_y = av.boundingBox.y + av.boundingBox.height * 0.5f;
                 p->mouse_pressed = true;
             }
+        } else if (g_test_menu == 6) {
+            /* Keep looking until a chip is on screen: the messages (and their
+             * reactions) only arrive once the gateway has answered. */
+            if (g_test_react_stage == 0 && g_react_slot_count > 0) {
+                Clay_ElementData messages = Clay_GetElementData(CLAY_ID("Messages"));
+                float floor_y = messages.found
+                                    ? messages.boundingBox.y + messages.boundingBox.height
+                                    : (float)p->height;
+                int best = -1;
+                float best_y = -1.0f;
+                for (int i = 0; i < g_react_slot_count; i++) {
+                    Clay_ElementData d = Clay_GetElementData(
+                        Clay_GetElementIdWithIndex(CLAY_STRING("Reaction"), (uint32_t)i));
+                    if (!d.found || d.boundingBox.y < 0.0f) continue;
+                    if (d.boundingBox.y + d.boundingBox.height > floor_y) continue;
+                    if (d.boundingBox.y > best_y) {
+                        best_y = d.boundingBox.y;
+                        best = i;
+                    }
+                }
+                if (best >= 0) {
+                    Clay_ElementData d = Clay_GetElementData(
+                        Clay_GetElementIdWithIndex(CLAY_STRING("Reaction"), (uint32_t)best));
+                    p->mouse_x = d.boundingBox.x + d.boundingBox.width * 0.5f;
+                    p->mouse_y = d.boundingBox.y + d.boundingBox.height * 0.5f;
+                    p->mouse_pressed = true;
+                    p->mouse_down = true;
+                    g_test_react_stage = 1;
+                }
+            } else if (g_test_react_stage == 1) {
+                p->mouse_pressed = false;
+                p->mouse_down = false;
+                g_test_react_stage = 2;
+            }
         } else if (frame >= 8 && frame <= 9 && g_test_menu == 3) {
             Clay_ElementData item = Clay_GetElementData(Clay_GetElementIdWithIndex(
                 CLAY_STRING("CtxItem"), (uint32_t)ACT_CTX_REACT));
@@ -5109,6 +5442,14 @@ void ui_frame(Platform *p, float dt) {
     g_md_count = 0;
     g_msg_count = 0;
     g_anim_visible = false;
+    g_spinner_visible = false;
+    g_pop_busy = false;
+    /* Advance the arrival animations for this frame's state, before anything
+     * draws with them. */
+    pop_step(POP_SHEET, g_settings_open, dt);
+    pop_step(POP_PICKER, g_emoji_open, dt);
+    pop_step(POP_MENU, g_ctx_open || g_comp_menu_open, dt);
+    pop_step(POP_PREVIEW, g_preview[0] != '\0' || g_preview_url[0] != '\0', dt);
     /* Message rows lose 72 px of rail, 240 px of sidebar and 84 px of avatar,
      * padding and gap; knowing the width up front lets Markdown wrap before
      * Clay asks how tall the row is. */
@@ -5125,6 +5466,13 @@ void ui_frame(Platform *p, float dt) {
     render_clay(cmds, &surf);
 
     cache_boxes();
+    /* Where each reaction chip landed, for the press test in handle_click. */
+    for (int i = 0; i < g_react_slot_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(Clay_GetElementIdWithIndex(
+            CLAY_STRING("Reaction"), (uint32_t)i));
+        if (d.found) g_react_slot[i].box = d.boundingBox;
+        else memset(&g_react_slot[i].box, 0, sizeof g_react_slot[i].box);
+    }
     draw_images();
     draw_big_emoji();
     draw_markdown();
@@ -6469,6 +6817,253 @@ bool ui_selftest(void) {
         for (int i = 0; i < 30; i++) ui_frame(&p, dt);
     }
 
+    /* 9. An empty channel that was just opened says "Loading messages..." over
+     * a moving spinner instead of claiming there is nothing, and the spinner
+     * keeps the frame loop awake while it is on screen. */
+    {
+        state_select_dm();
+        for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+        if (state_selected_message_count() == 0) {
+            if (!g_load_active) {
+                fprintf(stderr, "ui: an empty channel was not marked as loading\n");
+                ok = false;
+            }
+            if (!Clay_GetElementData(CLAY_ID("LoadingRow")).found) {
+                fprintf(stderr, "ui: the loading row was never built\n");
+                ok = false;
+            }
+            if (!g_spinner_visible) {
+                fprintf(stderr, "ui: the spinner did not mark itself visible\n");
+                ok = false;
+            }
+            (void)ui_need_frame(&p);
+            if (!ui_need_frame(&p)) {
+                fprintf(stderr, "ui: a spinner did not keep the frame loop awake\n");
+                ok = false;
+            }
+        }
+        /* Back to the channel with messages, for everything below. */
+        state_select_guild(1);
+        state_select_channel(0);
+        for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+    }
+
+    /* 10. Reacting updates the model at click time, and the gateway's echo for
+     * our own reaction must not count it a second time. */
+    {
+        char cid[32] = "", mid[32] = "";
+        state_selected_channel_id(cid, sizeof cid);
+        state_oldest_message_id(cid, mid, sizeof mid);
+        const char *emoji = "\xF0\x9F\x91\x8D";   /* thumbs up */
+        int n = -1;
+        bool me = false;
+        state_reaction_mine(cid, mid, emoji, "", true);
+        if (!state_reaction_info(cid, mid, emoji, "", &n, &me) || n != 1 || !me) {
+            fprintf(stderr, "ui: our reaction did not show up at once (count %d)\n", n);
+            ok = false;
+        }
+        /* The echo of our own PUT. */
+        state_update_reaction(cid, mid, emoji, "", 1, true);
+        state_reaction_info(cid, mid, emoji, "", &n, &me);
+        if (n != 1) {
+            fprintf(stderr, "ui: the gateway echo counted our reaction twice (%d)\n", n);
+            ok = false;
+        }
+        /* Somebody else reacts to the same message. */
+        state_update_reaction(cid, mid, emoji, "", 1, false);
+        state_reaction_info(cid, mid, emoji, "", &n, NULL);
+        if (n != 2) {
+            fprintf(stderr, "ui: another user's reaction did not count (%d)\n", n);
+            ok = false;
+        }
+        /* And taking ours back, with its echo. */
+        state_reaction_mine(cid, mid, emoji, "", false);
+        state_update_reaction(cid, mid, emoji, "", -1, true);
+        state_reaction_info(cid, mid, emoji, "", &n, &me);
+        if (n != 1 || me) {
+            fprintf(stderr, "ui: taking our reaction back left %d/%d\n", n, (int)me);
+            ok = false;
+        }
+    }
+
+    /* 11. Pressing a chip toggles it: the same click that sends the request
+     * moves the chip under the pointer. The chip has to be on screen for that,
+     * so the reaction goes on the newest row - the one the view is pinned to. */
+    {
+        char cid[32] = "";
+        state_selected_channel_id(cid, sizeof cid);
+        char mid[32] = "";
+        if (g_msg_count > 0) str_cpy(mid, sizeof mid, g_msg[g_msg_count - 1].id_str);
+        const char *emoji = "\xF0\x9F\x98\x80";   /* grinning */
+        int n = 0;
+        bool me = false;
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+        if (mid[0]) {
+            state_reaction_mine(cid, mid, emoji, "", true);
+            for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+            int which = -1;
+            for (int i = 0; i < g_react_slot_count; i++)
+                if (strcmp(g_react_slot[i].message, mid) == 0 &&
+                    strcmp(g_react_slot[i].emoji, emoji) == 0)
+                    which = i;
+            if (which < 0) {
+                fprintf(stderr, "ui: the reaction chip was never laid out\n");
+                ok = false;
+            } else {
+                Clay_ElementData chip = Clay_GetElementData(
+                    Clay_GetElementIdWithIndex(CLAY_STRING("Reaction"),
+                                               (uint32_t)which));
+                if (!chip.found ||
+                    !inside_box(chip.boundingBox, &p)) {
+                    if (chip.found) {
+                        p.mouse_x = chip.boundingBox.x + chip.boundingBox.width * 0.5f;
+                        p.mouse_y = chip.boundingBox.y + chip.boundingBox.height * 0.5f;
+                    }
+                }
+                if (chip.found) {
+                    p.mouse_x = chip.boundingBox.x + chip.boundingBox.width * 0.5f;
+                    p.mouse_y = chip.boundingBox.y + chip.boundingBox.height * 0.5f;
+                    p.mouse_pressed = true;
+                    p.mouse_down = true;
+                    ui_frame(&p, dt);
+                    p.mouse_pressed = false;
+                    p.mouse_down = false;
+                    ui_frame(&p, dt);
+                    ui_frame(&p, dt);
+                    if (state_reaction_info(cid, mid, emoji, "", &n, &me) || n != 0) {
+                        fprintf(stderr, "ui: pressing our chip did not take the "
+                                        "reaction back (%d)\n", n);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 12. The picture menu has four rows; the panel has to be tall enough for
+     * all of them, or the last one lands under the window edge (which is what
+     * "Save to GIF Favourites" used to do). */
+    {
+        g_ctx_open = true;
+        g_ctx_image = true;
+        g_ctx_reactions = false;
+        str_cpy(g_ctx_img_url, sizeof g_ctx_img_url, "http://example.invalid/a.png");
+        g_ctx_x = (float)p.width * 0.5f;
+        g_ctx_y = (float)p.height * 0.5f;
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+        Clay_ElementData menu = Clay_GetElementData(CLAY_ID("CtxMenu"));
+        Clay_ElementData last = Clay_GetElementData(Clay_GetElementIdWithIndex(
+            CLAY_STRING("CtxItem"), (uint32_t)ACT_IMG_FAVORITE));
+        if (!menu.found || !last.found) {
+            fprintf(stderr, "ui: the picture menu did not build\n");
+            ok = false;
+        } else {
+            float bottom = last.boundingBox.y + last.boundingBox.height;
+            if (bottom > menu.boundingBox.y + menu.boundingBox.height + 0.5f) {
+                fprintf(stderr, "ui: the last row of the picture menu falls "
+                                "outside the panel (%.0f > %.0f)\n",
+                        bottom, menu.boundingBox.y + menu.boundingBox.height);
+                ok = false;
+            }
+            if (bottom > (float)p.height) {
+                fprintf(stderr, "ui: the picture menu runs off the window\n");
+                ok = false;
+            }
+        }
+        g_ctx_open = false;
+        g_ctx_image = false;
+        g_ctx_img_url[0] = '\0';
+        for (int i = 0; i < 12; i++) ui_frame(&p, dt);
+    }
+
+    /* 13. A modal arrives: it is part-way in on the first frame, fully in a
+     * few frames later, and it asks for frames while it travels. */
+    {
+        g_settings_open = false;
+        ui_frame(&p, dt);
+        g_settings_open = true;
+        ui_frame(&p, dt);
+        float t1 = pop_t(POP_SHEET);
+        if (!(t1 > 0.0f && t1 < 1.0f)) {
+            fprintf(stderr, "ui: the settings sheet did not animate in (%.2f)\n", t1);
+            ok = false;
+        }
+        if (!g_pop_busy) {
+            fprintf(stderr, "ui: a sheet in flight did not ask for frames\n");
+            ok = false;
+        }
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+        if (pop_t(POP_SHEET) != 1.0f) {
+            fprintf(stderr, "ui: the settings sheet never finished arriving\n");
+            ok = false;
+        }
+        g_settings_open = false;
+        for (int i = 0; i < 30; i++) ui_frame(&p, dt);
+    }
+
+    /* 14. The user panel is pinned over the bottom of the sidebar. A press on
+     * your own avatar, your name or the Settings button must not fall through
+     * and select the DM that the row arithmetic finds at that height. */
+    {
+        state_select_dm();
+        for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+        /* One DM is not the case that broke: with a long list, the row under
+         * the panel's height is a real row, and *that* is what got opened. So
+         * the list is filled until it runs under the panel. */
+        char dm_gid[32] = "";
+        {
+            /* The "@" rail entry is the DM guild: speaks for itself. */
+            for (int g = 0; g < 64; g++) {
+                state_select_guild(g);
+                if (state_selected_is_dm()) {
+                    char id[32] = "";
+                    state_selected_guild_id(id, sizeof id);
+                    str_cpy(dm_gid, sizeof dm_gid, id);
+                    break;
+                }
+            }
+        }
+        if (dm_gid[0]) {
+            for (int i = 0; i < 24; i++) {
+                char cid[64], name[32];
+                snprintf(cid, sizeof cid, "%s", fs("%s%02d", dm_gid, i));
+                snprintf(name, sizeof name, "%s", fs("person %d", i));
+                state_add_channel(dm_gid, cid, name, 1, NULL);
+            }
+            state_select_dm();
+            for (int i = 0; i < 3; i++) ui_frame(&p, dt);
+        }
+        char before[32] = "", after[32] = "";
+        state_selected_channel_id(before, sizeof before);
+        Clay_ElementData prof = Clay_GetElementData(CLAY_ID("Profile"));
+        if (!prof.found) {
+            fprintf(stderr, "ui: the user panel has no box to press\n");
+            ok = false;
+        } else if (before[0]) {
+            /* The avatar half of the panel, well clear of the Settings button. */
+            p.mouse_x = prof.boundingBox.x + ui_f(10);
+            p.mouse_y = prof.boundingBox.y + prof.boundingBox.height * 0.5f;
+            p.mouse_pressed = true;
+            p.mouse_down = true;
+            ui_frame(&p, dt);
+            p.mouse_pressed = false;
+            p.mouse_down = false;
+            ui_frame(&p, dt);
+            state_selected_channel_id(after, sizeof after);
+            if (strcmp(before, after) != 0) {
+                fprintf(stderr, "ui: pressing the user panel opened a DM "
+                                "('%s' -> '%s')\n", before, after);
+                ok = false;
+            }
+            if (g_settings_open) {
+                fprintf(stderr, "ui: pressing the user panel opened settings\n");
+                ok = false;
+            }
+        }
+    }
+
     ui_shutdown();
     platform_shutdown(&p);
     state_clear();
@@ -6487,7 +7082,8 @@ bool ui_selftest(void) {
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
                "settings, reply, attach, preview, drop hint, link paste, "
                "pending send, context menu, profile card, emoji, names, trim, "
-               "idle, reveal)\n");
+               "idle, reveal, loading, reactions, chip toggle, menu height, "
+               "modal arrival, user panel)\n");
     return ok;
 }
 

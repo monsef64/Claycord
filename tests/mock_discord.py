@@ -381,6 +381,29 @@ class Handler(BaseHTTPRequestHandler):
             elif opcode == 0x9:  # ping
                 self.connection.sendall(ws_frame(0xA, data))
 
+    # put_reaction / delete_reaction: the chip toggle. Answering 204 is what
+    # Discord does; the client has already moved its own chip by then, so the
+    # point of these routes is the request line the client builds (the emoji
+    # arrives percent-encoded in the path).
+    def do_PUT(self):
+        self.react_request("put")
+
+    def do_DELETE(self):
+        self.react_request("delete")
+
+    def react_request(self, how):
+        path = self.path.split("?")[0]
+        m = re.match(r"^/api/v10/channels/([^/]+)/messages/([^/]+)/reactions/(.+)/@me$",
+                     urllib.parse.unquote(path))
+        if not m:
+            self.send_chunked(404, {"message": "Unknown route", "code": 0})
+            return
+        sys.stderr.write("mock: reaction %s channel=%s message=%s emoji=%s\n"
+                         % (how, m.group(1), m.group(2), m.group(3)))
+        self.send_response(204)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""

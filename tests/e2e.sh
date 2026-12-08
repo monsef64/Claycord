@@ -223,8 +223,12 @@ light_colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled.*/\1/p' "$TMP
 # towards the new offset over many frames instead of jumping there.
 # The demo signs in, and a sign-in lands on the DMs - which have no history - so
 # pin the server that carries the demo messages.
+# --fps 60 on purpose: the frame budget below is counted in frames, and the
+# default cap follows the panel now (120), which would leave the animation only
+# a third of the time it needs.
 CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_WHEEL=1 "$BIN" --width 900 --height 240 --frames 40 \
-    --screenshot "$TMP/scroll.png" >"$TMP/scroll.log" 2>&1 || fail "scroll run exited non-zero"
+    --fps 60 --screenshot "$TMP/scroll.png" >"$TMP/scroll.log" 2>&1 ||
+    fail "scroll run exited non-zero"
 steps=$(grep -c "ui: scroll messages value=" "$TMP/scroll.log" || true)
 [ "${steps:-0}" -ge 6 ] || fail "scrolling did not animate (${steps:-0} frames of movement)"
 grep -q "ui: scroll settled at" "$TMP/scroll.log" || fail "scrolling never settled"
@@ -232,11 +236,11 @@ grep -q "ui: scroll settled at" "$TMP/scroll.log" || fail "scrolling never settl
 # 5. Light/dark switching reveals instead of flashing. The frame just after the
 # switch must differ from the settled one, and the settled frame must be exactly
 # what `--theme light` draws from the start (same pixels, same PNG bytes).
-CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 4 \
+CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 4 --fps 60 \
     --screenshot "$TMP/fade_mid.png" >"$TMP/fade.log" 2>&1 || fail "fade run failed"
-CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 60 \
+CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 60 --fps 60 \
     --screenshot "$TMP/fade_end.png" >>"$TMP/fade.log" 2>&1 || fail "fade run failed"
-CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 \
+CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 --fps 60 \
     --screenshot "$TMP/fade_ref.png" >>"$TMP/fade.log" 2>&1 || fail "light run failed"
 grep -q "theme -> light (light)" "$TMP/fade.log" || fail "the theme switch never happened"
 same "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
@@ -245,4 +249,18 @@ if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
 fi
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, pictures/GIFs/embeds, sending, history paging, encrypted saved login, light theme, smooth scroll, theme reveal, $colours colours)"
+# 6. Pressing a reaction chip toggles it: the client sends the reaction (the
+# chip itself has already moved) and a second press takes it back. The mock
+# records the request line, which is where the emoji's percent-encoding shows.
+LAST_LOG="$TMP/react.log"
+mark=$(wc -l < "$MOCK_LOG")
+CLAYCORD_CONFIG_DIR="$TMP/cfg-react" CLAYCORD_UI_GUILD=0 CLAYCORD_UI_REACT=1 "$BIN" \
+    --token mocktoken123 --frames 40 --fps 30 --screenshot "$TMP/react.png" \
+    >"$TMP/react.log" 2>&1 || fail "reaction run exited non-zero"
+react_log=$(tail -n +"$((mark + 1))" "$MOCK_LOG")
+printf '%s\n' "$react_log" | grep -q "mock: reaction put" ||
+    fail "pressing a chip never sent the reaction"
+grep -q "claycord: reacted with" "$TMP/react.log" ||
+    fail "the client did not report the reaction it sent"
+
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, pictures/GIFs/embeds, sending, history paging, encrypted saved login, light theme, smooth scroll, theme reveal, reaction toggle, $colours colours)"

@@ -486,10 +486,23 @@ void state_update_reaction(const char *channel_id, const char *message_id,
             Reaction *r = &m->reactions[k];
             if (strcmp(r->emoji, emoji ? emoji : "") == 0 &&
                 strcmp(r->emoji_id, id) == 0) {
-                r->count += delta;
-                if (r->count < 0) r->count = 0;
-                if (me && delta > 0) r->me = true;
-                if (me && delta < 0) r->me = false;
+                if (me && ((r->pending > 0 && delta > 0) ||
+                           (r->pending < 0 && delta < 0))) {
+                    /* The click already moved this count; the echo only
+                     * confirms it. */
+                    r->pending = 0;
+                } else {
+                    r->count += delta;
+                    if (r->count < 0) r->count = 0;
+                    if (me) r->me = delta > 0;
+                }
+                if (r->count == 0) {
+                    /* A chip with nobody left on it goes away entirely. */
+                    for (int j = k; j + 1 < m->reaction_count; j++)
+                        m->reactions[j] = m->reactions[j + 1];
+                    m->reaction_count--;
+                    memset(&m->reactions[m->reaction_count], 0, sizeof(Reaction));
+                }
                 g_version++;
                 state_unlock();
                 return;
@@ -510,6 +523,96 @@ void state_update_reaction(const char *channel_id, const char *message_id,
         return;
     }
     state_unlock();
+}
+
+/* Our own reaction, applied at click time. `add` is what the user did (their
+ * own emoji, or a toggle off), not what the gateway said. */
+void state_reaction_mine(const char *channel_id, const char *message_id,
+                         const char *emoji, const char *emoji_id, bool add) {
+    if (!channel_id || !message_id) return;
+    if (!emoji || (!emoji[0] && (!emoji_id || !emoji_id[0]))) return;
+    const char *id = emoji_id ? emoji_id : "";
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (!c) { state_unlock(); return; }
+    MessageList *ml = &c->messages;
+    for (size_t i = 0; i < ml->count; i++) {
+        Message *m = &ml->items[i];
+        if (strcmp(m->id, message_id) != 0) continue;
+        for (int k = 0; k < m->reaction_count; k++) {
+            Reaction *r = &m->reactions[k];
+            if (strcmp(r->emoji, emoji ? emoji : "") != 0 ||
+                strcmp(r->emoji_id, id) != 0) continue;
+            if (add) {
+                if (!r->me) {
+                    r->count++;
+                    r->me = true;
+                }
+                r->pending = 1;
+            } else {
+                if (r->me) {
+                    r->count--;
+                    r->me = false;
+                }
+                r->pending = -1;
+                if (r->count <= 0) {
+                    for (int j = k; j + 1 < m->reaction_count; j++)
+                        m->reactions[j] = m->reactions[j + 1];
+                    m->reaction_count--;
+                    memset(&m->reactions[m->reaction_count], 0, sizeof(Reaction));
+                }
+            }
+            g_version++;
+            state_unlock();
+            return;
+        }
+        if (!add || m->reaction_count >= MAX_REACTIONS) {
+            state_unlock();
+            return;
+        }
+        Reaction *r = &m->reactions[m->reaction_count++];
+        memset(r, 0, sizeof *r);
+        str_cpy(r->emoji, sizeof r->emoji, emoji ? emoji : "");
+        str_cpy(r->emoji_id, sizeof r->emoji_id, id);
+        r->count = 1;
+        r->me = true;
+        r->pending = 1;
+        g_version++;
+        state_unlock();
+        return;
+    }
+    state_unlock();
+}
+
+bool state_reaction_info(const char *channel_id, const char *message_id,
+                         const char *emoji, const char *emoji_id,
+                         int *count, bool *me) {
+    if (count) *count = 0;
+    if (me) *me = false;
+    if (!channel_id || !message_id || !emoji) return false;
+    const char *id = emoji_id ? emoji_id : "";
+    bool found = false;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c) {
+        MessageList *ml = &c->messages;
+        for (size_t i = 0; i < ml->count && !found; i++) {
+            Message *m = &ml->items[i];
+            if (strcmp(m->id, message_id) != 0) continue;
+            for (int k = 0; k < m->reaction_count; k++) {
+                Reaction *r = &m->reactions[k];
+                if (strcmp(r->emoji, emoji) != 0 || strcmp(r->emoji_id, id) != 0)
+                    continue;
+                if (count) *count = r->count;
+                if (me) *me = r->me;
+                found = true;
+                break;
+            }
+            break;
+        }
+    }
+    state_unlock();
+    return found;
 }
 
 /* ---- one message at a time (context menu) ------------------------------- */
