@@ -69,6 +69,14 @@ void gfx_mask(Surface *s, int x, int y, int w, int h, int stride,
 void gfx_image(Surface *s, float x, float y, float w, float h,
                const unsigned char *rgba, int iw, int ih, float radius);
 
+/* The same picture, darkened by `dim` (0 = as-is, 1 = black) *inside its own
+ * shape*. This is how something behind a modal's scrim is dimmed: painting a
+ * black rectangle over the picture afterwards would darken the square around
+ * a round avatar too, which is what made the avatars look broken. */
+void gfx_image_dim(Surface *s, float x, float y, float w, float h,
+                   const unsigned char *rgba, int iw, int ih, float radius,
+                   float dim);
+
 /* Blend a single colour over the destination. */
 void gfx_blend_px(Surface *s, int x, int y, Color c);
 

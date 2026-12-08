@@ -71,6 +71,7 @@ static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define NETCMD_BLOCK  6   /* content = user id */
 #define NETCMD_FRIEND 7   /* content = user id */
 #define NETCMD_EMOJIS 8   /* channel_id = guild id: fill the picker's custom list */
+#define NETCMD_UNREACT 9  /* channel_id + reply_to = message, content = emoji */
 
 static const char *SUPER_PROPERTIES =
     "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
@@ -292,10 +293,21 @@ static void add_reaction(const char *channel_id, const char *message_id,
     url_escape(emoji, enc, sizeof enc);
     snprintf(url, sizeof url, "%s/channels/%s/messages/%s/reactions/%s/@me",
              DISCORD_API_BASE, channel_id, message_id, enc);
-    /* The reaction itself comes back as MESSAGE_REACTION_ADD, so the model is
-     * updated by the gateway and not optimistically here. */
+    /* The model is moved at click time (state_reaction_mine); the gateway's
+     * MESSAGE_REACTION_ADD confirms it and does not count it twice. */
     if (rest_send("PUT", url, NULL, "Reaction not added"))
         fprintf(stderr, "claycord: reacted with %s\n", emoji);
+}
+
+/* DELETE .../reactions/<emoji>/@me: the same chip, pressed again. */
+static void remove_reaction(const char *channel_id, const char *message_id,
+                            const char *emoji) {
+    char enc[256], url[1024];
+    url_escape(emoji, enc, sizeof enc);
+    snprintf(url, sizeof url, "%s/channels/%s/messages/%s/reactions/%s/@me",
+             DISCORD_API_BASE, channel_id, message_id, enc);
+    if (rest_send("DELETE", url, NULL, "Reaction not removed"))
+        fprintf(stderr, "claycord: removed reaction %s\n", emoji);
 }
 
 static void block_user(const char *user_id) {
@@ -1003,6 +1015,8 @@ static void process_queue(void) {
         else if (cmd.type == NETCMD_DELETE) delete_message(cmd.channel_id, cmd.reply_to);
         else if (cmd.type == NETCMD_REACT)
             add_reaction(cmd.channel_id, cmd.reply_to, cmd.content);
+        else if (cmd.type == NETCMD_UNREACT)
+            remove_reaction(cmd.channel_id, cmd.reply_to, cmd.content);
         else if (cmd.type == NETCMD_BLOCK) block_user(cmd.content);
         else if (cmd.type == NETCMD_FRIEND) friend_request(cmd.content);
         else if (cmd.type == NETCMD_EMOJIS) fetch_emojis(cmd.channel_id);
@@ -1064,6 +1078,13 @@ void discord_add_reaction(const char *channel_id, const char *message_id,
     if (!channel_id || !message_id || !emoji || !emoji[0]) return;
     if (g_running)
         enqueue_ex(NETCMD_REACT, channel_id, emoji, message_id, NULL, 0, NULL);
+}
+
+void discord_remove_reaction(const char *channel_id, const char *message_id,
+                             const char *emoji) {
+    if (!channel_id || !message_id || !emoji || !emoji[0]) return;
+    if (g_running)
+        enqueue_ex(NETCMD_UNREACT, channel_id, emoji, message_id, NULL, 0, NULL);
 }
 
 void discord_block_user(const char *user_id) {

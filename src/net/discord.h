@@ -68,6 +68,10 @@ void discord_delete_message(const char *channel_id, const char *message_id);
 
 /* React to a message as ourselves: PUT .../reactions/<emoji>/@me. The reaction
  * appears in the model through the gateway's MESSAGE_REACTION_ADD. */
+/* Take our own reaction back (a second click on the same chip). */
+void discord_remove_reaction(const char *channel_id, const char *message_id,
+                             const char *emoji);
+
 void discord_add_reaction(const char *channel_id, const char *message_id,
                           const char *emoji);
 

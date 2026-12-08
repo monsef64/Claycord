@@ -201,7 +201,16 @@ static void sample_bilinear(const unsigned char *rgba, int iw, int ih,
 
 void gfx_image(Surface *s, float x, float y, float w, float h,
                const unsigned char *rgba, int iw, int ih, float radius) {
+    gfx_image_dim(s, x, y, w, h, rgba, iw, ih, radius, 0.0f);
+}
+
+void gfx_image_dim(Surface *s, float x, float y, float w, float h,
+                   const unsigned char *rgba, int iw, int ih, float radius,
+                   float dim) {
     if (!s || !s->px || !rgba || iw <= 0 || ih <= 0) return;
+    if (dim < 0.0f) dim = 0.0f;
+    if (dim > 1.0f) dim = 1.0f;
+    float keep = 1.0f - dim;
     if (w <= 0.0f || h <= 0.0f) return;
 
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
@@ -248,6 +257,9 @@ void gfx_image(Surface *s, float x, float y, float w, float h,
             if (u > 1.0f) u = 1.0f;
             float rgba_px[4];
             sample_bilinear(rgba, iw, ih, u, v, rgba_px);
+            rgba_px[0] *= keep;
+            rgba_px[1] *= keep;
+            rgba_px[2] *= keep;
             float a = rgba_px[3] * cov;
             if (a <= 0.5f) continue;
             gfx_blend_px(s, px, py,

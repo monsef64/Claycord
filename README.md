@@ -94,6 +94,16 @@ OpenGL is **detected, never required**:
 release build also has HarfBuzz and FriBidi linked statically) - and no widget
 toolkit.
 
+Frames only happen when something changes (`ui_need_frame()`): input, a model
+change, an arriving picture, a scroll still easing, a spinner or a modal on its
+way in. The loop's cap defaults to **120** so an animation is drawn at whatever
+rate the panel can show - a slower screen is what `--fps` is for - and every
+animation advances by the frame's `dt` rather than by a frame count, so the same
+140 ms modal arrival looks the same at 60 Hz and at 120 Hz. A run with a fixed
+frame count (`--frames`, used by the tests and the screenshots) is handed the
+exact frame time instead of the measured one, so two runs of the same length
+animate identically and their PNGs can be compared byte for byte.
+
 The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
 X session has one. A palette-mode server cannot show the UI's colours, so
 Claycord says so at startup instead of drawing a window in which two channels
@@ -143,7 +153,7 @@ make M32=1      # 32-bit build
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
-./claycord --fps 30                          # cap the frame rate (default 60)
+./claycord --fps 30                          # cap the frame rate (default: the panel, 120)
 ./claycord --theme light                     # or dark (default) / system
 ./claycord --theme list                      # show the palettes
 ./claycord --help
@@ -238,6 +248,10 @@ Servers keep their names: the switch is about people.
 
 Pick it in the app: the button at the bottom-left of the sidebar opens the
 Appearance sheet, and the choice is remembered in `~/.config/claycord/theme`.
+That bottom strip is the *user panel* - your avatar, your name, the status line
+and the button - and it owns every press inside it. It is pinned over the end of
+the channel list, so without that rule a click on your own avatar would be read
+as "the row that happens to sit at that height" and open a DM instead.
 The same thing from the command line:
 
 ```sh
@@ -249,9 +263,11 @@ The same thing from the command line:
 
 The sheet is a modal and behaves like one: the window behind it is dimmed and
 does nothing - a press on the channel list under it selects nothing and closes
-the sheet instead of opening a DM - while its own rows still answer, and the
-passes that run after Clay skip everything it covers, so avatars and message
-text are not painted through it (`overlay_covers()`).
+the sheet instead of opening a DM - while its own rows still answer. It also
+*arrives* rather than appearing: the backdrop fades in and the panel travels the
+last few pixels up into the middle, over 140 ms driven by the frame's `dt`
+(`pop_step()` / `pop_t()`), so the same motion looks the same whether the loop
+is running at 60 or at 120 Hz.
 
 Switching reveals the new palette in a growing, feathered circle from the
 control you pressed instead of flashing: the previous frame is kept, the new
@@ -399,9 +415,11 @@ check returns `200` with a parsed user, the client sends `IDENTIFY`, and the
 session screen actually renders content.
 
 It also sends messages (in a server channel and in a direct message, including a
-rejected one that has to put the text back) and pages back through a
-124-message channel until the beginning is reached, checking that the line being
-read stays where it was.
+rejected one that has to put the text back), pages back through a
+124-message channel until the beginning is reached (checking that the line being
+read stays where it was), and presses a reaction chip to prove the toggle sends
+`PUT /channels/{c}/messages/{m}/reactions/{emoji}/@me` with the emoji properly
+encoded.
 
 It also serves the *CDN* - `CLAYCORD_CDN_BASE` points the client at the mock -
 so avatars, guild icons and the pictures in a rich message are really downloaded
@@ -524,6 +542,14 @@ where you are. `Enter` posts the text (and any attachments) to the channel that
 is open. Focus is in the box from the moment a conversation opens, so typing
 works without clicking first.
 
+Opening a conversation is not instant - REST has to answer - so the list says
+so: **Loading messages...** behind three dots that breathe in turn
+(`spinner_dots()`), shown for the channel that was just selected until its first
+page lands, or for twelve seconds if the connection is dead. Without it an empty
+pane could not be told apart from a channel that has no history, which is the
+worst thing an empty pane can say. The same dots sit under **Loading picture...**
+in the lightbox.
+
 The box is filled a shade off the chat pane (`T_BG_COMPOSER` in every palette)
 and always carries its placeholder - "Message #general", "Message @someone" -
 so it is visible as an input even in a direct message with no history at all,
@@ -611,7 +637,12 @@ font installed falls back to text instead of drawing blank boxes.
 
 Reactions come from the `reactions` array in a message and from
 `MESSAGE_REACTION_ADD` / `_REMOVE` on the gateway, and are drawn as chips under
-the message (accent-coloured when it was you who reacted). Clicking a message
+the message (accent-coloured when it was you who reacted). A chip is a button:
+pressing one takes your reaction back when it was yours and adds it when it was
+not, and the chip moves with the click rather than with the round trip -
+`state_reaction_mine()` applies it, and the gateway's echo for your own reaction
+finds it already counted and only clears the flag (`Reaction.pending`), so it is
+never counted twice. A chip nobody is left on disappears. Clicking a message
 sets it as the reply target: a strip appears above the composer, and Send posts
 `message_reference` with the text. A message that is itself a reply shows the
 parent's author and the start of its text on one quiet line above the body.
@@ -639,7 +670,10 @@ else closes it. Its first line names the author, so a right click in a busy
 channel is never ambiguous about the row it belongs to.
 
 Right-clicking a **picture** opens the picture's own menu instead: **Open Full
-Size**, **Copy Image Link** and **Copy Image**. The last one encodes the pixels
+Size**, **Copy Image Link**, **Copy Image** and **Save to GIF Favourites**. The
+lightbox is the top layer and has no menu of its own: a right click inside it
+is ignored, and opening it closes whatever menu was up, because a menu can only
+be drawn under it - which read as a menu attached to the wrong picture. The last one encodes the pixels
 the cache already holds as a PNG (`src/pngwrite.c`, a stored-deflate writer, so
 no zlib dependency) and puts them on the clipboard as `image/png`, which is what
 lets a screenshot be pasted into an editor.
@@ -662,9 +696,13 @@ call `POST /users/@me/relationships` and `PUT /users/@me/relationships/{id}` wit
 
 Everything here is an ordinary Clay element in the same frame as the rest of the
 window - no second pass, no toolkit popup - which means the passes that run
-*after* Clay (pictures, Markdown, text fields) must skip whatever falls under an
-open menu, card or scrim (`overlay_covers()`); otherwise the message that was
-right-clicked, or the composer's own placeholder, is painted on top of the menu.
+*after* Clay (pictures, Markdown, text fields) draw over an open menu or card
+unless they are told not to. Two rules cover it: a picture, a line of text or a
+field that an *opaque* panel covers is left out (`panel_covers()`), and anything
+under a modal's *scrim* is darkened to match the scrim - `gfx_image_dim()` inside
+the picture's own circle or corners, `dim_color()` for text. The older rule was
+to skip both, and painting a black rectangle over a round avatar's square box to
+dim it is what made every profile picture look broken while a modal was up.
 
 
 ## Markdown, pictures and embeds

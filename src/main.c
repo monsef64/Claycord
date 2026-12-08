@@ -126,7 +126,7 @@ static void print_usage(void) {
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
-    printf("  --fps N              frame rate cap (default 60)\n");
+    printf("  --fps N              frame rate cap (default 120, the panel's rate)\n");
     printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
     printf("                       JSON, the text editor, the rasteriser, fonts,\n");
     printf("                       PNG decoding, the saved-login store, the login\n");
@@ -209,7 +209,11 @@ int main(int argc, char **argv) {
     const char *screenshot = NULL;
     const char *token = NULL;
     float scale = 0.0f;
-    int fps = 60;
+    /* The cap is high enough for a 120 Hz panel: the loop sleeps whenever it has
+     * nothing to draw, so a raised cap costs nothing while the window is idle
+     * and makes the modal/pop animations run at the rate the display can show.
+     * --fps still pins it, which is what a slow machine or a test wants. */
+    int fps = 120;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     bool self_test = false;
     const char *check_token = NULL;
@@ -394,6 +398,11 @@ int main(int argc, char **argv) {
         last = now;
         if (dt <= 0.0f) dt = 1.0f / 60.0f;
         if (dt > 0.25f) dt = 0.25f;   /* a stall must not jump the UI */
+        /* A run with a fixed frame count is a test or a screenshot: give it the
+         * exact frame time so two runs of the same length animate identically
+         * (a spinner phase or a modal fade read from the wall clock would make
+         * the images differ by a few pixels). */
+        if (frames > 0) dt = (float)frame_time;
 
         g_stage = STAGE_UI;
         if (!platform_poll(&app) || app.quit) {
