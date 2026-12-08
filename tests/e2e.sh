@@ -48,6 +48,15 @@ while [ $i -lt 100 ]; do
     sleep 0.1
 done
 
+# Byte comparison that says what it found when the answer is no: how big the
+# two files are and where they first differ, which tells a blinking caret (a few
+# bytes) from a wrong palette (the whole file).
+same() {
+    cmp -s "$1" "$2" && return 0
+    echo "e2e: $1 and $2 differ - $(wc -c <"$1") vs $(wc -c <"$2") bytes; $(cmp "$1" "$2" 2>&1 | head -1)" >&2
+    return 1
+}
+
 fail() {
     st=$?
     echo "e2e: FAILED: $* (last command exited $st)" >&2
@@ -226,7 +235,7 @@ CLAYCORD_DEMO=1 CLAYCORD_UI_THEME_SWITCH=light "$BIN" --frames 60 \
 CLAYCORD_DEMO=1 "$BIN" --theme light --frames 60 \
     --screenshot "$TMP/fade_ref.png" >>"$TMP/fade.log" 2>&1 || fail "light run failed"
 grep -q "theme -> light (light)" "$TMP/fade.log" || fail "the theme switch never happened"
-cmp -s "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
+same "$TMP/fade_end.png" "$TMP/fade_ref.png" ||
     fail "the finished reveal is not the light palette"
 if cmp -s "$TMP/fade_mid.png" "$TMP/fade_ref.png"; then
     fail "the palette jumped straight to light - no transition"
