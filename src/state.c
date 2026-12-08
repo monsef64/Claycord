@@ -609,6 +609,48 @@ void state_for_each_message(StateMessageFn fn, void *userdata) {
     state_unlock();
 }
 
+/* ---- guild emoji --------------------------------------------------------
+ * Kept apart from the guild struct on purpose: the list is only ever needed
+ * for the guild that is open, it is replaced wholesale when the API answers,
+ * and nothing else in the model has to know it exists. */
+static struct {
+    char guild_id[32];
+    GuildEmoji items[GUILD_EMOJI_MAX];
+    int count;
+} g_guild_emoji;
+
+void state_set_guild_emojis(const char *guild_id, const GuildEmoji *list, int n) {
+    state_lock();
+    str_cpy(g_guild_emoji.guild_id, sizeof g_guild_emoji.guild_id,
+            guild_id ? guild_id : "");
+    if (n < 0) n = 0;
+    if (n > GUILD_EMOJI_MAX) n = GUILD_EMOJI_MAX;
+    g_guild_emoji.count = n;
+    for (int i = 0; i < n; i++) g_guild_emoji.items[i] = list[i];
+    g_version++;
+    state_unlock();
+}
+
+int state_guild_emoji_count(void) {
+    state_lock();
+    int n = g_guild_emoji.count;
+    state_unlock();
+    return n;
+}
+
+const GuildEmoji *state_guild_emoji(int index) {
+    static GuildEmoji copy;
+    if (index < 0) return NULL;
+    state_lock();
+    if (index >= g_guild_emoji.count) {
+        state_unlock();
+        return NULL;
+    }
+    copy = g_guild_emoji.items[index];
+    state_unlock();
+    return &copy;
+}
+
 unsigned long state_version(void) {
     state_lock();
     unsigned long v = g_version;
@@ -943,6 +985,13 @@ void state_seed_demo(void) {
                          "> quoted text keeps its own bar\n"
                          "- wrapped bullets\n"
                          "- without the dash" },
+        /* Emoji-only messages, which the transcript draws as pictures rather
+         * than as text: three big ones, and a row of many small ones. */
+        { "c1", "ada", "\xF0\x9F\x8E\x89\xF0\x9F\x91\x8D\xF0\x9F\x94\xA5" },
+        { "c1", "grace", "\xE2\x9C\xA8\xF0\x9F\x98\x80\xF0\x9F\x98\x82"
+                         "\xF0\x9F\xA4\xA3\xF0\x9F\x98\x8D\xF0\x9F\x98\x8E"
+                         "\xF0\x9F\xA4\x94\xF0\x9F\x91\x8F\xF0\x9F\x99\x8F"
+                         "\xF0\x9F\x92\xAA\xF0\x9F\x91\x80" },
     };
 
     for (size_t i = 0; i < sizeof demo / sizeof demo[0]; i++) {

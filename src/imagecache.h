@@ -40,6 +40,11 @@ ImageId image_request(const char *url);
  * full resolution, and the preview can ask for the full one separately. */
 ImageId image_request_scaled(const char *url, int max_w);
 
+/* The full-resolution copy, for the preview: decoded at up to 2560 px instead
+ * of the 1024 a message picture needs, on its own cache slot. */
+ImageId image_request_full(const char *url);
+ImageId image_load_file_full(const char *path);
+
 /* Pixels of a ready image: RGBA8, w*h*4 bytes, top row first. NULL if the id
  * is not ready (or is not an id this cache handed out). */
 const unsigned char *image_pixels(ImageId id, int *w, int *h);

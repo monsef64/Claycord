@@ -48,6 +48,14 @@ bool emoji_init(const char *path);
 const char *emoji_font_path(void);
 bool emoji_available(void);
 
+/* True when the loaded colour font can actually draw `cp` (a cmap hit, not a
+ * range guess). False with no emoji font. */
+bool emoji_font_has(uint32_t cp);
+
+/* Fill `out` with the emoji this machine can draw, in a sensible order, and
+ * return how many were written. 2048 is a comfortable cap. */
+int emoji_unicode_list(uint32_t *out, int cap);
+
 /* Should this code point be drawn as a picture? */
 bool emoji_has_picture(uint32_t cp);
 

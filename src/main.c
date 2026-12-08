@@ -306,8 +306,8 @@ int main(int argc, char **argv) {
         if (!font_init()) return 1;
         bool ok = font_probe(text_probe, 16);
         if (!font_shaping_available())
-            fprintf(stderr, "claycord: built without HarfBuzz/FriBidi; "
-                            "Arabic will not join or reorder\n");
+            fprintf(stderr, "claycord: no HarfBuzz/FriBidi - using the built-in "
+                            "bidi + Arabic joining (no ligature shaping)\n");
         return ok ? 0 : 1;
     }
 

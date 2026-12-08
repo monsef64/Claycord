@@ -12,6 +12,7 @@
  * form. Without them the same API still works, using one glyph per code point,
  * and font_shaping_available() tells the caller to warn.
  */
+#include "bidi.h"
 #include "font.h"
 #include "emoji.h"
 #include "util.h"
@@ -389,14 +390,31 @@ static int shape_text(const char *s, int len, int px, ShapedGlyph *out, int cap)
     return written;
 }
 #else
-/* No HarfBuzz: one glyph per code point, in logical order. */
+/* No HarfBuzz: our own bidi and Arabic joining (src/bidi.c), then one glyph
+ * per code point. This is what makes Arabic readable on a plain build: the
+ * letters are folded into their joined forms and the line is put in visual
+ * order, so "مرحبا" is one word and a mixed line reads the right way round. */
 static int shape_text(const char *s, int len, int px, ShapedGlyph *out, int cap) {
     uint32_t cp[MAX_CP];
     int n = utf8_decode(s, len, cp, MAX_CP);
+    if (n <= 0) return 0;
+
+    bidi_shape_arabic(cp, n);
+    uint32_t vis[MAX_CP];
+    int vn = bidi_visual_order(cp, n, bidi_paragraph_rtl(s, len), vis, NULL,
+                               MAX_CP);
+    if (vn <= 0) {
+        memcpy(vis, cp, (size_t)n * sizeof *cp);
+        vn = n;
+    }
+
     float scale = em_scale(px);
     int written = 0;
-    for (int i = 0; i < n && written < cap; i++) {
-        int gid = stbtt_FindGlyphIndex(&g_font.info, (int)cp[i]);
+    for (int i = 0; i < vn && written < cap; i++) {
+        /* The placeholder left where a lam-alef ligature was built, and the
+         * joiners, occupy no space and have no glyph. */
+        if (vis[i] == 0x200B || vis[i] == 0x200C || vis[i] == 0x200D) continue;
+        int gid = stbtt_FindGlyphIndex(&g_font.info, (int)vis[i]);
         int adv = 0, lsb = 0;
         stbtt_GetGlyphHMetrics(&g_font.info, gid, &adv, &lsb);
         out[written].gid = (unsigned)gid;
@@ -781,7 +799,7 @@ bool font_selftest(void) {
     if (ok) {
         printf("font self-test: ok (%s, %d glyphs, atlas %dpx, bidi+shaping %s)\n",
                g_font.path, font_cache_entries(), font_atlas_height(),
-               font_shaping_available() ? "on" : "off");
+               font_shaping_available() ? "harfbuzz" : "built-in");
     }
     return ok;
 }

@@ -70,6 +70,7 @@ static pthread_mutex_t g_q_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define NETCMD_REACT  5   /* channel_id + reply_to = message, content = emoji */
 #define NETCMD_BLOCK  6   /* content = user id */
 #define NETCMD_FRIEND 7   /* content = user id */
+#define NETCMD_EMOJIS 8   /* channel_id = guild id: fill the picker's custom list */
 
 static const char *SUPER_PROPERTIES =
     "{\"os\":\"Linux\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":"
@@ -677,6 +678,40 @@ static void get_messages(const char *channel_id, const char *before) {
  * channels but can lag by seconds (or never, for big guilds). Selecting a
  * server therefore asks REST for its channels, so the sidebar shows names
  * immediately instead of an empty column. */
+/* GET /guilds/{id}/emojis - the custom emoji of one guild, for the picker.
+ * Nothing here is fatal: a guild the token cannot see simply leaves the list
+ * empty and the Unicode grid is still there. */
+static void fetch_emojis(const char *guild_id) {
+    if (!guild_id || !guild_id[0]) return;
+    char url[640];
+    snprintf(url, sizeof url, "%s/guilds/%s/emojis", DISCORD_API_BASE, guild_id);
+    cJSON *j = NULL;
+    if (!rest_get_json(url, &j) || !j) {
+        if (j) cJSON_Delete(j);
+        return;
+    }
+    static GuildEmoji list[GUILD_EMOJI_MAX];
+    int n = 0;
+    int count = cJSON_GetArraySize(j);
+    for (int i = 0; i < count && n < GUILD_EMOJI_MAX; i++) {
+        cJSON *e = cJSON_GetArrayItem(j, i);
+        if (!e || !cJSON_IsObject(e)) continue;
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(e, "id");
+        cJSON *jname = cJSON_GetObjectItemCaseSensitive(e, "name");
+        const char *id = cJSON_IsString(jid) ? jid->valuestring : NULL;
+        const char *name = cJSON_IsString(jname) ? jname->valuestring : NULL;
+        if (!id || !id[0] || !name || !name[0]) continue;
+        memset(&list[n], 0, sizeof list[n]);
+        str_cpy(list[n].id, sizeof list[n].id, id);
+        str_cpy(list[n].name, sizeof list[n].name, name);
+        cJSON *anim = cJSON_GetObjectItemCaseSensitive(e, "animated");
+        list[n].animated = cJSON_IsTrue(anim);
+        n++;
+    }
+    state_set_guild_emojis(guild_id, list, n);
+    cJSON_Delete(j);
+}
+
 static void fetch_channels(const char *guild_id) {
     if (!guild_id || !guild_id[0]) return;
     char url[640];
@@ -966,6 +1001,7 @@ static void process_queue(void) {
             add_reaction(cmd.channel_id, cmd.reply_to, cmd.content);
         else if (cmd.type == NETCMD_BLOCK) block_user(cmd.content);
         else if (cmd.type == NETCMD_FRIEND) friend_request(cmd.content);
+        else if (cmd.type == NETCMD_EMOJIS) fetch_emojis(cmd.channel_id);
         pthread_mutex_lock(&g_q_mutex);
     }
     pthread_mutex_unlock(&g_q_mutex);
@@ -981,6 +1017,11 @@ void discord_fetch_older(const char *channel_id, const char *before_id) {
 }
 void discord_fetch_channels(const char *guild_id) {
     if (g_running) enqueue_ex(NETCMD_CHANNELS, guild_id, NULL, NULL, NULL, 0, NULL);
+}
+
+void discord_fetch_emojis(const char *guild_id) {
+    if (g_running && guild_id && guild_id[0])
+        enqueue_ex(NETCMD_EMOJIS, guild_id, NULL, NULL, NULL, 0, NULL);
 }
 void discord_send_message(const char *channel_id, const char *content) {
     if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, NULL, NULL, 0, NULL);

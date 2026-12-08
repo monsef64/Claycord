@@ -35,6 +35,10 @@ presented through **OpenGL** when the X server offers GLX.
   `<config>/cache-<user id>.json` after they arrive and read back the moment the
   token is accepted, so the rail and sidebar are never empty while the gateway
   connects; the fresh REST answer then corrects them in place.
+- **The whole emoji keyboard**: the `+` menu lists the server's custom emoji
+  first and then every emoji the colour font can draw, in one scrolling grid;
+  a message that is nothing but emoji is drawn as pictures - big for two or
+  three, smaller as the count grows.
 - **A menu on every message**: right-click for Reply, Add Reaction, Copy Text
   and Copy Message Link - Delete Message joins them on messages you wrote - and
   a picture gets Open Full Size / Copy Image Link / Copy Image instead.
@@ -46,9 +50,11 @@ presented through **OpenGL** when the X server offers GLX.
   paste with Ctrl+V - files copied in a file manager and pictures copied from a
   screenshot tool both land in the attachment strip; files upload with the
   message as a multipart POST.
-- **Arabic and other RTL text** through HarfBuzz + FriBidi: letters join, the
-  line is ordered right to left, and Latin words or numbers inside Arabic stay
-  left to right (see [Text](#text-arabic-and-rtl)).
+- **Arabic, Persian and other RTL text**: letters join, the line is ordered
+  right to left and laid out from the right margin, and Latin words or numbers
+  inside Arabic stay left to right - with HarfBuzz + FriBidi when they are
+  installed and with the built-in bidi/joining pass when they are not (see
+  [Text](#text-arabic-and-rtl)).
 - **Login** with an **access token** or **email + password** (incl. **2FA/TOTP**).
 - Discord REST + Gateway (WebSocket) for channels, messages and real-time events,
   including DMs and servers fetched after `READY`.
@@ -438,6 +444,13 @@ channels of big PNGs are the case this is for: the transcript stays crisp, the
 RAM does not. The cache key is the URL plus `#w720`, so the preview and the
 inline copy never fight over one slot.
 
+Four downloads run at once (`IMAGE_WORKERS`), because one worker meant a
+channel of screenshots arrived one round trip at a time - and the pictures of
+the open channel are asked for as soon as the channel opens (`prefetch_
+channel_images()`), not when a row happens to scroll into view, so they are
+usually already there when you reach them. A message picture keeps a 720 px
+copy; the preview decodes at up to 2560 px, so "open full size" is full size.
+
 An animated GIF keeps every frame and its delay. `image_frame_at()` picks the
 frame that belongs to the current wall-clock time, so the picture loops, and
 `image_animation_active()`/the UI's on-screen check keep the frame loop drawing
@@ -527,14 +540,26 @@ the picture out, scales it once to the size it is drawn at and caches it. If no
 such font is installed the client says so once and lays the text out correctly
 anyway; nothing crashes and nothing disappears from the line.
 
-The same glyphs are what the picker behind the `+` button offers: it opens a
-floating grid over the composer (attached to the button, so it sits where the
-click was) and clicking a cell inserts that emoji into the message at the
-caret. The cell is drawn by the ordinary text pipeline, so it is the identical
-CBDT picture the message will show - no second emoji table, no font fallback of
-its own. Below the grid sits **Attach a file**, the dialog the button used to
-run straight away. Escape, the `+` button again, or a click anywhere else closes
-the picker.
+The picker behind the `+` button is the whole keyboard, not a fixed palette.
+Its first rows are the **custom emoji of the server** (fetched with
+`GET /guilds/{id}/emojis` when the guild is opened, drawn in the accent colour
+so they are easy to tell apart) and behind them is every emoji the loaded colour
+font can actually draw - about 1400 code points from `emoji_unicode_list()`,
+walked in keyboard order: faces, people, animals, food, travel, activities,
+objects, symbols. A cell is an ordinary text element holding one code point, so
+it is the identical picture the message will show; the grid scrolls, and it owns
+the wheel while the pointer is over it so a turn does not scroll the channel
+list behind it. Clicking a cell inserts the character - or, for a custom emoji,
+the `<:name:id>` token Discord understands. Below the grid sits **Attach a
+file**, the dialog the button used to run straight away. Escape, the `+` button
+again, or a click anywhere else closes the picker.
+
+A message that is *nothing but* emoji is drawn as emoji rather than as text
+(`emoji_only()` + `draw_big_emoji()`): three of them fill a line at 40 px, and
+the more there are the smaller they get - 32, 26, 21, 18 px - because a hundred
+thumbs-up should not be a hundred big pictures. Anything with a letter or a
+digit in it takes the normal text path, and a message of emoji with no colour
+font installed falls back to text instead of drawing blank boxes.
 
 Reactions come from the `reactions` array in a message and from
 `MESSAGE_REACTION_ADD` / `_REMOVE` on the gateway, and are drawn as chips under
@@ -671,7 +696,11 @@ show the emoji row, `=3` right-clicks an attached picture instead),
 `CLAYCORD_UI_CARD=1` opens the newest author's profile card and
 `CLAYCORD_UI_PENDING=1` puts a not-yet-sent message at the end of the list.
 `CLAYCORD_CLIPBOARD_TEXT` seeds the headless clipboard, which is how the
-link-paste path is covered.
+link-paste path is covered. `CLAYCORD_UI_COMPOSER="text"` fills the input (a
+right-to-left sentence, say, for a screenshot), `CLAYCORD_UI_WHEEL_AT="x,y"`
+points the injected wheel at a particular spot - the emoji grid, to check that
+it scrolls and the channel list does not - and `CLAYCORD_EMOJI_FONT` points at a
+colour emoji font when the machine has none installed.
 
 Send posts
 them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
@@ -687,7 +716,8 @@ rather than failing the whole message.
 | UI: Clay element declarations, input routing | `src/ui.c` |
 | Clay render commands -> primitives | `src/render.c` |
 | Software rasteriser (rects, borders, clips, masks) | `src/gfx.c`, `src/gfx.h` |
-| Text: bidi, shaping, glyph atlas, drawing | `src/font.c`, `src/font.h` |
+| Text: shaping, glyph atlas, drawing | `src/font.c`, `src/font.h` |
+| Bidi + Arabic/Persian joining (no library needed) | `src/bidi.c`, `src/bidi.h` |
 | Markdown parser, span layout and drawing | `src/markdown.c`, `src/markdown.h` |
 | Single-line text editor model | `src/textfield.c`, `src/textfield.h` |
 | Palettes | `src/theme.c` |
@@ -695,7 +725,9 @@ rather than failing the whole message.
 | Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
 | Saved logins, AES-256-GCM store | `src/profile.c`, `src/profile.h` |
-| Avatars/icons/local picture decode | `src/imagecache.c` |
+| Avatars/icons/local picture decode, worker pool | `src/imagecache.c` |
+| Emoji: colour-font decode, custom tokens, list | `src/emoji.c`, `src/emoji.h` |
+| PNG encoder for "Copy Image" | `src/pngwrite.c`, `src/pngwrite.h` |
 | HTTPS client (OpenSSL) | `src/net/http.c` |
 | WebSocket client | `src/net/websocket.c` |
 | cJSON helpers | `src/net/json.c` |
@@ -747,47 +779,61 @@ claycord prints `window teardown is taking too long, exiting anyway` and exits.
 > Discord's user-account gateway requires the appropriate intents (see
 > `src/config.h`). This project is an experiment and is not affiliated with Discord.
 
-## Text: Arabic and RTL
+## Text: Arabic, Persian and RTL
 
 Text goes through three stages in `src/font.c`:
 
-1. **Bidi** — FriBidi orders the characters of a line the way they are read:
-   an Arabic line runs right to left, a Latin word or a number inside it runs
-   left to right, and punctuation stays with the run it belongs to.
-2. **Shaping** — HarfBuzz turns each directional run into glyph ids and
-   advances, so letters join (`مرحبا` is not four isolated shapes), marks
-   position themselves, and ligatures form.
-3. **Raster** — stb_truetype rasterises each glyph once per (size, glyph) into
+1. **Direction and order** - the paragraph direction comes from its first
+   strong letter (a digit or a quote is not evidence of anything), and the
+   characters are then laid out in the order they are read: an Arabic line runs
+   right to left, a Latin word stays left to right in the right place, numbers
+   keep their own direction, and punctuation between two Arabic words belongs to
+   the Arabic.
+2. **Joining** - the Arabic letters are replaced by the presentation form the
+   joining rules ask for (isolated, initial, medial, final) and lam + alef
+   becomes one ligature, so `مرحبا` is one joined word instead of six loose
+   shapes. Persian and Urdu letters - پ چ ژ ک گ ی - are in the same table.
+3. **Raster** - stb_truetype rasterises each glyph once per (size, glyph) into
    a shared 8-bit atlas; drawing is then tinted blits.
 
-Both libraries are optional at build time. Without them Claycord still draws
-Latin, but it says `Arabic shaping off` at startup and Arabic appears as
-isolated, left-to-right letters — visibly wrong rather than silently wrong.
-`--self-test` checks the difference: the shaped form of a word must be
-narrower than the sum of its isolated letters. The demo line
-(`CLAYCORD_DEMO=1`) mixes Arabic, Latin and a number so CI can render the case
-where bidi and shaping have to agree, and keeps the PNG as an artifact.
+All three are in the client: `src/bidi.c` is a small UAX#9 subset (levels,
+neutral resolution, mirroring of brackets) plus the joining rules, and it needs
+no library. When HarfBuzz and FriBidi are installed (`make HARFBUZZ=1`) they
+take over instead, which adds full ligature shaping and mark positioning -
+better typography, same direction and order.
+
+Right-to-left paragraphs are also *laid out* from the right: `src/markdown.c`
+marks a line whose first run is RTL and `md_draw()` starts that line at the
+right edge of the column, so an Arabic message is a right-aligned paragraph
+rather than Arabic words stuck to the left margin. The composer, the reply line
+and every other string go through the same shaper, so a right-to-left sentence
+reads correctly wherever it is typed.
+
+`--self-test` checks the difference: the shaped form of a word must be narrower
+than the sum of its isolated letters. The demo line (`CLAYCORD_DEMO=1`) mixes
+Arabic, Latin and a number so CI can render the case where the direction and the
+joining have to agree, and keeps the PNG as an artifact.
 
 Screenshots are hard to assert on, so `--text-probe STRING` prints the same
 stage outputs as numbers:
 
 ```
 $ ./claycord --text-probe "مرحبا Claycord 0.2"
-text-probe: px=16 shaping=on (HarfBuzz + FriBidi)
-text-probe: 18 code points: U+0645 U+0631 ...
-text-probe: base direction RTL
-text-probe: visual order: U+0043 U+006C ... U+FE8E U+FE92 U+FEA3 U+FEAE U+FEE3
-text-probe: shaped width 142.6 px
-text-probe: isolated width 153.4 px (joined)
+text-probe: px=16 shaping=off
+text-probe: 13 code points: U+0645 U+0631 ...
+text-probe: 13 glyphs in visual order: 5339 5337 5255 5317 ...
+text-probe: shaped width 82.7 px
+text-probe: isolated width 119.2 px (joined)
 ```
 
-CI requires `shaping=on`, `(joined)`, `base direction RTL` and the Latin word
-first in the visual order — i.e. the whole pipeline, not just "it compiled".
+`(joined)` with a width well under the isolated one is the whole pipeline
+working: the glyph ids are presentation forms (U+FE70..U+FEFF), which is what
+joining produces, and the order is the visual one.
 
 A binary built with `STATIC_HB=1` is meant to run on a machine with no HarfBuzz
 installed, so the 64-bit CI target links both libraries statically. Ubuntu's
 `libharfbuzz-dev` ships no static archive, so CI builds a minimal one (no
-freetype, glib, icu or cairo — the shaper needs none of them) plus a static
+freetype, glib, icu or cairo - the shaper needs none of them) plus a static
 FriBidi into a prefix under `$RUNNER_TEMP`, and points `PKG_CONFIG_PATH` at it
 before running `make STATIC_HB=1`:
 

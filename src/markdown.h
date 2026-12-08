@@ -54,6 +54,9 @@ typedef struct {
     float y;         /* top of the line, relative to the text box */
     float width;     /* widest point reached by this line */
     float height;
+    bool rtl;        /* the line starts with a right-to-left letter: it is
+                      * laid out from the right edge, the way Arabic and
+                      * Hebrew paragraphs read */
 } MdLine;
 
 typedef struct {
@@ -66,6 +69,7 @@ typedef struct {
     int line_count;
     float width;
     float height;
+    float max_width;   /* the width the text was wrapped at (the column) */
 } MdText;
 
 /* A bump allocator for the per-frame text objects. Reset once per frame. */

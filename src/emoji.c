@@ -292,6 +292,57 @@ bool emoji_has_picture(uint32_t cp) {
     return false;
 }
 
+/* Does the loaded colour font actually have a bitmap for this code point?
+ * The range test above says "this is an emoji"; this says "this font can draw
+ * it", which is what the picker needs - otherwise the grid would be full of
+ * holes for the emoji a particular Noto build leaves out. */
+bool emoji_font_has(uint32_t cp) {
+    if (!g_font.data || !g_font.cmap_len) return false;
+    return cmap_gid(cp) != 0;
+}
+
+/* The whole emoji keyboard, in the order a person looks for things: faces,
+ * then people, then animals, food, travel, activities, objects, and finally
+ * the symbol blocks. Every range is filtered through the font, so the list is
+ * exactly what this machine can draw. Returns the number of code points
+ * written (at most `cap`). */
+int emoji_unicode_list(uint32_t *out, int cap) {
+    if (!out || cap <= 0) return 0;
+    static const uint32_t ranges[][2] = {
+        {0x1F600, 0x1F64F}, {0x1F910, 0x1F92F}, {0x1F970, 0x1F97A},
+        {0x263A, 0x263A},   {0x2639, 0x2639},
+        {0x1F440, 0x1F450}, {0x1F464, 0x1F487}, {0x1F30D, 0x1F31F},
+        {0x1F400, 0x1F43F}, {0x1F980, 0x1F9AE}, {0x1F330, 0x1F343},
+        {0x1F950, 0x1F96F}, {0x1F32D, 0x1F37F},
+        {0x1F680, 0x1F6FF}, {0x2693, 0x2693},   {0x26FD, 0x26FD},
+        {0x1F3A0, 0x1F3FF}, {0x26BD, 0x26BE},   {0x1F004, 0x1F004},
+        {0x1F0CF, 0x1F0CF},
+        {0x1F4A0, 0x1F4FF}, {0x1F500, 0x1F5FF}, {0x1F9B0, 0x1F9FF},
+        {0x2600, 0x27BF},   {0x2B00, 0x2BFF},   {0x2190, 0x21FF},
+        {0x2300, 0x23FF},   {0x3030, 0x303D},   {0x3297, 0x3299},
+        {0x00A9, 0x00A9},   {0x00AE, 0x00AE},   {0x2122, 0x2122},
+        {0x2139, 0x2139},   {0x203C, 0x203C},   {0x2049, 0x2049},
+    };
+    static unsigned char seen[0x20000 / 8];
+    memset(seen, 0, sizeof seen);
+    int n = 0;
+    for (size_t r = 0; r < sizeof ranges / sizeof ranges[0]; r++) {
+        for (uint32_t cp = ranges[r][0]; cp <= ranges[r][1] && n < cap; cp++) {
+            /* Skin tones and regional indicators are modifiers, not emoji on
+             * their own: a grid of them reads as noise. */
+            if ((cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+                (cp >= 0x1F1E6 && cp <= 0x1F1FF))
+                continue;
+            if (cp >= 0x20000) continue;
+            if (seen[cp / 8] & (1u << (cp % 8))) continue;
+            if (!emoji_font_has(cp)) continue;
+            seen[cp / 8] |= (unsigned char)(1u << (cp % 8));
+            out[n++] = cp;
+        }
+    }
+    return n;
+}
+
 /* ---- decode cache ------------------------------------------------------- */
 
 typedef struct {

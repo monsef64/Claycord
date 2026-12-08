@@ -106,6 +106,24 @@ typedef struct {
     int embed_count;
 } Message;
 
+/* A custom emoji the guild offers: the picker draws /emojis/<id>.png and
+ * inserts <:name:id> (or <a:name:id> for the animated ones) into the message.
+ * Fetched once per guild from GET /guilds/{id}/emojis. */
+#define GUILD_EMOJI_MAX 256
+typedef struct {
+    char id[24];
+    char name[40];
+    bool animated;
+} GuildEmoji;
+
+/* Replace the emoji list held for `guild_id`. An empty list (the payload for a
+ * guild with none) simply clears it, so the picker never shows stale rows. */
+void state_set_guild_emojis(const char *guild_id, const GuildEmoji *list, int n);
+
+/* The list for the guild that is open right now (possibly empty). */
+int state_guild_emoji_count(void);
+const GuildEmoji *state_guild_emoji(int index);
+
 /* True when an attachment is a picture/gif the client can decode. */
 bool attachment_is_image(const Attachment *a);
 /* True for an animated GIF (the image cache plays all of its frames). */
