@@ -19,6 +19,9 @@
 #include "config.h"
 
 #define MAX_REACTIONS 4
+/* How many friends/blocked users the card can tell apart (READY sends the
+ * whole list; anything past this is simply not recognised as a friend). */
+#define RELATION_MAX 256
 #define MAX_ATTACHMENTS 4
 #define MAX_EMBEDS 3
 #define MAX_EMBED_FIELDS 4
@@ -82,6 +85,9 @@ typedef struct {
     char timestamp[64];
     bool is_self;
     bool bot;
+    /* Shown but not accepted yet: the row the composer adds while the POST is
+     * in flight, drawn in muted text (see state_add_pending_message()). */
+    bool pending;
 
     /* A reply: Discord includes the message being answered as
      * "referenced_message" on MESSAGE_CREATE and in the REST history. We keep
@@ -161,11 +167,26 @@ typedef struct {
     bool needs_mfa;
     char mfa_ticket[256];
 
+    /* Relationships, as READY lists them: type 1 is a friend, 2 blocked. The
+     * profile card uses them to not offer "Send Friend Request" to someone who
+     * already is one, and to not offer anything but Copy ID on yourself. */
+    char friends[RELATION_MAX][32];
+    int friend_count;
+    char blocked[RELATION_MAX][32];
+    int blocked_count;
+
     /* UI selection. */
     int selected_guild;
     int selected_channel;
     bool auto_scroll; /* scroll message list to bottom on next draw */
 } AppState;
+
+/* Record one relationship (id + Discord's type: 1 friend, 2 blocked). Type 3
+ * and 4 are pending requests and are not friendship yet. */
+void state_set_relationship(const char *user_id, int type);
+void state_clear_relationships(void);
+bool state_is_friend(const char *user_id);
+bool state_is_blocked(const char *user_id);
 
 extern AppState g_app;
 
@@ -251,6 +272,14 @@ bool state_message_menu_info(const char *channel_id, const char *message_id,
 /* Remove a message from the model (after Discord confirmed the delete, or on a
  * MESSAGE_DELETE event for someone else's message). */
 void state_remove_message(const char *channel_id, const char *message_id);
+
+/* Put the text into the channel *before* Discord has answered, marked pending,
+ * and return its temporary id. The net thread removes it again when the POST
+ * comes back - with the server's own message id on success, or without
+ * anything on failure (the text then goes back into the composer). */
+bool state_add_pending_message(const char *channel_id, const char *text,
+                               const char *reply_to_author, char *out_id,
+                               size_t out_sz);
 size_t state_selected_channel_count(void);
 int    state_selected_guild(void);
 int    state_selected_channel(void);
@@ -283,6 +312,12 @@ bool state_selected_is_dm(void);
  * composer can be filled again instead of losing what was typed. */
 void state_note_failed_send(const char *text);
 bool state_take_failed_send(char *out, size_t out_sz);
+
+/* Keep at most `keep` messages in a channel, dropping the oldest. Called by
+ * the UI when the list is scrolled to the bottom, where the dropped rows are
+ * off-screen anyway: a long session used to grow the model without bound, and
+ * the page above is re-fetched (with `before=`) if the reader scrolls back. */
+void state_trim_messages(const char *channel_id, size_t keep);
 
 /* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).
  * Development aid so the main screen can be inspected without Discord. */

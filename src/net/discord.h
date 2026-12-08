@@ -39,6 +39,12 @@ void discord_fetch_channels(const char *guild_id);
 /* Send a chat message to a channel (via REST; the gateway echoes it back). */
 void discord_send_message(const char *channel_id, const char *content);
 
+/* Same send, but the model already holds a greyed-out row for it (see
+ * state_add_pending_message()); `pending_id` is removed when the POST answers,
+ * whichever way it answers. */
+void discord_send_pending(const char *channel_id, const char *content,
+                          const char *reply_to_id, const char *pending_id);
+
 /* Same, but as a reply: Discord wants a message_reference object naming the
  * message being answered. */
 void discord_send_reply(const char *channel_id, const char *content,

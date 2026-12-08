@@ -53,6 +53,7 @@ typedef struct {
     char before[32];     /* history cursor: fetch the page older than this id */
     int attach_count;
     char attach[4][512]; /* file paths to upload with this message */
+    char pending_id[32]; /* the optimistic row this send put in the model */
 } NetCmd;
 static NetCmd        g_queue[QMAX];
 static int           g_q_head = 0, g_q_tail = 0;
@@ -302,8 +303,12 @@ static void block_user(const char *user_id) {
              DISCORD_API_BASE, user_id);
     /* Type 2 is "blocked"; it also removes any existing friend relationship,
      * which is what blocking means on Discord. */
-    if (rest_send("PUT", url, "{\"type\":2}", "Block failed"))
+    if (rest_send("PUT", url, "{\"type\":2}", "Block failed")) {
         fprintf(stderr, "claycord: blocked %s\n", user_id);
+        /* Blocking drops the friendship, so the card must stop offering
+         * "Send Friend Request" straight away rather than after a restart. */
+        state_set_relationship(user_id, 2);
+    }
 }
 
 static void friend_request(const char *user_id) {
@@ -750,7 +755,8 @@ static unsigned char *read_whole(const char *path, size_t *out_len) {
  * gateway echo can lag, and the sender should see their own message the moment
  * the server accepted it. (state_add_message() deduplicates by id, so the echo
  * changes nothing when it arrives.) */
-static void finish_send(const char *channel_id, const char *text, HttpResponse *r) {
+static void finish_send(const char *channel_id, const char *text, HttpResponse *r,
+                        const char *pending_id) {
     if (!r || !r->ok || r->code < 200 || r->code >= 300) {
         char why[256] = "";
         if (r && r->body) {
@@ -766,11 +772,15 @@ static void finish_send(const char *channel_id, const char *text, HttpResponse *
         snprintf(g_app.error, sizeof g_app.error, "Message not sent%s%s",
                  why[0] ? ": " : "", why);
         fprintf(stderr, "claycord: the window says \"%s\"\n", g_app.error);
-        /* Give the text back: the composer was cleared when this was queued. */
+        /* Give the text back: the composer was cleared when this was queued,
+         * and take the greyed-out row away - it is not going to happen. */
+        state_remove_message(channel_id, pending_id);
         state_note_failed_send(text);
         return;
     }
     g_app.error[0] = '\0';
+    /* The optimistic row has done its job: the real one replaces it below. */
+    state_remove_message(channel_id, pending_id);
     if (r->body) {
         cJSON *j = cJSON_Parse(r->body);
         if (j) {
@@ -791,7 +801,8 @@ static void finish_send(const char *channel_id, const char *text, HttpResponse *
  * reference) and one files[n] part per attachment, which is what Discord
  * expects. */
 static void post_message(const char *channel_id, const char *content,
-                         const char *reply_to, const NetCmd *cmd) {
+                         const char *reply_to, const NetCmd *cmd,
+                         const char *pending_id) {
     if (!channel_id || !channel_id[0]) return;
     if ((!content || !content[0]) && (!cmd || cmd->attach_count == 0)) return;
     char url[640];
@@ -831,7 +842,7 @@ static void post_message(const char *channel_id, const char *content,
 
     if (nfiles == 0) {
         http_request("POST", url, body_str, (const char **)hdrs, n, &r);
-        finish_send(channel_id, content, &r);
+        finish_send(channel_id, content, &r, pending_id);
         http_response_free(&r);
         free(body_str);
         return;
@@ -882,7 +893,7 @@ static void post_message(const char *channel_id, const char *content,
         mhdrs[mn++] = cth;
         http_request_n("POST", url, mb.data, mb.len, ctype,
                        (const char **)mhdrs, mn, &r);
-        finish_send(channel_id, content, &r);
+        finish_send(channel_id, content, &r, pending_id);
         http_response_free(&r);
     } else {
         str_cpy(g_app.error, sizeof g_app.error, "Attachment could not be read");
@@ -892,9 +903,19 @@ static void post_message(const char *channel_id, const char *content,
 }
 
 /* ---- queue --------------------------------------------------------------- */
+static void enqueue_ex5(int type, const char *channel_id, const char *content,
+                        const char *reply_to, const char *const *paths, int npaths,
+                        const char *before, const char *pending_id);
+
 static void enqueue_ex(int type, const char *channel_id, const char *content,
                        const char *reply_to, const char *const *paths, int npaths,
                        const char *before) {
+    enqueue_ex5(type, channel_id, content, reply_to, paths, npaths, before, NULL);
+}
+
+static void enqueue_ex5(int type, const char *channel_id, const char *content,
+                        const char *reply_to, const char *const *paths, int npaths,
+                        const char *before, const char *pending_id) {
     pthread_mutex_lock(&g_q_mutex);
     int next = (g_q_tail + 1) % QMAX;
     if (next == g_q_head) { /* full: drop */ pthread_mutex_unlock(&g_q_mutex); return; }
@@ -906,6 +927,10 @@ static void enqueue_ex(int type, const char *channel_id, const char *content,
     if (reply_to)
         str_cpy(g_queue[g_q_tail].reply_to, sizeof g_queue[g_q_tail].reply_to, reply_to);
     else g_queue[g_q_tail].reply_to[0] = '\0';
+    if (pending_id && pending_id[0])
+        str_cpy(g_queue[g_q_tail].pending_id, sizeof g_queue[g_q_tail].pending_id,
+                pending_id);
+    else g_queue[g_q_tail].pending_id[0] = '\0';
     int na = 0;
     if (paths) {
         for (int i = 0; i < npaths && na < 4; i++) {
@@ -933,7 +958,8 @@ static void process_queue(void) {
         pthread_mutex_unlock(&g_q_mutex);
         if (cmd.type == NETCMD_FETCH) get_messages(cmd.channel_id, cmd.before);
         else if (cmd.type == NETCMD_SEND)
-            post_message(cmd.channel_id, cmd.content, cmd.reply_to, &cmd);
+            post_message(cmd.channel_id, cmd.content, cmd.reply_to, &cmd,
+                         cmd.pending_id);
         else if (cmd.type == NETCMD_CHANNELS) fetch_channels(cmd.channel_id);
         else if (cmd.type == NETCMD_DELETE) delete_message(cmd.channel_id, cmd.reply_to);
         else if (cmd.type == NETCMD_REACT)
@@ -958,6 +984,15 @@ void discord_fetch_channels(const char *guild_id) {
 }
 void discord_send_message(const char *channel_id, const char *content) {
     if (g_running) enqueue_ex(NETCMD_SEND, channel_id, content, NULL, NULL, 0, NULL);
+}
+
+void discord_send_pending(const char *channel_id, const char *content,
+                          const char *reply_to_id, const char *pending_id) {
+    if (g_running && pending_id && pending_id[0])
+        enqueue_ex5(NETCMD_SEND, channel_id, content, reply_to_id, NULL, 0, NULL,
+                    pending_id);
+    else if (g_running)
+        enqueue_ex(NETCMD_SEND, channel_id, content, reply_to_id, NULL, 0, NULL);
 }
 
 void discord_send_reply(const char *channel_id, const char *content,
@@ -1175,6 +1210,20 @@ static void on_ready(cJSON *d, char **session_id) {
             j_copy_str(g, "id", id, sizeof id);
             j_copy_str(g, "name", name, sizeof name);
             state_add_guild(id, name, false);
+        }
+    }
+    /* Who is already a friend, and who is blocked: the profile card needs both
+     * to decide which rows to offer. Type 1 is a friend, 2 blocked, 3/4 are
+     * pending requests. */
+    cJSON *rels = cJSON_GetObjectItemCaseSensitive(d, "relationships");
+    if (cJSON_IsArray(rels)) {
+        state_clear_relationships();
+        int n = cJSON_GetArraySize(rels);
+        for (int i = 0; i < n; i++) {
+            cJSON *r = cJSON_GetArrayItem(rels, i);
+            char id[32];
+            j_copy_str(r, "id", id, sizeof id);
+            state_set_relationship(id, (int)j_get_int(r, "type", 0));
         }
     }
     /* Direct messages. */

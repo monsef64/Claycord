@@ -32,6 +32,7 @@
 #include "textfield.h"
 #include "state.h"
 #include "cache.h"
+#include "pngwrite.h"
 #include "profile.h"
 #include "stb_image_write.h"  /* implementation lives in stb_impl.c */
 #include "util.h"
@@ -275,6 +276,7 @@ int main(int argc, char **argv) {
         ok = image_selftest() && ok;
         ok = profile_selftest() && ok;
         ok = cache_selftest() && ok;
+        ok = pngwrite_selftest() && ok;
 #ifdef CLAYCORD_HEADLESS
         /* Needs a window; only the headless build can conjure one anywhere. */
         ok = ui_selftest() && ok;

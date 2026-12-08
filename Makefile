@@ -106,6 +106,7 @@ COMMON_SRC := \
     src/state.c \
     src/profile.c \
     src/cache.c \
+    src/pngwrite.c \
     src/net/http.c \
     src/net/websocket.c \
     src/net/json.c \
