@@ -42,6 +42,11 @@ uint32_t gfx_pack_rgb(Color c);           /* 0x00RRGGBB, alpha dropped */
 void gfx_scissor_push(int x, int y, int w, int h);
 void gfx_scissor_pop(void);
 void gfx_scissor_reset(void);
+
+/* Turn clipping off for a draw that must cover its whole box (a picture being
+ * scaled into an offscreen copy), and back on afterwards. */
+int  gfx_scissor_suspend(void);
+void gfx_scissor_restore(int depth);
 bool gfx_scissor_rect(int *x, int *y, int *w, int *h);
 
 /* ---- primitives --------------------------------------------------------- */

@@ -263,4 +263,18 @@ printf '%s\n' "$react_log" | grep -q "mock: reaction put" ||
 grep -q "claycord: reacted with" "$TMP/react.log" ||
     fail "the client did not report the reaction it sent"
 
-echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, pictures/GIFs/embeds, sending, history paging, encrypted saved login, light theme, smooth scroll, theme reveal, reaction toggle, $colours colours)"
+# 7. The renderer is a saved choice, and the CPU one is what a fresh install
+# uses. The GPU row is pressed through the sheet's own handler, so this covers
+# the preference file as well as the renderer the process reports.
+rm -rf "$TMP/cfg-renderer"
+CLAYCORD_CONFIG_DIR="$TMP/cfg-renderer" CLAYCORD_DEMO=1 CLAYCORD_UI_RENDERER=gpu \
+    "$BIN" --frames 8 --fps 60 --screenshot "$TMP/renderer.png" \
+    >"$TMP/renderer.log" 2>&1 || fail "renderer run exited non-zero"
+[ "$(cat "$TMP/cfg-renderer/renderer" 2>/dev/null)" = "gpu" ] ||
+    fail "the GPU renderer was not saved to the preferences"
+CLAYCORD_CONFIG_DIR="$TMP/cfg-renderer" CLAYCORD_DEMO=1 "$BIN" --frames 4 --fps 60 \
+    >>"$TMP/renderer.log" 2>&1 || fail "the second renderer run exited non-zero"
+grep -q "renderer: CPU" "$TMP/renderer.log" ||
+    fail "the headless build did not report the CPU renderer"
+
+echo "e2e: ok (chunked REST, gateway handshake, READY/GUILD_CREATE/MESSAGE_CREATE, avatars+icons, custom emoji, replies+reactions, pictures/GIFs/embeds, sending, history paging, encrypted saved login, light theme, smooth scroll, theme reveal, reaction toggle, CPU-default renderer choice, $colours colours)"

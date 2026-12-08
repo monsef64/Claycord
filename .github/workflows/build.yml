@@ -221,8 +221,12 @@ jobs:
             echo "::error::claycord does not link libX11 - did platform_x11.c get dropped?"
             exit 1
           fi
-          if ! strings claycord | grep -q "Clay + software rasteriser"; then
-            echo "::error::binary does not report the Clay software renderer"
+          if ! strings claycord | grep -q -- "- renderer: %s, theme: %s"; then
+            echo "::error::binary does not report which renderer it uses"
+            exit 1
+          fi
+          if ! strings claycord | grep -q "GPU (%s)"; then
+            echo "::error::binary has no GPU presenter to switch to"
             exit 1
           fi
           if [ "${{ matrix.bits }}" = "64" ]; then
@@ -268,7 +272,7 @@ jobs:
           fi
           ./build/claycord-headless --width 1280 --height 800 --frames 5 \
             --screenshot build/smoke.png | tee smoke.log
-          grep -q "renderer: Clay + software rasteriser" smoke.log
+          grep -q "renderer: CPU (headless)" smoke.log
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' smoke.log)
           echo "distinct colours sampled: ${colours:-0}"
           if [ "${colours:-0}" -lt 4 ]; then
@@ -394,10 +398,24 @@ jobs:
               | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
           fi
-          # OpenGL is optional at run time (a bare Xvfb has no GLX), so this
-          # only asserts the GPU path when the server really offers one.
+          # The CPU presenter is the default, so the run above has to say so.
+          if ! grep -q "renderer: CPU" window.log; then
+            echo "::error::the windowed default renderer is not the CPU one"
+            exit 1
+          fi
+          # OpenGL is opt-in (the settings sheet, or --renderer gpu) and still
+          # optional at run time, so this only asserts the GPU path when the
+          # server really offers GLX.
           if glxinfo -B >/dev/null 2>&1 && glxinfo -B 2>/dev/null | grep -q "OpenGL renderer"; then
-            if ! grep -q "present: OpenGL/GLX" window.log; then
+            timeout 120 env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 6 \
+              --renderer gpu --screenshot build/window-gpu.png > window-gpu.log 2>&1 || {
+                echo "::error::the GPU run exited non-zero"; tail -20 window-gpu.log; exit 1; }
+            cat window-gpu.log
+            if ! grep -q "renderer: GPU (" window-gpu.log; then
+              echo "::error::--renderer gpu did not switch the presenter"
+              exit 1
+            fi
+            if ! grep -q "present: OpenGL/GLX" window-gpu.log; then
               echo "::error::this display advertises GLX but the client presented through X11"
               exit 1
             fi
@@ -406,11 +424,7 @@ jobs:
             echo "::warning::no GLX on this display; the X11 fallback was exercised instead"
             grep -iE "GLX|blitter" window.log || true
           fi
-          grep -iE "present:|blitter|GLX" window.log || true
-          if ! grep -q "renderer: Clay + software rasteriser" window.log; then
-            echo "::error::windowed binary is not using the software rasteriser"
-            exit 1
-          fi
+          grep -iE "present:|blitter|GLX|renderer:" window.log || true
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' window.log)
           echo "distinct colours sampled: ${colours:-0}"
           if [ "${colours:-0}" -lt 4 ]; then

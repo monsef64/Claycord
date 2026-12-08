@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -33,6 +34,7 @@
 #include "state.h"
 #include "cache.h"
 #include "pngwrite.h"
+#include "prefs.h"
 #include "profile.h"
 #include "stb_image_write.h"  /* implementation lives in stb_impl.c */
 #include "util.h"
@@ -111,7 +113,7 @@ static void print_usage(void) {
     printf("Claycord %s - native Discord client (pure C)\n", CLAYCORD_VERSION);
     printf("UI: Clay layout, software rasteriser%s\n",
 #ifdef CLAYCORD_OPENGL
-           " + OpenGL presenter"
+           ", CPU presenter by default (GPU presenter switchable)"
 #else
            " (XPutImage)"
 #endif
@@ -126,7 +128,9 @@ static void print_usage(void) {
     printf("  --width W            window width  (default 1280)\n");
     printf("  --height H           window height (default 800)\n");
     printf("  --scale F            force UI scale (default: from window height)\n");
-    printf("  --fps N              frame rate cap (default 120, the panel's rate)\n");
+    printf("  --renderer WHICH     cpu (default) or gpu for this run only\n");
+    printf("  --fps N              frame rate cap (default 60)\n");
+    printf("  --bench N            render N frames unpaced and report ms/frame\n");
     printf("  --self-test          run the unit checks (pixel format, HTTP, WS,\n");
     printf("                       JSON, the text editor, the rasteriser, fonts,\n");
     printf("                       PNG decoding, the saved-login store, the login\n");
@@ -209,11 +213,15 @@ int main(int argc, char **argv) {
     const char *screenshot = NULL;
     const char *token = NULL;
     float scale = 0.0f;
-    /* The cap is high enough for a 120 Hz panel: the loop sleeps whenever it has
-     * nothing to draw, so a raised cap costs nothing while the window is idle
-     * and makes the modal/pop animations run at the rate the display can show.
-     * --fps still pins it, which is what a slow machine or a test wants. */
-    int fps = 120;
+    /* Sixty a second is the target the renderer is held to, and the loop sleeps
+     * whenever it has nothing to draw, so an idle window costs nothing at all.
+     * --fps raises the cap for a faster panel (or pins it for a test): the
+     * animations advance by dt, so they look the same at either rate. */
+    int fps = 60;
+    int bench = 0;
+    /* The CPU renderer is the default, and the settings sheet can pick the GPU
+     * instead; --renderer overrides both for one run. */
+    const char *renderer = NULL;
     bool debug_input = getenv("CLAYCORD_DEBUG_INPUT") != NULL;
     bool self_test = false;
     const char *check_token = NULL;
@@ -234,6 +242,19 @@ int main(int argc, char **argv) {
             height = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             scale = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+            /* Render N frames as fast as the renderer goes, no pacing, and
+             * report the cost of one. This is how a change to the rasteriser is
+             * measured instead of guessed at. */
+            bench = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) {
+            const char *which = argv[++i];
+            if (strcasecmp(which, "gpu") == 0) renderer = "gpu";
+            else if (strcasecmp(which, "cpu") == 0) renderer = "cpu";
+            else {
+                fprintf(stderr, "claycord: --renderer takes cpu or gpu\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             fps = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--theme") == 0 && i + 1 < argc) {
@@ -329,6 +350,14 @@ int main(int argc, char **argv) {
         ui_set_scale(scale);
     }
 
+    /* Read the saved renderer choice before the window is made: the GLX context
+     * is created with it. --renderer wins over the saved preference. */
+    prefs_load();
+    bool want_gpu = renderer ? strcasecmp(renderer, "gpu") == 0
+                             : prefs_renderer_gpu();
+    platform_set_renderer(want_gpu ? PLATFORM_RENDERER_GPU
+                                   : PLATFORM_RENDERER_CPU);
+
     Platform app;
     bool headless =
 #ifdef CLAYCORD_HEADLESS
@@ -349,8 +378,8 @@ int main(int argc, char **argv) {
      * shaping status meaningful, and ui_init() then reuses this instance. */
     font_init();
 
-    printf("Claycord %s - renderer: Clay + software rasteriser (CPU only), "
-           "theme: %s\n", CLAYCORD_VERSION, theme_name());
+    printf("Claycord %s - renderer: %s, theme: %s\n", CLAYCORD_VERSION,
+           platform_renderer_name(), theme_name());
     printf("claycord: font %s; Arabic shaping %s\n", font_path(),
            font_shaping_available() ? "on (HarfBuzz + FriBidi)"
                                     : "off (built without HarfBuzz)");
@@ -385,12 +414,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Token login failed: %s\n", g_app.error);
     }
 
+    if (bench > 0) frames = bench;
     if (headless && frames <= 0) frames = 1; /* nothing to wait for */
     start_watchdog();
 
     const double frame_time = 1.0 / (double)fps;
     double last = now_seconds();
     int drawn = 0;
+    double bench_total = 0.0, bench_worst = 0.0, bench_first = 0.0;
 
     for (;;) {
         double now = now_seconds();
@@ -444,6 +475,12 @@ int main(int argc, char **argv) {
         /* Pace the loop: a software renderer will otherwise spin a core for no
          * visible benefit. */
         double spent = now_seconds() - now;
+        if (bench > 0) {
+            if (drawn == 1) bench_first = spent;
+            if (spent > bench_worst) bench_worst = spent;
+            bench_total += spent;
+        }
+        if (bench > 0) continue;
         if (spent < frame_time) {
             struct timespec ts;
             double wait = frame_time - spent;
@@ -451,6 +488,13 @@ int main(int argc, char **argv) {
             ts.tv_nsec = (long)((wait - (double)ts.tv_sec) * 1e9);
             nanosleep(&ts, NULL);
         }
+    }
+
+    if (bench > 0 && drawn > 0) {
+        double avg = (bench_total - bench_first) * 1000.0 / (double)(drawn - 1);
+        fprintf(stderr, "bench: %d frames, %.2f ms/frame, worst %.2f ms, "
+                        "first (startup) %.2f ms\n",
+                drawn, avg, bench_worst * 1000.0, bench_first * 1000.0);
     }
 
     if (screenshot) {

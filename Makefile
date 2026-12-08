@@ -136,9 +136,11 @@ else
   WINDOW_LIBS := -lX11
 endif
 
-# The windowed build presents through OpenGL/GLX when the headers are there.
-# Detected, never required: without them the X11 blitter is used (and a machine
-# without a GL-capable server falls back to it at run time as well).
+# The windowed build draws with the software rasteriser and defaults to the CPU
+# blit (XPutImage). When the GL/GLX headers are there it also compiles the GPU
+# presenter, which the settings sheet (or --renderer gpu) can switch to; it is
+# detected, never required, and a machine without a GL-capable server stays on
+# the CPU path even when the GPU one is asked for.
 # Probe with the real compiler flags and a real link, so a missing 32-bit
 # libGL cannot turn into a link error later. `-include` rather than a #include
 # line: make would hand the shell a literal backslash-hash.
