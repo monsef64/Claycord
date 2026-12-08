@@ -337,8 +337,18 @@ jobs:
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
-          set -euo pipefail
-          sh tests/e2e.sh | tee e2e.log
+          set -o pipefail
+          status=0
+          sh tests/e2e.sh 2>&1 | tee e2e.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            # The job log is not always downloadable from automation, so the
+            # failing lines become annotations instead.
+            grep -nE "FAIL|fail|error|Error|Assertion|Traceback|no such|refused|unexpected" e2e.log \
+              | tail -15 \
+              | while IFS= read -r line; do echo "::error title=e2e::${line:0:400}"; done
+            tail -25 e2e.log | while IFS= read -r line; do echo "::error title=e2e tail::${line:0:400}"; done
+            exit "$status"
+          fi
           grep -q "e2e: ok" e2e.log
 
       - name: Windowed render test (Xvfb)
