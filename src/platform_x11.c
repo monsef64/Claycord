@@ -627,6 +627,10 @@ static bool choose_gl_config(X11 *x, Visual **vis_out, int *depth_out) {
     return true;
 }
 
+/* What is drawing: the driver's name, and whether the surface is multisampled.
+ * It is filled in by gl_start(), which is the only place that knows either. */
+const char *platform_renderer_name(void) { return g_renderer_name; }
+
 bool platform_open(Platform *p, int width, int height, const char *title) {
     if (!p || width <= 0 || height <= 0) return false;
     memset(p, 0, sizeof *p);
