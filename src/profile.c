@@ -47,6 +47,8 @@ static void config_dir(char *out, size_t n) {
     snprintf(out, n, "%s/.config/claycord", home);
 }
 
+void profile_config_dir(char *out, size_t n) { config_dir(out, n); }
+
 const char *profile_path(void) {
     static char path[640];
     char dir[512];

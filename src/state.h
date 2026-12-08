@@ -240,6 +240,17 @@ unsigned long state_version(void);
 void state_update_reaction(const char *channel_id, const char *message_id,
                            const char *emoji, const char *emoji_id, int delta,
                            bool me);
+
+/* What the message context menu needs, read under one lock: the text ("Copy"),
+ * the author name, and whether the message is ours ("Delete" is only offered
+ * for our own messages - see the header note in state.h). */
+bool state_message_menu_info(const char *channel_id, const char *message_id,
+                             char *text, size_t text_sz, char *author,
+                             size_t author_sz, bool *is_self);
+
+/* Remove a message from the model (after Discord confirmed the delete, or on a
+ * MESSAGE_DELETE event for someone else's message). */
+void state_remove_message(const char *channel_id, const char *message_id);
 size_t state_selected_channel_count(void);
 int    state_selected_guild(void);
 int    state_selected_channel(void);

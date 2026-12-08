@@ -50,6 +50,23 @@ void discord_send_attachments(const char *channel_id, const char *content,
                               const char *reply_to_id, const char *const *paths,
                               int npaths);
 
+/* Delete one of our messages (Discord also allows this for other people's with
+ * MANAGE_MESSAGES; the client shows the item for every message and reports the
+ * refusal if the account is not allowed). The model drops the message once
+ * Discord confirms, and MESSAGE_DELETE covers everyone else's. */
+void discord_delete_message(const char *channel_id, const char *message_id);
+
+/* React to a message as ourselves: PUT .../reactions/<emoji>/@me. The reaction
+ * appears in the model through the gateway's MESSAGE_REACTION_ADD. */
+void discord_add_reaction(const char *channel_id, const char *message_id,
+                          const char *emoji);
+
+/* Relationship changes from a profile card. Both take the user id; the friend
+ * request resolves the username first, because that is what Discord's endpoint
+ * takes. A refusal lands in g_app.error like a failed send. */
+void discord_block_user(const char *user_id);
+void discord_friend_request(const char *user_id);
+
 /* Tear down the network thread (logout / quit). */
 void discord_shutdown(void);
 

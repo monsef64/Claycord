@@ -31,6 +31,10 @@ typedef struct {
 /* Path of the store; CLAYCORD_CONFIG_DIR overrides the directory (tests). */
 const char *profile_path(void);
 
+/* The directory those files live in ($CLAYCORD_CONFIG_DIR, or
+ * ~/.config/claycord). The guild cache uses the same place. */
+void profile_config_dir(char *out, size_t n);
+
 /* Decrypt and return every saved profile. Returns the count, 0 when there is
  * nothing saved (or the file cannot be read/decrypted). */
 int profile_load_all(Profile *out, int max);

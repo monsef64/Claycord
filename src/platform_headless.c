@@ -44,6 +44,7 @@ bool platform_poll(Platform *p) {
     if (!p) return false;
     p->mouse_pressed = false;
     p->mouse_released = false;
+    p->right_pressed = false;
     p->wheel = 0.0f;
     p->text_len = 0;
     p->text[0] = '\0';
