@@ -1,0 +1,277 @@
+// Claycord - a native Discord client.
+//
+// widgets.slint - the pieces the screens are built from. No layout logic lives
+// outside these and the two screens.
+
+import { Theme, Avatars } from "theme.slint";
+import { UiGuild, UiChannel, UiMessage } from "models.slint";
+
+// A round coloured bubble with one letter in it, or the picture of the person
+// once the image cache has it (the bridge sets `image`).
+export component Avatar inherits Rectangle {
+    in property <string> initial: "?";
+    in property <int> tone: 0;
+    in property <image> picture;
+    in property <length> size: Theme.s(34px);
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: Avatars.of(tone);
+    clip: true;
+
+    if picture.width > 0 : Image {
+        width: 100%;
+        height: 100%;
+        source: picture;
+        image-fit: cover;
+    }
+
+    if picture.width <= 0 : Text {
+        text: initial;
+        color: white;
+        font-size: Theme.s(15px);
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// One server in the rail: a rounded square that turns into a circle when it is
+// the open one, the way the Discord rail behaves.
+export component GuildTile inherits Rectangle {
+    in property <UiGuild> guild;
+    in property <bool> active: false;
+    callback picked();
+
+    width: Theme.rail-width;
+    height: Theme.s(52px);
+
+    Rectangle {
+        width: Theme.s(48px);
+        height: Theme.s(48px);
+        border-radius: active ? Theme.s(16px) : Theme.s(24px);
+        background: touch.has-hover || active ? Theme.accent : Theme.card;
+        clip: true;
+
+        if guild.has-icon : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Avatars.of(guild.tone);
+            Text {
+                text: guild.initial;
+                color: white;
+                font-size: Theme.s(18px);
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if !guild.has-icon : Text {
+            text: guild.initial;
+            color: active || touch.has-hover ? Theme.text-bright : Theme.text;
+            font-size: Theme.s(18px);
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // The little pill Discord draws next to the open server.
+    Rectangle {
+        x: 0;
+        y: (Theme.s(52px) - self.height) / 2;
+        width: Theme.s(4px);
+        height: active ? Theme.s(32px) : (touch.has-hover ? Theme.s(16px) : 0px);
+        border-radius: Theme.s(2px);
+        background: Theme.text-bright;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+// One channel (or one direct message) in the sidebar.
+export component ChannelItem inherits Rectangle {
+    in property <UiChannel> channel;
+    callback picked();
+
+    height: Theme.row-height;
+    border-radius: Theme.s(6px);
+    background: channel.active ? Theme.active : (touch.has-hover ? Theme.hover : transparent);
+
+    HorizontalLayout {
+        padding-left: Theme.s(10px);
+        padding-right: Theme.s(8px);
+        spacing: Theme.s(6px);
+        alignment: start;
+
+        Text {
+            text: channel.sigil;
+            color: Theme.text-muted;
+            font-size: Theme.s(15px);
+            vertical-alignment: center;
+        }
+        Text {
+            text: channel.name;
+            color: channel.active ? Theme.text-bright : Theme.text-muted;
+            font-size: Theme.s(14px);
+            font-weight: channel.active ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+// One message: avatar, name, time, and the body. `note` rows are the client's
+// own lines ("This is the beginning of …") and have no avatar block.
+export component MessageItem inherits Rectangle {
+    in property <UiMessage> msg;
+    callback activate();
+
+    background: touch.has-hover ? Theme.card : transparent;
+
+    if msg.note : Text {
+        x: Theme.s(16px);
+        width: parent.width - Theme.s(32px);
+        y: Theme.s(6px);
+        text: msg.text;
+        wrap: word-wrap;
+        color: Theme.text-muted;
+        font-size: Theme.s(14px);
+    }
+
+    if !msg.note : HorizontalLayout {
+        padding-left: Theme.s(16px);
+        padding-right: Theme.s(16px);
+        padding-top: Theme.s(6px);
+        spacing: Theme.s(12px);
+        alignment: start;
+
+        Avatar {
+            initial: msg.initial;
+            tone: msg.tone;
+            size: Theme.s(36px);
+        }
+
+        VerticalLayout {
+            spacing: Theme.s(2px);
+            alignment: start;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                spacing: Theme.s(6px);
+                alignment: start;
+                Text {
+                    text: msg.author;
+                    color: msg.self ? Theme.accent : Theme.text-bright;
+                    font-size: Theme.s(14px);
+                    font-weight: 600;
+                }
+                if msg.handle != "" : Text {
+                    text: msg.handle;
+                    color: Theme.text-muted;
+                    font-size: Theme.s(11px);
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: msg.time;
+                    color: Theme.text-muted;
+                    font-size: Theme.s(11px);
+                    vertical-alignment: center;
+                }
+                if msg.pending : Text {
+                    text: "sending…";
+                    color: Theme.text-muted;
+                    font-size: Theme.s(11px);
+                    vertical-alignment: center;
+                }
+            }
+
+            body := Text {
+                text: msg.text;
+                wrap: word-wrap;
+                color: msg.pending ? Theme.text-muted : Theme.text;
+                font-size: Theme.s(14px);
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activate(); }
+    }
+}
+
+// A flat button that fills with the accent colour on hover.
+export component FlatButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: Theme.s(36px);
+    border-radius: Theme.s(6px);
+    background: !enabled ? Theme.hover
+        : primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : (touch.has-hover ? Theme.hover : Theme.active);
+
+    Text {
+        text: root.text;
+        color: root.primary ? white : Theme.text;
+        font-size: Theme.s(14px);
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// A single-line input. Slint's own LineEdit is styled by the platform theme, so
+// the client draws its own: a TextInput, a placeholder and the colours of the
+// palette.
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    callback accepted();
+
+    border-radius: Theme.s(6px);
+    background: Theme.chat;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.divider;
+
+    input := TextInput {
+        x: Theme.s(10px);
+        width: parent.width - Theme.s(20px);
+        height: parent.height;
+        text <=> root.text;
+        single-line: true;
+        font-size: Theme.s(14px);
+        color: Theme.text;
+        vertical-alignment: center;
+        accepted => { root.accepted(); }
+    }
+
+    if root.text == "" : Text {
+        x: Theme.s(10px);
+        width: parent.width - Theme.s(20px);
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-muted;
+        font-size: Theme.s(14px);
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

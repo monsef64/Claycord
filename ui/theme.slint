@@ -1,0 +1,123 @@
+// Claycord - a native Discord client.
+//
+// theme.slint - the palette, the type scale and the few metrics the layouts
+// share. Everything visual lives in the markup: the engine has no colours in
+// it, so `--theme` only picks a value of `Theme.mode` at startup.
+
+export enum Mode {
+    discord,
+    light,
+    graphite,
+    mono,
+    midnight,
+}
+
+export global Theme {
+    in-out property <Mode> mode: Mode.discord;
+    // Multiplied into every font-size and metric, so the window can be scaled
+    // (--scale, CLAYCORD_SCALE) without touching the markup.
+    in-out property <float> scale: 1.0;
+
+    public pure function s(x: length) -> length {
+        return x * scale;
+    }
+
+    out property <bool> light: mode == Mode.light;
+
+    // Surfaces, darkest to lightest.
+    out property <color> rail: mode == Mode.light ? #f2f3f5
+        : mode == Mode.graphite ? #1b1c1f
+        : mode == Mode.mono ? #171717
+        : mode == Mode.midnight ? #101722
+        : #1a1b1e;
+
+    out property <color> sidebar: mode == Mode.light ? #ebedef
+        : mode == Mode.graphite ? #212226
+        : mode == Mode.mono ? #1e1e1e
+        : mode == Mode.midnight ? #16202e
+        : #232428;
+
+    out property <color> chat: mode == Mode.light ? #ffffff
+        : mode == Mode.graphite ? #26272b
+        : mode == Mode.mono ? #212121
+        : mode == Mode.midnight ? #1b2532
+        : #2b2d31;
+
+    out property <color> card: mode == Mode.light ? #f5f6f8
+        : mode == Mode.graphite ? #2c2d31
+        : mode == Mode.mono ? #262626
+        : mode == Mode.midnight ? #22303f
+        : #313338;
+
+    out property <color> hover: mode == Mode.light ? #d9dbde
+        : mode == Mode.graphite ? #2b2c30
+        : mode == Mode.mono ? #292929
+        : mode == Mode.midnight ? #1f2b3a
+        : #35373d;
+
+    out property <color> active: mode == Mode.light ? #cfd2d6
+        : mode == Mode.graphite ? #34363b
+        : mode == Mode.mono ? #333333
+        : mode == Mode.midnight ? #263546
+        : #404249;
+
+    out property <color> divider: mode == Mode.light ? #d7d9dd
+        : mode == Mode.graphite ? #2a2b2f
+        : mode == Mode.mono ? #2a2a2a
+        : mode == Mode.midnight ? #1d2937
+        : #3f4147;
+
+    out property <color> text: mode == Mode.light ? #1b1d21
+        : mode == Mode.graphite ? #e6e7ea
+        : mode == Mode.mono ? #e8e8e8
+        : mode == Mode.midnight ? #e2e8f0
+        : #dbdee1;
+
+    out property <color> text-muted: mode == Mode.light ? #5c6169
+        : mode == Mode.graphite ? #9aa0a8
+        : mode == Mode.mono ? #9b9b9b
+        : mode == Mode.midnight ? #8b9bb0
+        : #949ba4;
+
+    out property <color> text-bright: mode == Mode.light ? #0b0c0e
+        : mode == Mode.graphite ? #ffffff
+        : mode == Mode.mono ? #ffffff
+        : mode == Mode.midnight ? #f6f9fc
+        : #f2f3f5;
+
+    out property <color> accent: mode == Mode.graphite ? #7d879c
+        : mode == Mode.mono ? #8c8c8c
+        : mode == Mode.midnight ? #4c7fb8
+        : #5865f2;   // Discord blurple
+
+    out property <color> accent-hover: mode == Mode.graphite ? #8d97ac
+        : mode == Mode.mono ? #9c9c9c
+        : mode == Mode.midnight ? #5a8dc6
+        : #4752c4;
+
+    out property <color> danger: mode == Mode.light ? #c0392b : #ed4245;
+    out property <color> online: mode == Mode.light ? #1f8b4c : #23a55a;
+
+    // Metrics.
+    out property <length> rail-width: s(76px);
+    out property <length> sidebar-width: s(248px);
+    out property <length> header-height: s(48px);
+    out property <length> row-height: s(34px);
+    out property <length> radius: s(8px);
+    out property <length> gap: s(8px);
+}
+
+// The avatar bubbles. The engine hands each person a `tone` (a small integer
+// derived from their id, so it is the same colour every run); the markup owns
+// the colours, so they follow the palette.
+export global Avatars {
+    out property <[color]> ring: [
+        #5865f2, #3ba55d, #faa61a, #ed4245, #eb459e,
+        #9b59b6, #1abc9c, #e67e22, #2ecc71, #7289da,
+        #e91e63, #00b8d4, #8d6e63, #7e57c2, #26a69a,
+    ];
+
+    public pure function of(tone: int) -> color {
+        return ring[Math.max(0, Math.min(tone, ring.length - 1))];
+    }
+}
