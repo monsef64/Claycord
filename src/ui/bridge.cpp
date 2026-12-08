@@ -384,10 +384,20 @@ void Bridge::build_messages() {
         rows.push_back(note);
     }
 
+    /* Scroll to the bottom for a new message or another channel - but not when
+     * an older page just arrived: that would throw the reader to the end of the
+     * channel they were reading backwards. */
+    char channel[32] = "";
+    state_selected_channel_id(channel, sizeof channel);
+    const std::string newest =
+        (!rows.empty() && !rows.back().note) ? std::string(rows.back().id.str()) : std::string();
+    const bool follow = (std::string(channel) != last_channel_id_) || (newest != last_newest_id_);
+    last_channel_id_ = channel;
+    last_newest_id_ = newest;
+
     ui_->set_messages(std::make_shared<slint::VectorModel<UiMessage>>(std::move(rows)));
-    /* Put the transcript at the bottom: a new message, or a channel switch.
-     * The list clamps this to its own extent. */
-    ui_->set_chat_scroll(1e7f);
+    ui_->set_can_load_older(true);
+    if (follow) ui_->set_chat_scroll(1e7f);
 }
 
 void Bridge::select_guild(int index) {
@@ -446,6 +456,8 @@ void Bridge::send(const std::string &text) {
 }
 
 void Bridge::load_older() {
+    /* The markup lowered can-load-older when it called us; keep it down until
+     * the next rebuild, which happens when the page lands. */
     char channel[32] = "";
     state_selected_channel_id(channel, sizeof channel);
     if (!channel[0] || state_history_end(channel)) return;

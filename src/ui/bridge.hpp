@@ -77,6 +77,10 @@ private:
      * it without searching again. */
     std::vector<int> guild_indexes_;
     int first_server_ = -1;
+    /* What the transcript showed last time, so a rebuild can tell a new message
+     * (scroll to it) from an older page (stay where the reader is). */
+    std::string last_channel_id_;
+    std::string last_newest_id_;
     /* Set while an error the user has not dismissed is on screen. */
     std::string last_error_;
 };

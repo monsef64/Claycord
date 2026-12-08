@@ -34,8 +34,13 @@ export component AppWindow inherits Window {
     // ---- composer / transcript -------------------------------------------
     in-out property <string> composer-text: "";
     // Setting this scrolls the transcript; the bridge raises it on a new
-    // message and on a channel switch.
+    // message and on a channel switch, and leaves it alone when an older page
+    // arrives (nobody wants to be thrown to the bottom while reading history).
     in-out property <length> chat-scroll: 0px;
+
+    // False while a page of history is in flight: the scroll handler below
+    // would otherwise ask again on every frame it stays at the top.
+    in-out property <bool> can-load-older: true;
 
     // ---- login ------------------------------------------------------------
     in-out property <bool> token-mode: true;
@@ -400,9 +405,13 @@ export component AppWindow inherits Window {
                 for msg[idx] in root.messages : MessageItem {
                     msg: msg;
                 }
-                // Reaching the top asks for the next page of history.
+                // Reaching the top asks for the page before the oldest message -
+                // once per page, and only when there is something to scroll.
                 changed content-y => {
-                    if (self.content-y <= 8px && root.messages.length > 0) {
+                    if (self.content-y <= 8px
+                        && root.can-load-older
+                        && self.content-height > self.visible-height + 8px) {
+                        root.can-load-older = false;
                         root.load-older();
                     }
                 }
