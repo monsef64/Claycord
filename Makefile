@@ -95,6 +95,7 @@ COMMON_SRC := \
     src/render.c \
     src/gfx.c \
     src/font.c \
+    src/bidi.c \
     src/emoji.c \
     src/theme.c \
     src/pixfmt.c \

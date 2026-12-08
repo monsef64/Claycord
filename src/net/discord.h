@@ -36,6 +36,10 @@ void discord_fetch_older(const char *channel_id, const char *before_id);
  * GUILD_CREATE is late or never arrives. */
 void discord_fetch_channels(const char *guild_id);
 
+/* Fill the picker's custom emoji list for one guild. Sent when a guild is
+ * opened (the list is per guild and small). */
+void discord_fetch_emojis(const char *guild_id);
+
 /* Send a chat message to a channel (via REST; the gateway echoes it back). */
 void discord_send_message(const char *channel_id, const char *content);
 

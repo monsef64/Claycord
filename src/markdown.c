@@ -9,6 +9,7 @@
  * caller's arena, which keeps per-frame allocation to three exact-sized blocks
  * per text.
  */
+#include "bidi.h"
 #include "markdown.h"
 
 #include "config.h"
@@ -384,6 +385,7 @@ static void parse_blocks(Parser *p, const char *src, int len, int px) {
 /* ---- layout -------------------------------------------------------------- */
 
 typedef struct {
+    const char *text;   /* the source, for direction detection */
     MdRun *laid;
     int laid_count;
     int laid_cap;
@@ -411,6 +413,15 @@ static void finish_line(Layout *l) {
         ln->y = l->y;
         ln->width = l->x;
         ln->height = h;
+        ln->rtl = false;
+        /* The first thing written on the line decides its direction, the same
+         * way the font's own bidi decides the paragraph's. */
+        for (int k = ln->first; k < ln->first + ln->count; k++) {
+            const MdRun *r = &l->laid[k];
+            if (r->len <= 0) continue;
+            if (bidi_paragraph_rtl(l->text + r->start, r->len)) ln->rtl = true;
+            break;
+        }
     }
     l->y += h;
     l->line_first = l->laid_count;
@@ -569,6 +580,7 @@ MdText *md_layout(MdArena *a, const char *src, int len, int px,
     MdLine lines[MD_MAX_LINES];
     Layout l;
     memset(&l, 0, sizeof l);
+    l.text = p.text;
     l.laid = laid;
     l.laid_cap = MD_MAX_LAID;
     l.lines = lines;
@@ -612,6 +624,7 @@ MdText *md_layout(MdArena *a, const char *src, int len, int px,
     t->line_count = l.line_count;
     for (int i = 0; i < t->line_count; i++)
         if (lines_out[i].width > t->width) t->width = lines_out[i].width;
+    t->max_width = max_width;
     t->height = l.y;
     return t;
 }
@@ -667,7 +680,11 @@ void md_draw(const MdText *t, Surface *surf, float x, float y,
             const char *s = t->text + r->start;
             int px = r->px > 0 ? r->px : 15;
             float w = font_measure(px, s, r->len);
-            float rx = x + r->x;
+            /* A right-to-left line starts at the right edge of the column and
+             * grows leftwards, which is what makes Arabic look like Arabic
+             * instead of a left-aligned paragraph of the right words. */
+            float rx = line->rtl ? x + (t->max_width - (r->x + w))
+                                 : x + r->x;
             float line_h = font_line_height(px);
             float baseline = ly + (line->height - line_h) * 0.5f +
                              font_ascent(px);

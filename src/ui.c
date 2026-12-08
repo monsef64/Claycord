@@ -110,6 +110,11 @@ static FieldBox g_box_token, g_box_email, g_box_pass, g_box_mfa, g_box_composer;
 
 #define IMG_MAX 512
 
+/* How dark the lightbox dims the window behind it. Low enough that the rail and
+ * the avatars stay recognisable - they are painted and re-dimmed rather than
+ * skipped - and dark enough that the picture is what the eye lands on. */
+#define PREVIEW_SCRIM_ALPHA 140
+
 /* Attachment limits: four files, 512-byte paths. The list is shared by the
  * paperclip, Ctrl+V of a path, and drag-and-drop, and shown above the
  * composer as chips with a thumbnail when the file is a picture. */
@@ -128,6 +133,7 @@ typedef struct {
     bool fit;       /* letterbox inside the box instead of stretching */
     int inline_max_w;  /* > 0: decode a copy no wider than this (a message
                         * picture, which is drawn small anyway) */
+    bool top;          /* painted above an open scrim: the preview's picture */
 } UIImageSlot;
 
 static UIImageSlot g_img[IMG_MAX];
@@ -400,6 +406,7 @@ static Clay_ElementId img_slot(const char *url, int clip, float radius) {
     g_img[i].radius = radius;
     g_img[i].fit = false;
     g_img[i].inline_max_w = 0;
+    g_img[i].top = false;
     g_img[i].link[0] = '\0';
     str_cpy(g_img[i].url, sizeof g_img[i].url, url ? url : "");
     g_img[i].path[0] = '\0';
@@ -467,7 +474,7 @@ static bool img_ready(const char *url) {
  * is on screen. Clay's own delta is read back every frame (so momentum, drag
  * scrolling and clamping keep working) and then the drawn offset is eased
  * towards it. */
-#define SCROLL_SLOTS 4
+#define SCROLL_SLOTS 5
 
 typedef struct {
     Clay_ElementId id;
@@ -489,6 +496,10 @@ static ScrollState *scroll_track(Clay_ElementId id) {
 
 static bool g_saw_text;
 static bool g_mouse_down_prev;
+
+/* Declared up here because the scroll step needs it: the picker floats over
+ * the window and owns the wheel while the pointer is inside it. */
+static bool g_emoji_open;
 
 static void *g_clay_mem;
 
@@ -610,12 +621,34 @@ static void scroll_step(Platform *p, float dt) {
     }
 
     Clay_Vector2 delta = {0.0f, p->wheel * ui_f(WHEEL_PIXELS)};
+
+    /* The emoji picker floats over the window, and Clay hands the wheel to
+     * every container under the pointer - so a turn over the grid also scrolled
+     * the channel list behind it. When the pointer is over the picker only the
+     * picker scrolls, and the containers behind it are put back where they
+     * were. */
+    bool picker_owns_wheel = false;
+    if (g_emoji_open) {
+        Clay_ElementData pick = Clay_GetElementData(CLAY_ID("EmojiPicker"));
+        if (pick.found &&
+            p->mouse_x >= pick.boundingBox.x &&
+            p->mouse_x <= pick.boundingBox.x + pick.boundingBox.width &&
+            p->mouse_y >= pick.boundingBox.y &&
+            p->mouse_y <= pick.boundingBox.y + pick.boundingBox.height)
+            picker_owns_wheel = true;
+    }
+
     Clay_UpdateScrollContainers(true, delta, dt);
 
     for (int i = 0; i < g_scroll_count; i++) {
         ScrollState *s = &g_scroll[i];
         Clay_ScrollContainerData d = Clay_GetScrollContainerData(s->id);
         if (!d.found || !d.scrollPosition) { s->init = false; continue; }
+        if (picker_owns_wheel && s->id.id != CLAY_ID("EmojiScroll").id) {
+            d.scrollPosition->y = before[i];
+            s->target = s->value = before[i];
+            continue;
+        }
 
         /* Repeated notches accumulate: add Clay's step to the target, not to
          * the (lagging) drawn offset. */
@@ -800,9 +833,12 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 #define ACT_PROFILE_FORGET (ACT_PROFILE + PROFILE_MAX)
 /* Clicking an attached picture: 48..51 open it. */
 #define ACT_ATTACH_PREVIEW 48
-/* Emoji picker: 64..64+EMOJI_PICKER_COUNT-1 insert, then attach/close. */
-#define ACT_EMOJI_INSERT  64
-#define ACT_EMOJI_ATTACH  (ACT_EMOJI_INSERT + 64)
+/* Emoji picker: one action per cell, over the whole keyboard, so the range is
+ * wide and starts above every other action. */
+#define EMOJI_ALL_MAX     2048
+#define EMOJI_CELL_TOTAL  (EMOJI_ALL_MAX + GUILD_EMOJI_MAX)
+#define ACT_EMOJI_INSERT  400
+#define ACT_EMOJI_ATTACH  (ACT_EMOJI_INSERT + EMOJI_CELL_TOTAL + 1)
 #define ACT_EMOJI_CLOSE   (ACT_EMOJI_ATTACH + 1)
 
 /* The message context menu (right click) and the profile card (click on an
@@ -883,7 +919,6 @@ static const char *const EMOJI_PICKER[] = {
     ((int)(sizeof EMOJI_PICKER / sizeof EMOJI_PICKER[0]))
 
 static int g_pending_action;
-static bool g_emoji_open;
 
 /* Saved logins, decrypted once at startup (and after any change). */
 static Profile g_profiles[PROFILE_MAX];
@@ -1747,6 +1782,99 @@ static void embed_block(const Embed *e, float max_w) {
     }
 }
 
+/* ---- big emoji -----------------------------------------------------------
+ * Discord draws a message that is nothing but emoji as emoji, not as text:
+ * three of them fill a line, and the more of them there are, the smaller they
+ * get - a hundred thumbs-up should not be a hundred 40 px pictures. A message
+ * with any other character in it keeps the ordinary text path.
+ */
+typedef struct {
+    Clay_ElementId id;
+    uint32_t cp;
+    int px;
+} BigEmoji;
+
+static BigEmoji g_big_emoji[64];
+static int g_big_emoji_count;
+
+/* Decode one UTF-8 code point; returns the bytes consumed (0 at the end). */
+static int utf8_next(const char *s, uint32_t *out) {
+    const unsigned char *u = (const unsigned char *)s;
+    if (!u[0]) return 0;
+    int n;
+    uint32_t cp;
+    if (u[0] < 0x80) { *out = u[0]; return 1; }
+    else if ((u[0] & 0xE0) == 0xC0) { n = 2; cp = u[0] & 0x1Fu; }
+    else if ((u[0] & 0xF0) == 0xE0) { n = 3; cp = u[0] & 0x0Fu; }
+    else if ((u[0] & 0xF8) == 0xF0) { n = 4; cp = u[0] & 0x07u; }
+    else { *out = 0xFFFD; return 1; }
+    for (int i = 1; i < n; i++) {
+        if ((u[i] & 0xC0) != 0x80) { *out = 0xFFFD; return 1; }
+        cp = (cp << 6) | (u[i] & 0x3Fu);
+    }
+    *out = cp;
+    return n;
+}
+
+/* Is `content` nothing but emoji (and whitespace)? Fills `out` with the code
+ * points to draw and returns how many, or -1 when there is anything else in
+ * the message. Custom emoji are rewritten first, so a message of them lands
+ * here too. */
+static int emoji_only(const char *content, uint32_t *out, int cap) {
+    if (!content || !content[0]) return -1;
+    char rewritten[CONTENT_MAX];
+    emoji_rewrite(content, rewritten, (int)sizeof rewritten);
+
+    int n = 0;
+    const char *p = rewritten;
+    while (*p) {
+        uint32_t cp = 0;
+        int used = utf8_next(p, &cp);
+        if (!used) break;
+        p += used;
+        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') continue;
+        /* Joiners and variation selectors belong to the emoji before them. */
+        if (cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D) continue;
+        if (cp >= 0x1F3FB && cp <= 0x1F3FF) continue;   /* skin tones */
+        if (!emoji_has_picture(cp)) return -1;         /* text: not jumbo */
+        if (n >= cap) return -1;                        /* too many to be jumbo */
+        out[n++] = cp;
+    }
+    return n > 0 ? n : -1;
+}
+
+/* How big one emoji is when a message holds `n` of them. */
+static int emoji_size_for(int n) {
+    if (n <= 3) return 40;
+    if (n <= 6) return 32;
+    if (n <= 12) return 26;
+    if (n <= 24) return 21;
+    return 18;
+}
+
+static void big_emoji_row(const uint32_t *cps, int n) {
+    int px = emoji_size_for(n);
+    float side = ui_f((float)px * 1.15f);
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
+                             .childGap = (uint16_t)ui_f(3),
+                             .padding = {0, 0, ui_f(2), ui_f(2)},
+                             .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                CLAY_ALIGN_Y_CENTER}}}) {
+        for (int i = 0; i < n && g_big_emoji_count < (int)(sizeof g_big_emoji / sizeof g_big_emoji[0]); i++) {
+            Clay_ElementId id = Clay_GetElementIdWithIndex(CLAY_STRING("BigEmoji"),
+                                                           (uint32_t)g_big_emoji_count);
+            CLAY(id, {.layout = {.sizing = {CLAY_SIZING_FIXED(side),
+                                            CLAY_SIZING_FIXED(side)}}}) {
+                /* Pixels come from draw_big_emoji(). */
+            }
+            BigEmoji *b = &g_big_emoji[g_big_emoji_count++];
+            b->id = id;
+            b->cp = cps[i];
+            b->px = px;
+        }
+    }
+}
+
 static void message_row(const Message *m, void *ud) {
     (void)ud;
     char timebuf[16];
@@ -1839,9 +1967,22 @@ static void message_row(const Message *m, void *ud) {
              * keeps the URL out of the transcript: the picture below is the
              * message, exactly as Discord shows it. */
             if (m->content[0] &&
-                !(message_has_media_embed(m) && text_is_only_urls(m->content)))
-                md_block_ex(m->content, (int)ui_f(15), g_msg_text_width,
-                            m->pending);
+                !(message_has_media_embed(m) && text_is_only_urls(m->content))) {
+                uint32_t emo[64];
+                int en = m->pending ? -1 : emoji_only(m->content, emo, 64);
+                /* Without a colour font there is no picture to draw, so the
+                 * text path keeps the characters on screen instead of leaving
+                 * an empty row. Custom emoji come from the image cache and are
+                 * drawn whether or not a font is installed. */
+                if (en > 0 && !emoji_available()) {
+                    for (int k = 0; k < en; k++)
+                        if (!emoji_is_custom(emo[k])) { en = -1; break; }
+                }
+                if (en > 0) big_emoji_row(emo, en);
+                else
+                    md_block_ex(m->content, (int)ui_f(15), g_msg_text_width,
+                                m->pending);
+            }
 
             if (m->attachment_count > 0 || m->embed_count > 0) {
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
@@ -2094,34 +2235,211 @@ static void theme_option(const char *label, const char *mode, int action) {
     }
 }
 
-/* ---- emoji picker -------------------------------------------------------- */
+/* ---- emoji picker --------------------------------------------------------
+ * The + button opens the whole keyboard, not a fixed palette: the custom emoji
+ * of the server come first - that is the part a fixed list could never have -
+ * and behind them is every emoji the colour font can actually draw, which is
+ * about 1400 of them on a normal Noto build. The grid scrolls, because a list
+ * that long is a list you scroll.
+ *
+ * A cell is a text element holding one code point: custom emoji are inserted
+ * as <:name:id> into the message, but drawn here as the private-use code point
+ * emoji_rewrite() gives them, which the text pipeline already knows how to
+ * paint as a picture.
+ */
+
+/* Clay keeps the pointer it is handed until the frame is drawn, so every cell
+ * owns its own small string - a rotating buffer would have the whole grid
+ * showing the last few emoji written. */
+static char g_cell_text[EMOJI_CELL_TOTAL][8];
+
+static char *u8(uint32_t cp) {
+    static char scratch[8];
+    char *out = scratch;
+    int n = 0;
+    if (cp < 0x80) {
+        out[n++] = (char)cp;
+    } else if (cp < 0x800) {
+        out[n++] = (char)(0xC0 | (cp >> 6));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out[n++] = (char)(0xE0 | (cp >> 12));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        out[n++] = (char)(0xF0 | (cp >> 18));
+        out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    }
+    out[n] = '\0';
+    return out;
+}
+
+/* Every emoji this machine can draw, in keyboard order. Built once, lazily:
+ * it depends on which colour font was found, which is known by the time the
+ * first frame is built. */
+static uint32_t g_emoji_all[EMOJI_ALL_MAX];
+static int g_emoji_all_count;
+static bool g_emoji_all_built;
+
+static void emoji_all_build(void) {
+    if (g_emoji_all_built) return;
+    g_emoji_all_built = true;
+    g_emoji_all_count = emoji_unicode_list(g_emoji_all, EMOJI_ALL_MAX);
+    if (g_emoji_all_count > 0) return;
+
+    /* No colour font: fall back to the fixed palette, decoded once, so the
+     * picker still offers something rather than an empty box. */
+    for (int i = 0; i < EMOJI_PICKER_COUNT && i < EMOJI_ALL_MAX; i++) {
+        const unsigned char *s = (const unsigned char *)EMOJI_PICKER[i];
+        uint32_t cp = 0;
+        if (s[0] < 0x80) cp = s[0];
+        else if ((s[0] & 0xE0) == 0xC0) cp = ((uint32_t)(s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+        else if ((s[0] & 0xF0) == 0xE0)
+            cp = ((uint32_t)(s[0] & 0x0F) << 12) |
+                 ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        else
+            cp = ((uint32_t)(s[0] & 0x07) << 18) |
+                 ((uint32_t)(s[1] & 0x3F) << 12) |
+                 ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        g_emoji_all[g_emoji_all_count++] = cp;
+    }
+}
+
+/* The custom emoji of the open guild, ready to draw: the token that goes into
+ * the message and the code point that draws it. Rebuilt whenever the list the
+ * network thread delivered changes. */
+typedef struct {
+    char token[96];
+    uint32_t cp;
+} PickerCustom;
+
+static PickerCustom g_pick_custom[GUILD_EMOJI_MAX];
+static int g_pick_custom_count;
+static unsigned long g_pick_custom_version = (unsigned long)-1;
+
+static void picker_custom_sync(void) {
+    unsigned long v = state_version();
+    if (v == g_pick_custom_version) return;
+    g_pick_custom_version = v;
+    g_pick_custom_count = 0;
+
+    int n = state_guild_emoji_count();
+    for (int i = 0; i < n && g_pick_custom_count < GUILD_EMOJI_MAX; i++) {
+        const GuildEmoji *e = state_guild_emoji(i);
+        if (!e) continue;
+        char token[96], rewritten[96];
+        snprintf(token, sizeof token, "<%s:%s:%s>", e->animated ? "a" : "",
+                 e->name, e->id);
+        if (!emoji_rewrite(token, rewritten, (int)sizeof rewritten)) continue;
+        /* The rewritten form is exactly one private-use code point. */
+        uint32_t cp = 0;
+        const unsigned char *s = (const unsigned char *)rewritten;
+        if ((s[0] & 0xF0) == 0xE0)
+            cp = ((uint32_t)(s[0] & 0x0F) << 12) |
+                 ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        if (!emoji_is_custom(cp)) continue;
+        PickerCustom *p = &g_pick_custom[g_pick_custom_count++];
+        str_cpy(p->token, sizeof p->token, token);
+        p->cp = cp;
+    }
+}
+
+/* UTF-8 of `cp`, written into the cell's own buffer (see u8()). */
+static const char *u8_cell(int idx, uint32_t cp) {
+    if (idx < 0 || idx >= EMOJI_CELL_TOTAL) return u8(cp);
+    char *out = g_cell_text[idx];
+    int n = 0;
+    if (cp < 0x80) {
+        out[n++] = (char)cp;
+    } else if (cp < 0x800) {
+        out[n++] = (char)(0xC0 | (cp >> 6));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out[n++] = (char)(0xE0 | (cp >> 12));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        out[n++] = (char)(0xF0 | (cp >> 18));
+        out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+    }
+    out[n] = '\0';
+    return out;
+}
+
+/* What clicking cell `idx` puts in the message: the token for a custom emoji,
+ * the character itself for a Unicode one. Used by the click handler and by
+ * --self-test, so the two cannot disagree. */
+static const char *picker_insert_text(int idx) {
+    static char buf[96];
+    picker_custom_sync();
+    if (idx >= 0 && idx < g_pick_custom_count)
+        return g_pick_custom[idx].token;
+    int k = idx - g_pick_custom_count;
+    if (k < 0 || k >= g_emoji_all_count) return "";
+    uint32_t cp = g_emoji_all[k];
+    int n = 0;
+    if (cp < 0x80) {
+        buf[n++] = (char)cp;
+    } else if (cp < 0x800) {
+        buf[n++] = (char)(0xC0 | (cp >> 6));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        buf[n++] = (char)(0xE0 | (cp >> 12));
+        buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        buf[n++] = (char)(0xF0 | (cp >> 18));
+        buf[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = (char)(0x80 | (cp & 0x3F));
+    }
+    buf[n] = '\0';
+    return buf;
+}
 
 /* One key in the grid: a hit box that records the chosen index. */
-static void emoji_cell(int idx) {
+static void emoji_cell(int idx, uint32_t cp, bool custom) {
     CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("EmojiCell"), (uint32_t)idx), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(34)),
                               CLAY_SIZING_FIXED(ui_f(34))},
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
-        .backgroundColor = slot(T_BG_HOVER),
+        .backgroundColor = custom ? slot(T_ACCENT_SOFT) : (Clay_Color){0, 0, 0, 0},
         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6))}) {
         Clay_OnHover(on_hover, (void *)(intptr_t)(ACT_EMOJI_INSERT + idx));
-        CLAY_TEXT(DSTR(EMOJI_PICKER[idx]), CLAY_TEXT_CONFIG(
+        CLAY_TEXT(DSTR(u8_cell(idx, cp)), CLAY_TEXT_CONFIG(
             {.fontSize = (uint16_t)ui_f(20),
              .textColor = slot(T_TEXT_BRIGHT)}));
     }
 }
 
-/* The + button opens this above the composer: a grid of emoji, and the file
+/* The + button opens this above the composer: the keyboard, and the file
  * picker that used to live on the button itself. Floating with
  * CLAY_ATTACH_TO_ELEMENT_WITH_ID puts it directly over the button and the
  * pointer is captured, so a click can never leak through to a message. */
 static void build_emoji_picker(void) {
     if (!g_emoji_open) return;
+    emoji_all_build();
+    picker_custom_sync();
 
     float cell = ui_f(34);
     float gap = ui_f(4);
     float pad = ui_f(10);
     float width = pad * 2.0f + cell * 8.0f + gap * 7.0f;
+
+    int total = g_pick_custom_count + g_emoji_all_count;
+    int rows = (total + 7) / 8;
+    if (rows < 1) rows = 1;
+    if (rows > 9) rows = 9;       /* about 350 px: a keyboard, not a web page */
+    float grid_h = (float)rows * (cell + gap) - gap;
+
+    static bool tracked;
+    if (!tracked) {
+        if (scroll_track(CLAY_ID("EmojiScroll"))) tracked = true;
+    }
 
     CLAY(CLAY_ID("EmojiPicker"), {
         .layout = {.sizing = {CLAY_SIZING_FIXED(width), CLAY_SIZING_FIT(0)},
@@ -2139,27 +2457,44 @@ static void build_emoji_picker(void) {
         .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
                                             CLAY_SIZING_FIXED(ui_f(18))},
+                                 .childGap = (uint16_t)ui_f(6),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                     CLAY_ALIGN_Y_CENTER}}}) {
             CLAY_TEXT(CLAY_STRING("Emoji"), CLAY_TEXT_CONFIG(
                 {.fontSize = (uint16_t)ui_f(12),
                  .textColor = slot(T_TEXT_MUTED)}));
+            if (g_pick_custom_count > 0) {
+                CLAY_TEXT(DSTR(fs("%d custom", g_pick_custom_count)),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
+                                            .textColor = slot(T_ACCENT_SOFT)}));
+            }
         }
 
-        for (int row = 0; row * 8 < EMOJI_PICKER_COUNT; row++) {
-            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(0),
-                                                CLAY_SIZING_FIXED(cell)},
-                                     .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                                     .childGap = (uint16_t)gap}}) {
-                for (int col = 0; col < 8; col++) {
-                    int idx = row * 8 + col;
-                    if (idx >= EMOJI_PICKER_COUNT) break;
-                    emoji_cell(idx);
+        CLAY(CLAY_ID("EmojiScroll"), {
+            .layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                  CLAY_SIZING_FIXED(grid_h)},
+                       .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                       .childGap = (uint16_t)gap},
+            .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
+            for (int row = 0; row * 8 < total; row++) {
+                CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(0),
+                                                    CLAY_SIZING_FIXED(cell)},
+                                         .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                                         .childGap = (uint16_t)gap}}) {
+                    for (int col = 0; col < 8; col++) {
+                        int idx = row * 8 + col;
+                        if (idx >= total) break;
+                        if (idx < g_pick_custom_count)
+                            emoji_cell(idx, g_pick_custom[idx].cp, true);
+                        else
+                            emoji_cell(idx, g_emoji_all[idx - g_pick_custom_count],
+                                       false);
+                    }
                 }
             }
         }
 
-        /* The file picker lives here now, under the emoji: one button, two
+        /* The file picker lives here now, under the keyboard: one button, two
          * kinds of thing to add to a message. */
         CLAY(CLAY_ID("EmojiAttach"), {
             .layout = {.sizing = {CLAY_SIZING_GROW(0),
@@ -2195,7 +2530,10 @@ static void build_preview(void) {
     }
 
     int iw = 0, ih = 0;
-    ImageId id = remote ? image_request(g_preview_url) : image_load_file(g_preview);
+    /* The preview is the one place that wants the whole picture: the inline
+     * copy in the transcript is deliberately small. */
+    ImageId id = remote ? image_request_full(g_preview_url)
+                        : image_load_file_full(g_preview);
     int frame = id > 0 ? image_frame_at(id, platform_time() * 1000.0) : 0;
     const unsigned char *px = id > 0 ? image_frame_pixels(id, frame, &iw, &ih)
                                      : NULL;
@@ -2230,6 +2568,19 @@ static void build_preview(void) {
     }
     g_preview_pic = pic;
     g_preview_has_pic = have_pic;
+    /* The preview's own picture is the one thing that must be painted *over*
+     * the dimming scrim; everything else stays under it. */
+    if (have_pic && g_img_count > 0) {
+        int last = g_img_count - 1;
+        if (g_img[last].id.id == pic.id && g_img[last].id.offset == pic.offset)
+            g_img[last].top = true;
+        else
+            for (int i = g_img_count - 1; i >= 0; i--)
+                if (g_img[i].id.id == pic.id && g_img[i].id.offset == pic.offset) {
+                    g_img[i].top = true;
+                    break;
+                }
+    }
 
     CLAY(CLAY_ID("PreviewOverlay"), {
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)},
@@ -2237,7 +2588,7 @@ static void build_preview(void) {
                    .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER},
                    .childGap = (uint16_t)ui_f(10)},
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {0, 0}, .zIndex = 45},
-        .backgroundColor = {0, 0, 0, 200}}) {
+        .backgroundColor = {0, 0, 0, PREVIEW_SCRIM_ALPHA}}) {
         if (have_pic) {
             CLAY(pic, {.layout = {.sizing = {CLAY_SIZING_FIXED(dw),
                                              CLAY_SIZING_FIXED(dh)}},
@@ -3194,13 +3545,13 @@ static void apply_actions(void) {
     }
 
     if (g_pending_action >= ACT_EMOJI_INSERT &&
-        g_pending_action < ACT_EMOJI_INSERT + EMOJI_PICKER_COUNT) {
+        g_pending_action < ACT_EMOJI_INSERT + EMOJI_CELL_TOTAL) {
         int i = g_pending_action - ACT_EMOJI_INSERT;
-        if (i >= 0 && i < EMOJI_PICKER_COUNT) {
+        const char *text = picker_insert_text(i);
+        if (text && text[0]) {
             /* Insert at the caret, replacing a selection: the picker adds to
              * what is being written rather than starting over. */
-            insert_text(&g_tf_composer, g_composer, CONTENT_MAX,
-                        EMOJI_PICKER[i]);
+            insert_text(&g_tf_composer, g_composer, CONTENT_MAX, text);
             g_focus = F_COMPOSER;
             g_focus_requested = true;
         }
@@ -3311,7 +3662,12 @@ static void apply_actions(void) {
              * missing; ask REST directly so the sidebar fills in on click. */
             char gid[32];
             state_selected_guild_id(gid, sizeof gid);
-            if (gid[0] && strncmp(gid, "__", 2) != 0) discord_fetch_channels(gid);
+            if (gid[0] && strncmp(gid, "__", 2) != 0) {
+                discord_fetch_channels(gid);
+                /* The picker's custom emoji are per guild: ask for them when
+                 * the guild is opened, not when the picker is. */
+                discord_fetch_emojis(gid);
+            }
 
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
@@ -3512,6 +3868,15 @@ bool ui_init(Platform *p) {
      * message in the open channel, so the greyed-out row can be captured. */
     const char *pending_env = getenv("CLAYCORD_UI_PENDING");
     if (pending_env && pending_env[0] && pending_env[0] != '0') g_test_pending = 1;
+
+    /* Screenshot hook: CLAYCORD_UI_COMPOSER=text fills the input, which is how
+     * a right-to-left sentence is captured without a keyboard. */
+    const char *composer_env = getenv("CLAYCORD_UI_COMPOSER");
+    if (composer_env && composer_env[0]) {
+        str_cpy(g_composer, sizeof g_composer, composer_env);
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        g_focus = F_COMPOSER;
+    }
 
     const char *preview_env = getenv("CLAYCORD_UI_PREVIEW");
     if (preview_env && preview_env[0] && preview_env[0] != '0') {
@@ -3783,8 +4148,16 @@ static void draw_images(void) {
         if (!d.found) continue;
         /* A scrim owns the window: only the preview's own picture (which is
          * not clipped to the conversation) is painted through it. */
-        if (scrim_open() && g_img[i].clip != IMG_CLIP_NONE) continue;
-        if (overlay_covers(&d.boundingBox)) continue;
+        /* Three different overlays, three different rules. A menu or a card
+         * owns only its own rectangle, and whatever it covers stays covered.
+         * The settings sheet is opaque and fills the middle of the window, so
+         * nothing is painted over it. The lightbox only dims the window, so
+         * the pictures behind it are painted and then dimmed back down - that
+         * is why the server icons no longer vanish when a picture is opened. */
+        bool preview_scrim = g_preview[0] != '\0' || g_preview_url[0] != '\0';
+        if (!preview_scrim && scrim_open()) continue;
+        if (overlay_covers(&d.boundingBox) && !g_img[i].top) continue;
+        bool under_scrim = preview_scrim && !g_img[i].top;
 
         ImageId id = g_img[i].path[0]
                          ? image_load_file(g_img[i].path)
@@ -3848,6 +4221,14 @@ static void draw_images(void) {
         }
 
         gfx_image(&surf, dx, dy, dw, dh, px, w, h, radius);
+        /* Pictures are painted after Clay, so one that belongs *behind* an open
+         * scrim has to have the scrim put back on top of it - otherwise the
+         * server icons and avatars would either vanish (they used to be skipped
+         * outright) or float, undimmed, over the lightbox. */
+        if (under_scrim)
+            gfx_rect(&surf, d.boundingBox.x, d.boundingBox.y,
+                     d.boundingBox.width, d.boundingBox.height,
+                     gfx_color(0, 0, 0, PREVIEW_SCRIM_ALPHA));
         if (clipped) gfx_scissor_pop();
     }
 }
@@ -3878,6 +4259,35 @@ static void draw_markdown(void) {
         if (overlay_covers(&d.boundingBox)) continue;
         md_draw(g_md[i].text, &surf, d.boundingBox.x, d.boundingBox.y,
                 g_md[i].muted ? &grey : &colors);
+    }
+    if (clipped) gfx_scissor_pop();
+}
+
+/* Paint the big emoji reserved by big_emoji_row(). Same rule as the pictures:
+ * after Clay, clipped to the conversation, and skipped under a menu. */
+static void draw_big_emoji(void) {
+    if (g_big_emoji_count == 0) return;
+    Surface surf = platform_surface(g_pl);
+    Clay_ElementData messages = Clay_GetElementData(CLAY_ID("Messages"));
+    bool clipped = false;
+    if (messages.found) {
+        gfx_scissor_push((int)floorf(messages.boundingBox.x),
+                         (int)floorf(messages.boundingBox.y),
+                         (int)ceilf(messages.boundingBox.width),
+                         (int)ceilf(messages.boundingBox.height));
+        clipped = true;
+    }
+    for (int i = 0; i < g_big_emoji_count; i++) {
+        Clay_ElementData d = Clay_GetElementData(g_big_emoji[i].id);
+        if (!d.found) continue;
+        if (overlay_covers(&d.boundingBox)) continue;
+        EmojiPixels ep;
+        if (!emoji_pixels(g_big_emoji[i].cp, g_big_emoji[i].px, &ep)) continue;
+        float bx = d.boundingBox.x, by = d.boundingBox.y;
+        float bw = d.boundingBox.width, bh = d.boundingBox.height;
+        float side = bw < bh ? bw : bh;
+        gfx_image(&surf, bx + (bw - side) * 0.5f, by + (bh - side) * 0.5f,
+                  side, side, ep.rgba, ep.w, ep.h, 0.0f);
     }
     if (clipped) gfx_scissor_pop();
 }
@@ -4021,6 +4431,48 @@ bool ui_need_frame(Platform *p) {
     return false;
 }
 
+/* ---- image prefetch ------------------------------------------------------
+ * Nearly every picture the client shows is the head of a CDN URL that the
+ * transcript builds for a row. The cache is asked for one when the row is laid
+ * out - but rows only exist while they are on screen, so a picture was
+ * requested the first time it scrolled into view and arrived a frame or two
+ * later, as a grey box. That is the "lazy image loading" that made a channel
+ * feel slow to read.
+ *
+ * So the pictures of the open channel are requested the moment the channel
+ * opens (and whenever the model changes), not when their row happens to be
+ * built: the worker pool downloads them while the reader is still at the
+ * bottom, and by the time the row is built the pixels are in the cache. The
+ * request is a hash lookup after the first call, so re-running this is cheap.
+ */
+static unsigned long g_prefetch_version = (unsigned long)-1;
+
+static void prefetch_message(const Message *m, void *userdata) {
+    (void)userdata;
+    if (m->author_avatar[0] && m->author_id[0]) {
+        char url[320];
+        snprintf(url, sizeof url, "%s/avatars/%s/%s.png?size=64",
+                 DISCORD_CDN_BASE, m->author_id, m->author_avatar);
+        image_request(url);
+    }
+    for (int i = 0; i < m->attachment_count; i++) {
+        const Attachment *a = &m->attachments[i];
+        if (!attachment_is_image(a) || !a->url[0]) continue;
+        image_request_scaled(a->url, INLINE_IMAGE_MAX_W);
+    }
+    for (int i = 0; i < m->embed_count; i++)
+        if (m->embeds[i].image_url[0])
+            image_request_scaled(m->embeds[i].image_url, INLINE_IMAGE_MAX_W);
+}
+
+static void prefetch_channel_images(void) {
+    unsigned long v = state_version();
+    if (v == g_prefetch_version) return;
+    g_prefetch_version = v;
+    if (!g_app.logged_in) return;
+    state_for_each_message(prefetch_message, NULL);
+}
+
 void ui_frame(Platform *p, float dt) {
     g_pl = p;
     g_time += dt;
@@ -4054,6 +4506,8 @@ void ui_frame(Platform *p, float dt) {
             g_ctx_reactions = false;
         }
     }
+
+    prefetch_channel_images();
 
     if (p->mouse_pressed) g_mouse_down_prev = true;
     if (!p->mouse_down) g_mouse_down_prev = false;
@@ -4132,8 +4586,22 @@ void ui_frame(Platform *p, float dt) {
     /* The wheel only reaches the container under the pointer, so the test hook
      * parks the pointer over the middle of the window first. */
     if (g_test_wheel != 0.0f && g_test_wheel_frames < g_test_wheel_limit) {
-        p->mouse_x = (float)p->width * 0.6f;
-        p->mouse_y = (float)p->height * 0.5f;
+        /* CLAYCORD_UI_WHEEL_AT="x,y" puts the wheel over a particular spot -
+         * the emoji grid, say - instead of the middle of the transcript. */
+        const char *at = getenv("CLAYCORD_UI_WHEEL_AT");
+        if (at && at[0]) {
+            float wx = 0, wy = 0;
+            if (sscanf(at, "%f,%f", &wx, &wy) == 2) {
+                p->mouse_x = wx;
+                p->mouse_y = wy;
+            } else {
+                p->mouse_x = (float)p->width * 0.6f;
+                p->mouse_y = (float)p->height * 0.5f;
+            }
+        } else {
+            p->mouse_x = (float)p->width * 0.6f;
+            p->mouse_y = (float)p->height * 0.5f;
+        }
         p->wheel = g_test_wheel;
         g_test_wheel_frames++;
         fprintf(stderr, "ui: test wheel %.1f on frame %d\n", g_test_wheel,
@@ -4174,6 +4642,7 @@ void ui_frame(Platform *p, float dt) {
     strpool_reset();
     md_arena_reset(&g_md_arena);
     g_img_count = 0;
+    g_big_emoji_count = 0;
     g_md_count = 0;
     g_msg_count = 0;
     g_anim_visible = false;
@@ -4194,6 +4663,7 @@ void ui_frame(Platform *p, float dt) {
 
     cache_boxes();
     draw_images();
+    draw_big_emoji();
     draw_markdown();
     draw_fields();
     reveal_composite(&surf, dt);
@@ -4828,7 +5298,7 @@ bool ui_selftest(void) {
                 p.mouse_pressed = false;
                 p.mouse_down = false;
                 ui_frame(&p, dt);
-                if (strcmp(g_composer, EMOJI_PICKER[0]) != 0) {
+                if (strcmp(g_composer, picker_insert_text(0)) != 0) {
                     fprintf(stderr, "ui: clicking an emoji did not insert it ('%s')\n",
                             g_composer);
                     ok = false;
@@ -4844,7 +5314,7 @@ bool ui_selftest(void) {
                 fprintf(stderr, "ui: Escape did not close the emoji picker\n");
                 ok = false;
             }
-            if (strcmp(g_composer, EMOJI_PICKER[0]) != 0) {
+            if (strcmp(g_composer, picker_insert_text(0)) != 0) {
                 fprintf(stderr, "ui: closing the picker changed the composer\n");
                 ok = false;
             }
@@ -5197,6 +5667,62 @@ bool ui_selftest(void) {
         }
     }
 
+    /* 6g. Emoji as content: a message that is nothing but emoji is drawn as
+     * pictures (bigger ones when there are few), a message with any text in it
+     * is not, and a custom emoji of the server shows up in the picker as a
+     * token that goes into the message. */
+    {
+        uint32_t emo[8];
+        int two = emoji_only("\xF0\x9F\x98\x80\xF0\x9F\x98\x80", emo, 8);
+        if (two != 2) {
+            fprintf(stderr, "ui: an emoji-only message was not recognised (%d)\n", two);
+            ok = false;
+        }
+        if (emoji_only("hi \xF0\x9F\x98\x80", emo, 8) != -1) {
+            fprintf(stderr, "ui: a message with text in it became jumbo\n");
+            ok = false;
+        }
+        if (emoji_size_for(1) <= emoji_size_for(40)) {
+            fprintf(stderr, "ui: many emoji did not get smaller\n");
+            ok = false;
+        }
+
+        /* The demo carries an emoji-only row. With a colour font it must come
+         * out as pictures; without one the row has to fall back to text rather
+         * than drawing nothing. */
+        ui_frame(&p, dt);
+        ui_frame(&p, dt);
+        if (emoji_available() && g_big_emoji_count <= 0) {
+            fprintf(stderr, "ui: no emoji were drawn as pictures\n");
+            ok = false;
+        }
+        if (!emoji_available() && g_big_emoji_count > 0) {
+            fprintf(stderr, "ui: jumbo emoji without a colour font\n");
+            ok = false;
+        }
+
+        /* A custom emoji delivered by the network thread becomes a picker cell
+         * whose text is the token Discord understands. */
+        GuildEmoji e;
+        memset(&e, 0, sizeof e);
+        str_cpy(e.id, sizeof e.id, "123456789012345678");
+        str_cpy(e.name, sizeof e.name, "kekw");
+        state_set_guild_emojis("g1", &e, 1);
+        picker_custom_sync();
+        if (g_pick_custom_count != 1 ||
+            strcmp(picker_insert_text(0), "<:kekw:123456789012345678>") != 0) {
+            fprintf(stderr, "ui: a custom emoji did not reach the picker ('%s')\n",
+                    picker_insert_text(0));
+            ok = false;
+        }
+        state_set_guild_emojis("g1", NULL, 0);
+        picker_custom_sync();
+        if (g_pick_custom_count != 0) {
+            fprintf(stderr, "ui: the custom emoji list did not clear\n");
+            ok = false;
+        }
+    }
+
     /* 7. An idle window must stop redrawing, and any input must wake it up
      * again. Without this the loop is back to compositing the same frame
      * sixty times a second. */
@@ -5257,7 +5783,7 @@ bool ui_selftest(void) {
     if (ok)
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
                "settings, reply, attach, preview, drop hint, link paste, "
-               "pending send, context menu, profile card, idle, reveal)\n");
+               "pending send, context menu, profile card, emoji, idle, reveal)\n");
     return ok;
 }
 

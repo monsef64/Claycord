@@ -31,8 +31,15 @@
 
 #define IMAGE_MAX      192
 #define IMAGE_URL_MAX  1024
-#define IMAGE_QUEUE    128
+#define IMAGE_QUEUE    256
+#define IMAGE_WORKERS  4
 #define IMAGE_MAX_FRAMES 96
+
+/* The decoder's ceiling. A message picture is drawn at a few hundred pixels,
+ * so 1024 is plenty and keeps the cache small; the preview gets 2560, which is
+ * full size for everything short of a 4K screenshot. */
+#define INLINE_MAXDIM 1024
+#define FULL_MAXDIM   2560
 
 enum { IMG_FREE = 0, IMG_QUEUED, IMG_LOADING, IMG_READY, IMG_FAILED };
 
@@ -52,10 +59,11 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Bumped when a picture becomes drawable (see image_generation()). */
 static unsigned long g_generation;
 static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
-static pthread_t       g_thread;
+static pthread_t       g_threads[IMAGE_WORKERS];
+static int             g_thread_count;
 static bool            g_thread_live;
 static bool            g_stop;
-static bool            g_worker_done;
+static int             g_workers_alive;
 
 static char g_queue[IMAGE_QUEUE][IMAGE_URL_MAX];
 static int  g_q_head, g_q_tail;
@@ -255,12 +263,16 @@ typedef struct {
 static FileEntry g_files[32];
 static int g_file_count;
 
-ImageId image_load_file(const char *path) {
+static ImageId load_file_at(const char *path, int maxdim) {
     if (!path || !path[0]) return 0;
+
+    char key[640];
+    if (maxdim > INLINE_MAXDIM) snprintf(key, sizeof key, "%s#full", path);
+    else str_cpy(key, sizeof key, path);
 
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_file_count; i++) {
-        if (strcmp(g_files[i].path, path) == 0) {
+        if (strcmp(g_files[i].path, key) == 0) {
             ImageId id = g_files[i].id;
             pthread_mutex_unlock(&g_mu);
             return id;
@@ -280,15 +292,24 @@ ImageId image_load_file(const char *path) {
         fclose(f);
         /* Screenshots, pasted pictures and GIFs all come through the same
          * decoder; a JPEG previews just like a PNG now. */
-        id = decode_image(buf, (int)len, 1024);
+        id = decode_image(buf, (int)len, maxdim);
     }
 
     pthread_mutex_lock(&g_mu);
     FileEntry *e = &g_files[g_file_count++];
-    str_cpy(e->path, sizeof e->path, path);
+    str_cpy(e->path, sizeof e->path, key);
     e->id = id;
     pthread_mutex_unlock(&g_mu);
     return id;
+}
+
+ImageId image_load_file(const char *path) {
+    return load_file_at(path, INLINE_MAXDIM);
+}
+
+/* The preview's copy: no downscale, so "full size" means full size. */
+ImageId image_load_file_full(const char *path) {
+    return load_file_at(path, FULL_MAXDIM);
 }
 
 /* ---- worker -------------------------------------------------------------- */
@@ -309,14 +330,49 @@ static bool queue_pop(char *out) {
 /* The cache is keyed by a string. A scaled copy (see image_request_scaled())
  * is keyed "<url>#w<max>": the worker strips that suffix before the request and
  * shrinks what it decoded, so the slot only ever holds the small picture. */
-static int key_max_width(const char *key, const char **url_out) {
-    const char *hash = strrchr(key, '#');
-    if (!hash || hash[1] != 'w') { *url_out = key; return 0; }
-    int w = atoi(hash + 2);
-    if (w <= 0) { *url_out = key; return 0; }
-    *url_out = key;
-    return w;
+/* A cache key may carry a suffix: "<url>#w<N>" for an inline copy that only
+ * needs N pixels of width, "<url>#full" for the preview, which wants all the
+ * resolution the decoder will give. The suffix must never reach the network -
+ * it used to, which is why a message picture was requested as
+ * ".../pic.png#w720" and answered 404. Returns the width limit (0 = full),
+ * writes the real URL into `out` and reports a "#full" request in *full. */
+static int key_split(const char *key, char *out, size_t out_sz, bool *full) {
+    *full = false;
+    size_t n = strlen(key);
+    const char *hash = NULL;
+    if (n > 2) {
+        for (size_t i = n - 2; i > 0; i--)
+            if (key[i] == '#' && (key[i + 1] == 'w' || key[i + 1] == 'f')) {
+                hash = key + i;
+                break;
+            }
+    }
+    if (!hash) {
+        str_cpy(out, out_sz, key);
+        return 0;
+    }
+    if (hash[1] == 'w') {
+        int w = atoi(hash + 2);
+        if (w > 0) {
+            size_t len = (size_t)(hash - key);
+            if (len >= out_sz) len = out_sz - 1;
+            memcpy(out, key, len);
+            out[len] = '\0';
+            return w;
+        }
+    } else if (strcmp(hash, "#full") == 0) {
+        size_t len = (size_t)(hash - key);
+        if (len >= out_sz) len = out_sz - 1;
+        memcpy(out, key, len);
+        out[len] = '\0';
+        *full = true;
+        return 0;
+    }
+    str_cpy(out, out_sz, key);
+    return 0;
 }
+
+
 
 /* Box filter: average each source block into one destination pixel. */
 static unsigned char *downscale_rgba(const unsigned char *src, int w, int h,
@@ -361,8 +417,9 @@ static void *worker(void *arg) {
     (void)arg;
     char url[IMAGE_URL_MAX];
     while (queue_pop(url)) {
-        const char *fetch_url = url;
-        int max_w = key_max_width(url, &fetch_url);
+        char fetch_url[IMAGE_URL_MAX];
+        bool full = false;
+        int max_w = key_split(url, fetch_url, sizeof fetch_url, &full);
         const char *hdrs[] = {"Accept: image/png,image/*",
                               "User-Agent: " DISCORD_USER_AGENT};
         HttpResponse r;
@@ -375,7 +432,9 @@ static void *worker(void *arg) {
             png_len = (int)r.body_len;
         }
 
-        ImageId id = png ? image_load_png(png, png_len) : 0;
+        ImageId id = png ? decode_image(png, png_len,
+                                        full ? FULL_MAXDIM : INLINE_MAXDIM)
+                         : 0;
         http_response_free(&r);
 
         pthread_mutex_lock(&g_mu);
@@ -427,8 +486,7 @@ static void *worker(void *arg) {
     }
 
     pthread_mutex_lock(&g_mu);
-    g_worker_done = true;
-    pthread_cond_broadcast(&g_cv);
+    if (--g_workers_alive <= 0) pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
     return NULL;
 }
@@ -438,15 +496,32 @@ static void *worker(void *arg) {
 void image_init(void) {
     pthread_mutex_lock(&g_mu);
     bool start = !g_thread_live;
-    if (start) g_thread_live = true;
+    if (start) {
+        g_thread_live = true;
+        g_thread_count = 0;
+        g_workers_alive = 0;
+    }
     pthread_mutex_unlock(&g_mu);
     if (!start) return;
-    if (pthread_create(&g_thread, NULL, worker, NULL) != 0) {
+
+    /* A pool, not one thread: a channel full of screenshots used to arrive one
+     * picture per round trip, in the order they were asked for, which is what
+     * "images take forever to show up" was. Four downloads in flight is enough
+     * to fill the cache of a screenful before the reader gets there, and every
+     * worker shares the one queue. */
+    for (int i = 0; i < IMAGE_WORKERS; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, worker, NULL) != 0) break;
         pthread_mutex_lock(&g_mu);
-        g_thread_live = false;
+        g_threads[g_thread_count++] = t;
+        g_workers_alive++;
         pthread_mutex_unlock(&g_mu);
-        fprintf(stderr, "claycord: could not start the image thread\n");
     }
+    pthread_mutex_lock(&g_mu);
+    int started = g_thread_count;
+    if (started == 0) g_thread_live = false;
+    pthread_mutex_unlock(&g_mu);
+    if (started == 0) fprintf(stderr, "claycord: could not start the image threads\n");
 }
 
 void image_shutdown(void) {
@@ -456,22 +531,28 @@ void image_shutdown(void) {
     pthread_cond_broadcast(&g_cv);
 
     /* A download in flight can sit in a 10 s socket timeout; quitting must not
-     * wait for it. Give the worker two seconds, then leave it detached - the
-     * process is on its way out anyway. */
+     * wait for it. Give the pool two seconds, then leave what is left detached
+     * - the process is on its way out anyway. */
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 2;
-    while (!g_worker_done) {
+    while (g_workers_alive > 0) {
         if (pthread_cond_timedwait(&g_cv, &g_mu, &deadline) != 0) break;
     }
-    bool joined = g_worker_done;
+    bool joined = g_workers_alive == 0;
+    int n = g_thread_count;
+    pthread_t threads[IMAGE_WORKERS];
+    memcpy(threads, g_threads, sizeof threads);
     pthread_mutex_unlock(&g_mu);
 
-    if (joined) pthread_join(g_thread, NULL);
-    else pthread_detach(g_thread);
+    for (int i = 0; i < n; i++) {
+        if (joined) pthread_join(threads[i], NULL);
+        else pthread_detach(threads[i]);
+    }
 
     pthread_mutex_lock(&g_mu);
-    g_worker_done = false;
+    g_workers_alive = 0;
+    g_thread_count = 0;
     for (int i = 1; i < IMAGE_MAX; i++) {
         free(g_slots[i].px);
         free(g_slots[i].delays);
@@ -538,7 +619,7 @@ static ImageId request_key(const char *url) {
         str_cpy(g_queue[g_q_tail], IMAGE_URL_MAX, url);
         g_q_tail = next;
         g_slots[slot].state = IMG_LOADING;
-        pthread_cond_signal(&g_cv);
+        pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
@@ -552,6 +633,13 @@ static ImageId request_key(const char *url) {
 }
 
 ImageId image_request(const char *url) { return request_key(url); }
+
+ImageId image_request_full(const char *url) {
+    if (!url || !url[0]) return -1;
+    char key[IMAGE_URL_MAX];
+    snprintf(key, sizeof key, "%s#full", url);
+    return request_key(key);
+}
 
 ImageId image_request_scaled(const char *url, int max_w) {
     if (!url || !url[0] || max_w <= 0) return image_request(url);
