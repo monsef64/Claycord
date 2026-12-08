@@ -42,6 +42,12 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     return true;
 }
 
+/* There is no window to present to, so the renderer choice is moot; the frames
+ * still go through the same software rasteriser. */
+void platform_set_renderer(PlatformRenderer which) { (void)which; }
+PlatformRenderer platform_renderer(void) { return PLATFORM_RENDERER_CPU; }
+const char *platform_renderer_name(void) { return "CPU (headless)"; }
+
 bool platform_poll(Platform *p) {
     if (!p) return false;
     p->mouse_pressed = false;

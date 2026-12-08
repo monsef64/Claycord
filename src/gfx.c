@@ -31,6 +31,17 @@ uint32_t gfx_pack_rgb(Color c) {
 
 void gfx_scissor_reset(void) { g_clip.depth = 0; }
 
+int gfx_scissor_suspend(void) {
+    int depth = g_clip.depth;
+    g_clip.depth = 0;
+    return depth;
+}
+
+void gfx_scissor_restore(int depth) {
+    if (depth < 0) depth = 0;
+    if (depth > g_clip.depth && depth <= 32) g_clip.depth = depth;
+}
+
 void gfx_scissor_push(int x, int y, int w, int h) {
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
@@ -90,10 +101,28 @@ void gfx_blend_px(Surface *s, int x, int y, Color c) {
 }
 
 void gfx_clear(Surface *s, Color c) {
-    if (!s || !s->px) return;
-    for (int y = 0; y < s->h; y++)
-        for (int x = 0; x < s->w; x++)
-            gfx_blend_px(s, x, y, c);
+    if (!s || !s->px || c.a == 0) return;
+    /* The frame starts with one full-window fill, so it must not be a
+     * per-pixel function call: an opaque clear is 32-bit stores, a translucent
+     * one reads the pixels once and blends them in place. */
+    uint32_t opaque = ((uint32_t)c.a << 24) | ((uint32_t)c.b << 16) |
+                      ((uint32_t)c.g << 8) | (uint32_t)c.r;
+    unsigned a = c.a;
+    for (int y = 0; y < s->h; y++) {
+        unsigned char *p = s->px + (size_t)y * (size_t)s->pitch;
+        if (a == 255) {
+            uint32_t *w = (uint32_t *)p;
+            for (int x = 0; x < s->w; x++) w[x] = opaque;
+        } else {
+            unsigned ia = 255u - a;
+            for (int x = 0; x < s->w; x++, p += 4) {
+                p[0] = (unsigned char)((c.r * a + p[0] * ia) / 255u);
+                p[1] = (unsigned char)((c.g * a + p[1] * ia) / 255u);
+                p[2] = (unsigned char)((c.b * a + p[2] * ia) / 255u);
+                p[3] = 255;
+            }
+        }
+    }
 }
 
 /* Effective rectangle for a float rectangle: clipped to the surface and to the
@@ -129,20 +158,30 @@ void gfx_rect(Surface *s, float x, float y, float w, float h, Color c) {
     int ix, iy, iw, ih;
     if (!s || !s->px || c.a == 0) return;
     if (!clip_rect(s, x, y, w, h, &ix, &iy, &iw, &ih)) return;
+    /* Already clipped, so neither branch has to look at the scissor again. The
+     * opaque one writes 32-bit words; the translucent one blends in place. */
     if (c.a == 255) {
+        uint32_t packed = 0xFF000000u | ((uint32_t)c.b << 16) |
+                          ((uint32_t)c.g << 8) | (uint32_t)c.r;
         for (int row = 0; row < ih; row++) {
             unsigned char *p = s->px + (size_t)(iy + row) * (size_t)s->pitch +
                                (size_t)ix * 4;
-            for (int col = 0; col < iw; col++) {
-                p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = 255;
-                p += 4;
-            }
+            uint32_t *w = (uint32_t *)p;
+            for (int col = 0; col < iw; col++) w[col] = packed;
         }
         return;
     }
-    for (int row = 0; row < ih; row++)
-        for (int col = 0; col < iw; col++)
-            gfx_blend_px(s, ix + col, iy + row, c);
+    unsigned a = c.a, ia = 255u - a;
+    for (int row = 0; row < ih; row++) {
+        unsigned char *p = s->px + (size_t)(iy + row) * (size_t)s->pitch +
+                           (size_t)ix * 4;
+        for (int col = 0; col < iw; col++, p += 4) {
+            p[0] = (unsigned char)((c.r * a + p[0] * ia) / 255u);
+            p[1] = (unsigned char)((c.g * a + p[1] * ia) / 255u);
+            p[2] = (unsigned char)((c.b * a + p[2] * ia) / 255u);
+            p[3] = 255;
+        }
+    }
 }
 
 /* Half-width of a rounded corner at distance `dy` from the corner centre. */
@@ -231,6 +270,57 @@ void gfx_image_dim(Surface *s, float x, float y, float w, float h,
     }
     if (cx1 <= cx0 || cy1 <= cy0) return;
 
+    /* No scaling at all (the common case once a picture has been cached at the
+     * size it is drawn): copy the pixels instead of sampling four of them per
+     * output pixel. The rounded corner still comes from the coverage term. */
+    bool one_to_one = (int)(w + 0.5f) == iw && (int)(h + 0.5f) == ih;
+    if (one_to_one) {
+        int ox = (int)floorf(x + 0.5f), oy = (int)floorf(y + 0.5f);
+        for (int py = cy0; py < cy1; py++) {
+            int sy = py - oy;
+            if (sy < 0 || sy >= ih) continue;
+            float pcy = (float)py + 0.5f;
+            for (int px = cx0; px < cx1; px++) {
+                int sx2 = px - ox;
+                if (sx2 < 0 || sx2 >= iw) continue;
+                float cov = 1.0f;
+                if (radius > 0.0f) {
+                    float pcx = (float)px + 0.5f;
+                    float ix = pcx < x + radius ? x + radius
+                               : (pcx > x + w - radius ? x + w - radius : pcx);
+                    float iy = pcy < y + radius ? y + radius
+                               : (pcy > y + h - radius ? y + h - radius : pcy);
+                    float dx = pcx - ix, dy = pcy - iy;
+                    float dist = sqrtf(dx * dx + dy * dy);
+                    cov = radius - dist + 0.5f;
+                    if (cov <= 0.0f) continue;
+                    if (cov > 1.0f) cov = 1.0f;
+                }
+                const unsigned char *sp = rgba + ((size_t)sy * (size_t)iw +
+                                                (size_t)sx2) * 4;
+                /* Blended in place: this loop is the whole cost of showing a
+                 * cached picture, so it must not call out or re-test bounds. */
+                unsigned a = (unsigned)((float)sp[3] * cov + 0.5f);
+                if (a == 0) continue;
+                unsigned char *dp = s->px + (size_t)py * (size_t)s->pitch +
+                                    (size_t)px * 4;
+                unsigned char r = (unsigned char)((float)sp[0] * keep + 0.5f);
+                unsigned char g = (unsigned char)((float)sp[1] * keep + 0.5f);
+                unsigned char b = (unsigned char)((float)sp[2] * keep + 0.5f);
+                if (a >= 255) {
+                    dp[0] = r; dp[1] = g; dp[2] = b; dp[3] = 255;
+                } else {
+                    unsigned ia = 255u - a;
+                    dp[0] = (unsigned char)((r * a + dp[0] * ia) / 255u);
+                    dp[1] = (unsigned char)((g * a + dp[1] * ia) / 255u);
+                    dp[2] = (unsigned char)((b * a + dp[2] * ia) / 255u);
+                    dp[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
     for (int py = cy0; py < cy1; py++) {
         float pcy = (float)py + 0.5f;
         float v = (pcy - y) / h;
@@ -300,17 +390,41 @@ void gfx_round_border(Surface *s, float x, float y, float w, float h,
 
 void gfx_mask(Surface *s, int x, int y, int w, int h, int stride,
               const unsigned char *mask, Color c) {
-    if (!s || !s->px || !mask) return;
-    for (int row = 0; row < h; row++) {
-        int py = y + row;
-        if (py < 0 || py >= s->h) continue;
-        const unsigned char *m = mask + (size_t)row * (size_t)stride;
-        for (int col = 0; col < w; col++) {
-            unsigned a = m[col];
-            if (!a) continue;
-            Color cc = c;
-            cc.a = (unsigned char)((a * c.a) / 255u);
-            gfx_blend_px(s, x + col, py, cc);
+    if (!s || !s->px || !mask || c.a == 0) return;
+    /* One call per glyph: the clip is worked out once for the whole bitmap, so
+     * the inner loop is a multiply, a shift and three stores and no function
+     * call or bounds test per pixel. */
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > s->w) x1 = s->w;
+    if (y1 > s->h) y1 = s->h;
+    if (g_clip.depth > 0) {
+        int i = g_clip.depth - 1;
+        if (x0 < g_clip.x[i]) x0 = g_clip.x[i];
+        if (y0 < g_clip.y[i]) y0 = g_clip.y[i];
+        if (x1 > g_clip.x[i] + g_clip.w[i]) x1 = g_clip.x[i] + g_clip.w[i];
+        if (y1 > g_clip.y[i] + g_clip.h[i]) y1 = g_clip.y[i] + g_clip.h[i];
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const unsigned ca = c.a;
+    for (int py = y0; py < y1; py++) {
+        const unsigned char *m = mask + (size_t)(py - y) * (size_t)stride +
+                                 (size_t)(x0 - x);
+        unsigned char *p = s->px + (size_t)py * (size_t)s->pitch + (size_t)x0 * 4;
+        for (int i = 0; i < x1 - x0; i++, m++, p += 4) {
+            unsigned a = (unsigned)m[0] * ca / 255u;
+            if (a == 0) continue;
+            if (a >= 255) {
+                p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = 255;
+                continue;
+            }
+            unsigned ia = 255u - a;
+            p[0] = (unsigned char)((c.r * a + p[0] * ia) / 255u);
+            p[1] = (unsigned char)((c.g * a + p[1] * ia) / 255u);
+            p[2] = (unsigned char)((c.b * a + p[2] * ia) / 255u);
+            p[3] = 255;
         }
     }
 }
@@ -333,6 +447,42 @@ bool gfx_selftest(void) {
     gfx_scissor_reset();
     gfx_clear(&s, bg);
     if (!px_is(&s, 0, 0, bg)) { fprintf(stderr, "gfx: clear missed\n"); ok = false; }
+
+    /* A picture drawn at its own size must come back pixel for pixel: that is
+     * the path a cached, pre-scaled picture takes, and it is what makes the
+     * cache invisible. */
+    {
+        static const unsigned char src[4 * 4 * 4] = {
+            255, 0, 0, 255,   0, 255, 0, 128,   0, 0, 255, 255,   9, 9, 9, 0,
+            1, 2, 3, 200,     4, 5, 6, 255,     7, 8, 9, 40,      10, 11, 12, 255,
+            13, 14, 15, 255,  16, 17, 18, 255,  19, 20, 21, 255,  22, 23, 24, 255,
+            25, 26, 27, 255,  28, 29, 30, 255,  31, 32, 33, 255,  34, 35, 36, 255,
+        };
+        /* A surface of its own: this must not touch the one the rest of the
+         * test uses. */
+        static unsigned char pbuf[8 * 8 * 4];
+        Surface ps = {.px = pbuf, .w = 8, .h = 8, .pitch = 8 * 4};
+        gfx_scissor_reset();
+        gfx_clear(&ps, gfx_color(0, 0, 0, 255));
+        gfx_image(&ps, 2.0f, 3.0f, 4.0f, 4.0f, src, 4, 4, 0.0f);
+        /* Opaque pixels are the source colour; the translucent one is blended
+         * over black. */
+        if (!px_is(&ps, 2, 3, gfx_color(255, 0, 0, 255))) {
+            fprintf(stderr, "gfx: a 1:1 picture was not copied as-is\n");
+            ok = false;
+        }
+        const unsigned char *pp = ps.px + (size_t)3 * (size_t)ps.pitch + 3 * 4;
+        if (pp[0] != 0 || pp[1] != 128 || pp[2] != 0) {
+            fprintf(stderr, "gfx: a 1:1 picture blended the wrong alpha (%u,%u,%u)\n",
+                    pp[0], pp[1], pp[2]);
+            ok = false;
+        }
+        /* A pixel with zero alpha leaves the background alone. */
+        if (!px_is(&ps, 5, 3, gfx_color(0, 0, 0, 255))) {
+            fprintf(stderr, "gfx: a transparent pixel painted over the surface\n");
+            ok = false;
+        }
+    }
 
     /* Scissor has to stop a draw from leaving the box. */
     gfx_scissor_push(4, 4, 8, 8);

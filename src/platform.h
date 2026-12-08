@@ -71,6 +71,21 @@ typedef struct Platform {
     void *impl;
 } Platform;
 
+/* Which path puts the finished frame on screen. The CPU path (the software
+ * rasteriser, then one blit) is the default and always available; the GPU path
+ * uploads the frame as a single texture when the build and the display both
+ * support it, and falls back to the CPU one when they do not. Ask for a
+ * renderer before platform_open: the context is created with the window. */
+typedef enum { PLATFORM_RENDERER_CPU = 0, PLATFORM_RENDERER_GPU = 1 } PlatformRenderer;
+
+void platform_set_renderer(PlatformRenderer which);
+
+/* What is actually presenting: the GPU only when it was asked for and worked. */
+PlatformRenderer platform_renderer(void);
+
+/* "CPU", "GPU (llvmpipe)", ... for the settings sheet and the log. */
+const char *platform_renderer_name(void);
+
 bool platform_open(Platform *p, int width, int height, const char *title);
 
 /* Pump events into the input snapshot. Clears the per-frame fields

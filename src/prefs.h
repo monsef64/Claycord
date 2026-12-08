@@ -30,6 +30,15 @@ void prefs_set_display_names(bool on);
  * a last resort. Both may be NULL. */
 const char *prefs_person_name(const char *display, const char *username);
 
+/* ---- renderer ------------------------------------------------------------
+ * Which path puts the frame on screen. CPU is the default: the software
+ * rasteriser is the one that works on every X server and it is fast enough to
+ * hold 60 fps, and it does not depend on a driver deciding to block. GPU hands
+ * the finished frame to OpenGL as one texture upload instead. The choice is
+ * read at startup, so switching it takes effect on the next launch. */
+bool prefs_renderer_gpu(void);
+void prefs_set_renderer_gpu(bool gpu);
+
 /* ---- GIF favourites ------------------------------------------------------
  * The GIF panel is a small drawer of the pictures somebody actually uses. There
  * is no Tenor key to ship, so a favourite is a GIF that was already on screen:

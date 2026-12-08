@@ -25,6 +25,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -657,6 +658,22 @@ static void serve_selection(X11 *x, XSelectionRequestEvent *req) {
 
 /* ---- platform API -------------------------------------------------------- */
 
+/* The renderer is picked before the window exists: a GLX context can only be
+ * made current on a window that is already there, so the choice has to be known
+ * by the time platform_open gets to it. */
+static PlatformRenderer g_want_renderer = PLATFORM_RENDERER_CPU;
+static PlatformRenderer g_have_renderer = PLATFORM_RENDERER_CPU;
+static char g_renderer_name[96] = "CPU";
+
+void platform_set_renderer(PlatformRenderer which) {
+    g_want_renderer = which == PLATFORM_RENDERER_GPU ? PLATFORM_RENDERER_GPU
+                                                     : PLATFORM_RENDERER_CPU;
+}
+
+PlatformRenderer platform_renderer(void) { return g_have_renderer; }
+
+const char *platform_renderer_name(void) { return g_renderer_name; }
+
 bool platform_open(Platform *p, int width, int height, const char *title) {
     if (!p || width <= 0 || height <= 0) return false;
     memset(p, 0, sizeof *p);
@@ -747,14 +764,39 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     p->focused = true;
 
     bool gl = false;
+    g_have_renderer = PLATFORM_RENDERER_CPU;
 #ifdef CLAYCORD_OPENGL
     /* The window has to exist before a GLX context can be made current on it,
-     * so this happens here rather than before XCreateWindow. */
-    gl = gl_start(p, x);
-    if (!gl) trace("OpenGL unavailable");
+     * so this happens here rather than before XCreateWindow. Asking for the GPU
+     * is not a promise that it is there: a server without GLX, or a driver that
+     * will not give a context, leaves the CPU path in place. */
+    if (g_want_renderer == PLATFORM_RENDERER_GPU) {
+        /* The GPU path still draws with the software rasteriser into this
+         * buffer; it only replaces the per-pixel blit with a texture upload. */
+        gl = gl_start(p, x);
+        if (!gl) {
+            trace("OpenGL unavailable");
+            fprintf(stderr, "claycord: GPU renderer unavailable here, "
+                            "using the CPU renderer\n");
+        }
+    }
 #else
+    if (g_want_renderer == PLATFORM_RENDERER_GPU)
+        fprintf(stderr, "claycord: this build has no OpenGL, "
+                        "using the CPU renderer\n");
     trace("built without OpenGL");
 #endif
+    g_have_renderer = gl ? PLATFORM_RENDERER_GPU : PLATFORM_RENDERER_CPU;
+#ifdef CLAYCORD_OPENGL
+    if (gl) {
+        snprintf(g_renderer_name, sizeof g_renderer_name, "GPU (%s)",
+                 x->gl_renderer ? x->gl_renderer : "OpenGL");
+    } else
+#endif
+    {
+        snprintf(g_renderer_name, sizeof g_renderer_name, "CPU");
+    }
+    fprintf(stderr, "claycord: renderer: %s\n", g_renderer_name);
 
     if (gl) {
         if (!alloc_framebuffer(p, x, width, height)) {
@@ -1226,6 +1268,19 @@ void platform_present(Platform *p) {
                 x->pl.rshift == 0 && x->pl.gshift == 8 && x->pl.bshift == 16;
     if (fast) {
         size_t n = (size_t)p->width * (size_t)p->height;
+        /* One 32-bit store per pixel instead of four byte stores: RGBA bytes
+         * becoming little-endian BGRX is a byte swap of the outer pair. Kept
+         * behind an endianness test, with the byte loop for anything else. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        uint32_t *dst = (uint32_t *)x->img_mem;
+        const uint32_t *src = (const uint32_t *)x->rgba;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t v = src[i];
+            dst[i] = ((v & 0x000000FFu) << 16) | (v & 0x0000FF00u);
+            dst[i] |= (v & 0x00FF0000u) >> 16;
+        }
+#else
         unsigned char *dst = x->img_mem;
         unsigned char *src = x->rgba;
         for (size_t i = 0; i < n; i++) {
@@ -1236,6 +1291,7 @@ void platform_present(Platform *p) {
             dst += 4;
             src += 4;
         }
+#endif
     } else {
         for (int y = 0; y < p->height; y++) {
             const unsigned char *src = x->rgba + (size_t)y * (size_t)p->pitch;

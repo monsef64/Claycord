@@ -2,14 +2,15 @@
 
 A **native Discord client written in pure C**, laid out with
 [Clay](https://github.com/nicbarker/clay), drawn by our own rasteriser and
-presented through **OpenGL** when the X server offers GLX.
+presented through the **CPU blit by default** - or through **OpenGL** when the
+settings sheet asks for it and the X server offers GLX.
 
 - **Pure C** (C11) — no C++, Rust, or other languages.
 - **Clay layout** (guild rail, channel list, chat view, composer) with a small
   renderer of our own on top: rounded rectangles, borders, clips, glyph masks
-  and bitmaps into an RGBA buffer, which goes to the GPU as **one texture** per
-  frame (`platform_present()`), with a plain `XPutImage` blit as the fallback
-  on a server without GLX.
+  and bitmaps into an RGBA buffer, which `platform_present()` either writes
+  straight to the window (the default) or uploads to the GPU as **one texture**
+  per frame (a choice in the settings sheet).
 - **No widget toolkit**: no raylib, no SDL, no GLFW, no Qt/GTK. Clay is the
   layout engine and the drawing is ours.
 - **Emoji** drawn as pictures - custom ones from the CDN, unicode ones from a
@@ -68,27 +69,61 @@ presented through **OpenGL** when the X server offers GLX.
 Clay computes the layout and hands back a list of render commands; `src/render.c`
 turns those into primitives from `src/gfx.c`, which fills rounded rectangles,
 draws borders, applies the scissor stack and blits glyph masks and bitmaps into a
-malloc'd RGBA array. That part is CPU work and stays CPU work: it is a few
-milliseconds at 1280x800, and it is what makes the headless screenshot path
-(`--screenshot`) draw exactly the same pixels as the window.
+malloc'd RGBA array. That part is CPU work and stays CPU work, and it is what
+makes the headless screenshot path (`--screenshot`) draw exactly the same pixels
+as the window.
 
-The *presenting* is where the GPU comes in. `src/platform_x11.c` used to convert
-every pixel of that buffer into the server's TrueColor layout and push it
-through `XPutImage` - a million-pixel conversion plus a multi-megabyte copy over
-the X socket, sixty times a second. That is gone: when the server offers GLX,
-`platform_present()` uploads the buffer as a texture (`glTexSubImage2D`) and
-draws it as a single quad, so the conversion loop and the socket copy disappear
-and the pixels are moved by the driver instead of by a `for` loop.
+There are two ways to put that buffer on screen, and **the CPU one is the
+default**:
 
-OpenGL is **detected, never required**:
+* **CPU** (`XPutImage`): the buffer is converted row by row into the server's
+  TrueColor layout and pushed through a shared-memory image. No driver in the
+  path, nothing to negotiate, works on every X server.
+* **GPU** (OpenGL/GLX): `platform_present()` uploads the buffer as a texture
+  (`glTexSubImage2D`) and draws it as a single quad, so the conversion loop and
+  the socket copy disappear and the driver moves the pixels.
 
-* the `Makefile` compiles and links a two-line probe; only when that succeeds
-  does it define `CLAYCORD_OPENGL` and add `-lGL`;
-* at run time a display without GLX (a bare `Xvfb`, an old server, a remote
-  session without the extension) falls back to the `XPutImage` blitter and says
-  so on stderr;
-* the CI job (started by hand) asserts the OpenGL path when the display
-  advertises a renderer and the fallback otherwise, so both are exercised.
+The choice lives in the settings sheet - *Appearance → Renderer* - and is saved
+in `~/.config/claycord/renderer`; `--renderer cpu|gpu` overrides it for one run.
+It is read before the window is made, because a GLX context belongs to the
+window, so switching it takes effect on the next start and the sheet says so
+instead of pretending otherwise. Asking for the GPU is never a promise: a build
+without the headers, a server without GLX, or a driver that refuses a context
+falls back to the CPU path and says which one is in use (the sheet shows it
+under the two rows, and the banner prints it at startup).
+
+The `Makefile` still compiles and links a two-line probe, and only when that
+succeeds does it define `CLAYCORD_OPENGL` and add `-lGL` - without it the GPU
+row is simply unavailable and the CPU path is all there is. The CI job (started
+by hand) exercises both.
+
+### What a frame costs
+
+`--bench N` renders N frames with no pacing and prints the average, which is how
+these were measured (headless, demo channel, 300 frames):
+
+| scene | before | now |
+| --- | --- | --- |
+| 1280x800 transcript | 4.55 ms | **1.59 ms** |
+| 1920x1080 transcript | 9.41 ms | **2.89 ms** |
+| 1280x800 picture preview | 31.0 ms | **5.53 ms** |
+| 1920x1080 picture preview | 63.1 ms | **10.91 ms** |
+
+At 60 fps a frame has 16.7 ms, so even the worst of these leaves room - and an
+idle window draws nothing at all. The three changes that got there:
+
+* **spans, not pixels**: an opaque rectangle is a 32-bit fill and a clear is one
+  per row; the translucent ones blend in place. Text was the worst offender - a
+  glyph used to call a clipping blend once per pixel - so `gfx_mask()` clips the
+  bitmap once and then runs a multiply-shift-store loop.
+* **a scaled-picture cache**: a still picture is laid out at the same size every
+  frame, and resampling it (four source pixels per output pixel) sixty times a
+  second was most of the cost of a full-window lightbox. The scaled copy is kept
+  - keyed by picture, frame and size, with a 32 MB budget - and the per-frame
+  work becomes a straight copy. A GIF misses by design: its frame is part of the
+  key.
+* **a 1:1 blit**: when a picture is drawn at exactly its own size, `gfx_image()`
+  copies it instead of sampling four neighbours per pixel.
 
 `ldd claycord` shows `libX11`, `libGL`, `libssl`, `libcrypto` and libc (the
 release build also has HarfBuzz and FriBidi linked statically) - and no widget
@@ -96,13 +131,13 @@ toolkit.
 
 Frames only happen when something changes (`ui_need_frame()`): input, a model
 change, an arriving picture, a scroll still easing, a spinner or a modal on its
-way in. The loop's cap defaults to **120** so an animation is drawn at whatever
-rate the panel can show - a slower screen is what `--fps` is for - and every
-animation advances by the frame's `dt` rather than by a frame count, so the same
-140 ms modal arrival looks the same at 60 Hz and at 120 Hz. A run with a fixed
-frame count (`--frames`, used by the tests and the screenshots) is handed the
-exact frame time instead of the measured one, so two runs of the same length
-animate identically and their PNGs can be compared byte for byte.
+way in. The cap defaults to **60** - the rate the whole client is held to - and
+`--fps` raises it for a faster panel. Every animation advances by the frame's
+`dt` rather than by a frame count, so the same 140 ms modal arrival looks the
+same at 60 Hz as at 120. A run with a fixed frame count (`--frames`, used by the
+tests and the screenshots) is handed the exact frame time instead of the
+measured one, so two runs of the same length animate identically and their PNGs
+can be compared byte for byte.
 
 The window needs a **TrueColor** visual (15, 16, 24 or 30 bits) — every normal
 X session has one. A palette-mode server cannot show the UI's colours, so
@@ -153,7 +188,9 @@ make M32=1      # 32-bit build
 ./claycord --token <YOUR_DISCORD_TOKEN>      # login directly with a token
 ./claycord --width 1440 --height 900         # pick a window size
 ./claycord --scale 1.5                       # force the UI scale
-./claycord --fps 30                          # cap the frame rate (default: the panel, 120)
+./claycord --fps 30                          # cap the frame rate (default: 60)
+./claycord --renderer gpu                    # OpenGL presenter for this run only
+./claycord --bench 600                       # time 600 frames, no pacing
 ./claycord --theme light                     # or dark (default) / system
 ./claycord --theme list                      # show the palettes
 ./claycord --help
@@ -1009,8 +1046,8 @@ It builds **two** Linux targets from a clean container:
 
 | Target | Runner | Renderer | Text |
 | --- | --- | --- | --- |
-| Linux 64-bit | `ubuntu-latest` | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi, linked statically |
-| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + our rasteriser, presented with OpenGL | HarfBuzz + FriBidi when the 32-bit packages exist |
+| Linux 64-bit | `ubuntu-latest` | Clay + our rasteriser, CPU blit by default, OpenGL presenter built in | HarfBuzz + FriBidi, linked statically |
+| Linux 32-bit | `ubuntu-latest` (multilib) | Clay + our rasteriser, CPU blit by default, OpenGL presenter built in | HarfBuzz + FriBidi when the 32-bit packages exist |
 
 Each job:
 
@@ -1020,8 +1057,8 @@ Each job:
 2. Builds Claycord and the headless binary (`make`, `make headless`).
 3. Fails if the binary links somebody else's renderer or GUI (`libEGL`,
    `libSDL2`, `libglfw`, `libraylib`) - `libGL` is allowed and expected, it
-   uploads the frame we drew - and checks that the software renderer string is
-   compiled in.
+   uploads the frame we drew - and checks that the CPU renderer the client
+   defaults to is compiled in, with the GPU presenter behind it.
 4. Runs `--self-test` (pixel format, HTTP response framing, WebSocket frames,
    JSON helpers, emoji decoding, the saved-login store, and a UI self-test that
    drives a real headless surface through logging in, clicking, typing,
@@ -1029,8 +1066,9 @@ Each job:
    headless render self-test, the
    offline end-to-end test against a mock Discord (`tests/e2e.sh`, which also
    checks the encrypted saved login), and a windowed `Xvfb` render test that
-   asserts the frame is neither blank nor missing a colour channel - and that
-   the OpenGL present path is used when the display offers GLX.
+   asserts the frame is neither blank nor missing a colour channel, that the
+   default run says `renderer: CPU`, and - when the display offers GLX - that a
+   `--renderer gpu` run really presents through OpenGL.
 5. Prints the interesting logs into the run when something fails, so a red run
    can be read without downloading anything.
 6. Uploads `claycord-<target>.tar.gz`: the client, the headless renderer, this
