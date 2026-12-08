@@ -1151,6 +1151,29 @@ void state_seed_demo(void) {
         state_add_message(demo[i].chan, &m);
     }
 
+    /* A burst: two lines from one person inside the same minute. The transcript
+     * groups them into one block (one avatar, one name), and the demo needs a
+     * case of that so the screenshots show it. */
+    {
+        const char *lines[] = {
+            "Also: the transcript now groups what one person says in a minute,",
+            "so a burst of short lines reads as one thought instead of six rows "
+            "each repeating the same avatar.",
+        };
+        for (int i = 0; i < 2; i++) {
+            Message g;
+            memset(&g, 0, sizeof g);
+            snprintf(g.id, sizeof g.id, "m-group-%d", i + 1);
+            str_cpy(g.author_id, sizeof g.author_id, "ada");
+            str_cpy(g.author_name, sizeof g.author_name, "Ada");
+            str_cpy(g.author_username, sizeof g.author_username, "ada");
+            str_cpy(g.timestamp, sizeof g.timestamp,
+                    "2026-12-07T09:21:05.000000+00:00");
+            str_cpy(g.content, sizeof g.content, lines[i]);
+            state_add_message("c1", &g);
+        }
+    }
+
     /* A reply and a couple of reactions, so the demo shows what a real channel
      * looks like instead of only plain text rows. */
     {

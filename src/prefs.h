@@ -30,4 +30,20 @@ void prefs_set_display_names(bool on);
  * a last resort. Both may be NULL. */
 const char *prefs_person_name(const char *display, const char *username);
 
+/* ---- GIF favourites ------------------------------------------------------
+ * The GIF panel is a small drawer of the pictures somebody actually uses. There
+ * is no Tenor key to ship, so a favourite is a GIF that was already on screen:
+ * right click it, "Save to GIF Favourites", and it is here next time. One URL
+ * per line in <config>/gifs, newest first. */
+#define PREFS_GIF_MAX 24
+
+void prefs_gifs_load(void);
+int prefs_gif_count(void);
+const char *prefs_gif(int index);
+/* Newest first, no duplicates, capped at PREFS_GIF_MAX. Returns false when the
+ * URL was not worth keeping (empty, not http(s)) or the list could not be
+ * written. */
+bool prefs_gif_add(const char *url);
+bool prefs_gif_contains(const char *url);
+
 #endif /* CLAYCORD_PREFS_H */

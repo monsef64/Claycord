@@ -92,6 +92,16 @@ static int  g_pick_channel = -1;
  * has no messages yet fetches it exactly once (and a guild whose channels only
  * arrived after the click still gets its messages). */
 static char g_fetched_channel[32];
+/* A first request can be sent before the gateway is READY, or before the token
+ * is in place, and then it goes nowhere: the channel stayed empty until it was
+ * clicked again. So an empty channel is asked for again a couple of times
+ * before the client accepts that it really is empty. */
+static int g_fetch_tries;
+static unsigned long g_fetch_frame;
+/* Set once the first conversation has been chosen for the user. The DM list can
+ * arrive a moment after READY, so this is what keeps "open the first thing"
+ * from happening later, on top of whatever was picked in the meantime. */
+static bool g_auto_selected;
 
 /* Bounding boxes captured after layout, used by the next frame to place the
  * caret and to decide which field a click landed in. */
@@ -178,9 +188,31 @@ static unsigned g_stat_hovers, g_stat_clicks, g_stat_chars, g_stat_keys;
  * is what makes the hit test agree with what is on screen. */
 #define MSG_SLOTS 256
 
+/* Grouping: consecutive messages from the same person inside the same minute
+ * are drawn as one block - one avatar, one name, tighter rows - the way Discord
+ * shows a conversation that happens faster than people read it. */
+static char g_prev_author_id[32];
+static char g_prev_stamp[24];
+static bool g_prev_groupable;
+
+static void group_reset(void) {
+    g_prev_author_id[0] = '\0';
+    g_prev_stamp[0] = '\0';
+    g_prev_groupable = false;
+}
+
+/* "2024-05-01T12:34:56.789+00:00" - the first sixteen characters are the
+ * minute, which is all the rule needs and costs no date parsing. */
+static bool same_minute(const char *a, const char *b) {
+    if (!a || !b || !a[0] || !b[0]) return false;
+    if (strlen(a) < 16 || strlen(b) < 16) return false;
+    return strncmp(a, b, 16) == 0;
+}
+
 typedef struct {
     Clay_ElementId id;
     Clay_ElementId avatar_id;   /* the avatar bubble, for the profile card */
+    bool compact;               /* grouped with the row above: no avatar */
     char id_str[32];
     char author[USERNAME_MAX];
     char author_id[32];
@@ -372,6 +404,18 @@ static int g_test_menu_frame;
  * the pointer was over. The menu is built from the row slots, so it always
  * names the message that is on screen - not "the one that was there when the
  * menu opened", which a live channel can change under you. */
+/* The composer's own small menu (right click in the message box): Paste, Cut,
+ * Copy, Clear. Separate from the message menu because it acts on the box, not
+ * on a row, and because "there is nothing to paste" is otherwise a mystery. */
+static bool  g_comp_menu_open;
+static float g_comp_menu_x, g_comp_menu_y;
+#define ACT_CM_PASTE 240
+#define ACT_CM_CUT   241
+#define ACT_CM_COPY  242
+#define ACT_CM_CLEAR 243
+#define ACT_CM_CLOSE 244
+#define ACT_CM_SELECT_ALL 245
+
 static bool g_ctx_open;
 static bool g_ctx_reactions;   /* the quick reaction row instead of the items */
 static char g_ctx_msg[32];
@@ -515,6 +559,9 @@ static bool g_mouse_down_prev;
 /* Declared up here because the scroll step needs it: the picker floats over
  * the window and owns the wheel while the pointer is inside it. */
 static bool g_emoji_open;
+/* Which drawer of the picker is showing: 0 = the emoji keyboard, 1 = this
+ * server's own emoji, 2 = the GIF favourites. */
+static int g_pick_tab;
 
 static void *g_clay_mem;
 
@@ -879,6 +926,11 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
  * wide and starts above every other action. */
 #define EMOJI_ALL_MAX     2048
 #define EMOJI_CELL_TOTAL  (EMOJI_ALL_MAX + GUILD_EMOJI_MAX)
+#define ACT_PICK_TAB_EMOJI  250
+#define ACT_PICK_TAB_CUSTOM 251
+#define ACT_PICK_TAB_GIF    252
+#define ACT_IMG_FAVORITE    253
+#define ACT_GIF_INSERT      300   /* + PREFS_GIF_MAX */
 #define ACT_EMOJI_INSERT  400
 #define ACT_EMOJI_ATTACH  (ACT_EMOJI_INSERT + EMOJI_CELL_TOTAL + 1)
 #define ACT_EMOJI_CLOSE   (ACT_EMOJI_ATTACH + 1)
@@ -990,6 +1042,7 @@ static void build_emoji_picker(void);
 /* Declared here because the paint passes that run after Clay (fields, pictures,
  * Markdown) all consult it, and they are defined before the menus. */
 static bool overlay_covers(const Clay_BoundingBox *box);
+static bool pointer_on_settings_panel(void);
 static bool attach_is_image(int idx);
 
 /* ---- login screen -------------------------------------------------------- */
@@ -1944,7 +1997,18 @@ static void message_row(const Message *m, void *ud) {
         snprintf(avatar_url, sizeof avatar_url, "%s/avatars/%s/%s.png?size=64",
                  DISCORD_CDN_BASE, m->author_id, m->author_avatar);
     bool have_px = img_ready(avatar_url);
-    Clay_ElementId bubble = img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
+    /* Grouped with the row above? Same person, same minute, and neither row is
+     * a reply or still sending (both carry their own header line). */
+    bool compact = g_prev_groupable && m->author_id[0] &&
+                   strcmp(g_prev_author_id, m->author_id) == 0 &&
+                   same_minute(g_prev_stamp, m->timestamp) &&
+                   !m->has_reply && !m->pending;
+    g_prev_groupable = !m->has_reply && !m->pending;
+    str_cpy(g_prev_author_id, sizeof g_prev_author_id, m->author_id);
+    str_cpy(g_prev_stamp, sizeof g_prev_stamp, m->timestamp);
+    Clay_ElementId bubble =
+        compact ? Clay_GetElementIdWithIndex(CLAY_STRING("MsgAvatar"), 0)
+                : img_slot(avatar_url, IMG_CLIP_MESSAGES, -1.0f);
 
     Clay_ElementId row_id = Clay_GetElementIdWithIndex(CLAY_STRING("MsgRow"), 0);
     if (g_msg_count < MSG_SLOTS) {
@@ -1953,6 +2017,7 @@ static void message_row(const Message *m, void *ud) {
                                               (uint32_t)g_msg_count);
         row_id = slot->id;
         slot->avatar_id = bubble;
+        slot->compact = compact;
         str_cpy(slot->id_str, sizeof slot->id_str, m->id);
         str_cpy(slot->author, sizeof slot->author, author);
         str_cpy(slot->author_id, sizeof slot->author_id, m->author_id);
@@ -1963,22 +2028,32 @@ static void message_row(const Message *m, void *ud) {
 
     CLAY(row_id, {.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                              .childGap = (uint16_t)ui_f(12),
-                             .padding = {ui_f(16), ui_f(16), ui_f(4), ui_f(4)},
+                             .padding = {ui_f(16), ui_f(16),
+                                         compact ? ui_f(2) : ui_f(8), ui_f(2)},
                              .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_TOP}}}) {
-        CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
-                                            CLAY_SIZING_FIXED(ui_f(40))},
-                                 .childAlignment = {CLAY_ALIGN_X_CENTER,
-                                                    CLAY_ALIGN_Y_CENTER}},
-                      .backgroundColor = avatar_color(m->author_name),
-                      .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20))}) {
-            if (!have_px) {
-                CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
-                    {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_ON_ACCENT)}));
+        if (compact) {
+            /* The avatar column is kept so the text lines up with the rows
+             * above: 40px bubble + the 12px gap. */
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
+                                                CLAY_SIZING_FIXED(ui_f(1))}}}) {
+            }
+        } else {
+            CLAY(bubble, {.layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(40)),
+                                                CLAY_SIZING_FIXED(ui_f(40))},
+                                     .childAlignment = {CLAY_ALIGN_X_CENTER,
+                                                        CLAY_ALIGN_Y_CENTER}},
+                          .backgroundColor = avatar_color(m->author_name),
+                          .cornerRadius = CLAY_CORNER_RADIUS(ui_f(20))}) {
+                if (!have_px) {
+                    CLAY_TEXT(DSTR(init), CLAY_TEXT_CONFIG(
+                        {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_ON_ACCENT)}));
+                }
             }
         }
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                  .layoutDirection = CLAY_TOP_TO_BOTTOM,
                                  .childGap = 2}}) {
+            if (!compact) {
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIT()},
                                      .childGap = (uint16_t)ui_f(8),
                                      .childAlignment = {CLAY_ALIGN_X_LEFT,
@@ -1995,6 +2070,7 @@ static void message_row(const Message *m, void *ud) {
                     CLAY_TEXT(DSTR(when), CLAY_TEXT_CONFIG(
                         {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
                 }
+            }
             }
             if (m->has_reply) {
                 /* The answered message as one quiet line: a short rule, the
@@ -2140,6 +2216,7 @@ static void build_chat(void) {
                                                 .textColor = slot(T_TEXT_MUTED)}));
                 }
             }
+            group_reset();
             state_for_each_message(message_row, NULL);
         }
 
@@ -2505,6 +2582,41 @@ static void emoji_cell(int idx, uint32_t cp, bool custom) {
     }
 }
 
+/* One drawer label in the picker's header. The active one is a filled chip so
+ * it is obvious which drawer a click will fill the box from. */
+static void picker_tab(const char *label, int action, int index) {
+    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("PickTab"), (uint32_t)action), {
+        .layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_GROW(0)},
+                   .padding = {ui_f(8), ui_f(8), 0, 0},
+                   .childAlignment = {CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER}},
+        .backgroundColor = g_pick_tab == index ? slot(T_ACCENT_SOFT)
+                                              : (Clay_Color){0, 0, 0, 0},
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(5))}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)action);
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(11),
+             .textColor = g_pick_tab == index ? slot(T_TEXT_BRIGHT)
+                                              : slot(T_TEXT_MUTED)}));
+    }
+}
+
+/* A saved GIF in the drawer: the picture itself, downloaded through the same
+ * image cache the transcript uses, and a click puts its URL in the box. */
+static void gif_cell(int idx, float cell) {
+    const char *url = prefs_gif(idx);
+    if (!url[0]) return;
+    Clay_ElementId img = img_slot(url, IMG_CLIP_NONE, ui_f(4));
+    CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("GifCell"), (uint32_t)idx), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(cell), CLAY_SIZING_FIXED(cell)}},
+        .backgroundColor = slot(T_BG_INPUT),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)(ACT_GIF_INSERT + idx));
+        CLAY(img, {.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0)}},
+                   .cornerRadius = CLAY_CORNER_RADIUS(ui_f(4))}) {
+        }
+    }
+}
+
 /* The + button opens this above the composer: the keyboard, and the file
  * picker that used to live on the button itself. Floating with
  * CLAY_ATTACH_TO_ELEMENT_WITH_ID puts it directly over the button and the
@@ -2519,9 +2631,11 @@ static void build_emoji_picker(void) {
     float pad = ui_f(10);
     float width = pad * 2.0f + cell * 8.0f + gap * 7.0f;
 
-    int total = g_pick_custom_count + g_emoji_all_count;
-    int rows = (total + 7) / 8;
-    if (rows < 1) rows = 1;
+    int count = g_pick_tab == 1 ? g_pick_custom_count
+              : g_pick_tab == 2 ? prefs_gif_count()
+                                : g_emoji_all_count;
+    int rows = (count + 7) / 8;
+    if (rows < 3) rows = 3;       /* a short drawer still reads as a drawer */
     if (rows > 9) rows = 9;       /* about 350 px: a keyboard, not a web page */
     float grid_h = (float)rows * (cell + gap) - gap;
 
@@ -2544,19 +2658,19 @@ static void build_emoji_picker(void) {
         .backgroundColor = slot(T_BG_SIDEBAR),
         .cornerRadius = CLAY_CORNER_RADIUS(ui_f(10)),
         .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        /* Three drawers: the emoji keyboard, this server's own emoji, and the
+         * GIFs somebody saved. `native` in Discord's sense: the custom ones are
+         * the guild's, inserted as <:name:id> rather than as a picture. */
         CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
-                                            CLAY_SIZING_FIXED(ui_f(18))},
-                                 .childGap = (uint16_t)ui_f(6),
+                                            CLAY_SIZING_FIXED(ui_f(22))},
+                                 .childGap = (uint16_t)ui_f(4),
                                  .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                     CLAY_ALIGN_Y_CENTER}}}) {
-            CLAY_TEXT(CLAY_STRING("Emoji"), CLAY_TEXT_CONFIG(
-                {.fontSize = (uint16_t)ui_f(12),
-                 .textColor = slot(T_TEXT_MUTED)}));
-            if (g_pick_custom_count > 0) {
-                CLAY_TEXT(DSTR(fs("%d custom", g_pick_custom_count)),
-                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
-                                            .textColor = slot(T_ACCENT_SOFT)}));
-            }
+            picker_tab("Emoji", ACT_PICK_TAB_EMOJI, 0);
+            picker_tab(g_pick_custom_count > 0 ? fs("Custom (%d)", g_pick_custom_count)
+                                              : "Custom",
+                       ACT_PICK_TAB_CUSTOM, 1);
+            picker_tab("GIFs", ACT_PICK_TAB_GIF, 2);
         }
 
         CLAY(CLAY_ID("EmojiScroll"), {
@@ -2565,21 +2679,32 @@ static void build_emoji_picker(void) {
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
                        .childGap = (uint16_t)gap},
             .clip = {.vertical = true, .childOffset = Clay_GetScrollOffset()}}) {
-            for (int row = 0; row * 8 < total; row++) {
+            for (int row = 0; row * 8 < count; row++) {
                 CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(0),
                                                     CLAY_SIZING_FIXED(cell)},
                                          .layoutDirection = CLAY_LEFT_TO_RIGHT,
                                          .childGap = (uint16_t)gap}}) {
                     for (int col = 0; col < 8; col++) {
                         int idx = row * 8 + col;
-                        if (idx >= total) break;
-                        if (idx < g_pick_custom_count)
-                            emoji_cell(idx, g_pick_custom[idx].cp, true);
-                        else
-                            emoji_cell(idx, g_emoji_all[idx - g_pick_custom_count],
-                                       false);
+                        if (idx >= count) break;
+                        if (g_pick_tab == 1) emoji_cell(idx, g_pick_custom[idx].cp, true);
+                        else if (g_pick_tab == 2) gif_cell(idx, cell);
+                        else emoji_cell(idx, g_emoji_all[idx], false);
                     }
                 }
+            }
+        }
+
+        if (g_pick_tab == 2 && prefs_gif_count() == 0) {
+            CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
+                                                CLAY_SIZING_FIXED(ui_f(32))},
+                                     .childAlignment = {CLAY_ALIGN_X_LEFT,
+                                                        CLAY_ALIGN_Y_CENTER}}}) {
+                CLAY_TEXT(CLAY_STRING("Right click a GIF or picture and pick "
+                                      "\"Save to GIF Favourites\"."),
+                          CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
+                                            .textColor = slot(T_TEXT_MUTED),
+                                            .wrapMode = CLAY_TEXT_WRAP_WORDS}));
             }
         }
 
@@ -2828,6 +2953,10 @@ static void build_ctx_menu(void) {
             ctx_item("Open Full Size", ACT_IMG_OPEN, false);
             ctx_item("Copy Image Link", ACT_IMG_LINK, false);
             ctx_item("Copy Image", ACT_IMG_COPY, false);
+            if (prefs_gif_contains(g_ctx_img_url))
+                ctx_item("Saved to GIF Favourites", ACT_IMG_FAVORITE, false);
+            else
+                ctx_item("Save to GIF Favourites", ACT_IMG_FAVORITE, false);
         } else if (g_ctx_reactions) {
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0),
                                                 CLAY_SIZING_FIXED(ui_f(34))},
@@ -2845,6 +2974,37 @@ static void build_ctx_menu(void) {
             ctx_item("Copy Message Link", ACT_CTX_LINK, false);
             if (g_ctx_mine) ctx_item("Delete Message", ACT_CTX_DELETE, true);
         }
+    }
+}
+
+/* The composer's menu: right click in the message box. It exists mostly for
+ * Paste - a shortcut that depends on an input method and a clipboard owner both
+ * behaving is not something to make people guess about. */
+static void build_composer_menu(void) {
+    if (!g_comp_menu_open) return;
+    float width = ui_f(178);
+    float rows = 5.0f;
+    float height = ui_f(12) + rows * ui_f(30);
+    float x = g_comp_menu_x, y = g_comp_menu_y - height - ui_f(6);
+    if (y < ui_f(4)) y = g_comp_menu_y + ui_f(6);
+    if (x + width > (float)g_pl->width - ui_f(8))
+        x = (float)g_pl->width - width - ui_f(8);
+    if (x < ui_f(4)) x = ui_f(4);
+
+    CLAY(CLAY_ID("ComposerMenu"), {
+        .layout = {.sizing = {CLAY_SIZING_FIXED(width), CLAY_SIZING_FIT(0)},
+                   .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                   .padding = CLAY_PADDING_ALL((uint16_t)ui_f(6)),
+                   .childGap = (uint16_t)ui_f(2)},
+        .floating = {.attachTo = CLAY_ATTACH_TO_ROOT, .offset = {x, y}, .zIndex = 31},
+        .backgroundColor = slot(T_BG_SIDEBAR),
+        .cornerRadius = CLAY_CORNER_RADIUS(ui_f(8)),
+        .border = {.width = {1, 1, 1, 1}, .color = slot(T_DIVIDER)}}) {
+        ctx_item("Paste", ACT_CM_PASTE, false);
+        ctx_item("Cut", ACT_CM_CUT, false);
+        ctx_item("Copy", ACT_CM_COPY, false);
+        ctx_item("Select All", ACT_CM_SELECT_ALL, false);
+        ctx_item("Clear", ACT_CM_CLEAR, true);
     }
 }
 
@@ -2981,7 +3141,7 @@ static void build_settings_sheet(void) {
         .floating = {.attachTo = CLAY_ATTACH_TO_ROOT,
                      .offset = {0, 0}, .zIndex = 40},
         .backgroundColor = {0, 0, 0, 130}}) {
-        CLAY_AUTO_ID({
+        CLAY(CLAY_ID("SettingsPanel"), {
             .layout = {.sizing = {CLAY_SIZING_FIXED(ui_f(340)), CLAY_SIZING_FIT()},
                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
                        .padding = CLAY_PADDING_ALL((uint16_t)ui_f(18)),
@@ -3048,6 +3208,7 @@ static void build_main(void) {
     build_drop_hint();
     build_emoji_picker();
     build_ctx_menu();
+    build_composer_menu();
     build_profile_card();
     build_preview();
     build_settings_sheet();
@@ -3058,6 +3219,42 @@ static void build_main(void) {
 static void insert_text(TextField *tf, char *buf, int cap, const char *text) {
     if (!tf || !buf || !text || !text[0]) return;
     tf_insert(tf, buf, cap, text);
+}
+
+/* Paste what the clipboard holds into a text field. Files and pictures first:
+ * a file manager or a screenshot tool puts a list of paths or image bytes on
+ * the clipboard. Only the composer takes them - a path pasted into the token
+ * field is just text. Shared by Ctrl+V and the composer's Paste row, so the
+ * menu cannot drift away from the shortcut. */
+static bool paste_into(TextField *tf, char *buf, int cap) {
+    if (!tf || !buf || !g_pl) return false;
+    bool composer = (tf == &g_tf_composer);
+    bool handled = false;
+
+    if (composer) {
+        char files[ATTACH_MAX][ATTACH_PATH_MAX];
+        int n = platform_clipboard_get_files(g_pl, files, ATTACH_MAX);
+        for (int i = 0; i < n; i++) {
+            if (attach_add(files[i])) handled = true;
+            else remove(files[i]);   /* our temp copy, not theirs */
+        }
+        if (n > 0) handled = true;
+    }
+
+    char pasted[2048];
+    if (!handled && platform_clipboard_get(g_pl, pasted, sizeof pasted)) {
+        /* A copied file arrives as a path or as a file:// URI. Paste that as an
+         * attachment; anything else is text. */
+        if (composer && attach_add(pasted)) return true;
+        char clean[2048];
+        int k = 0;
+        for (const char *s = pasted; *s && k < (int)sizeof clean - 1; s++)
+            if ((unsigned char)*s >= 0x20 || *s == '\t') clean[k++] = *s;
+        clean[k] = '\0';
+        insert_text(tf, buf, cap, clean);
+        return true;
+    }
+    return handled;
 }
 
 static void handle_shortcuts(void) {
@@ -3088,37 +3285,7 @@ static void handle_shortcuts(void) {
                 tf_key(tf, buf, cap, TF_KEY_BACKSPACE, false);
             }
         }
-        if (platform_key_pressed(p, 'v')) {
-            bool handled = false;
-            /* Files and pictures first: a file manager or a screenshot tool
-             * puts a list of paths or image bytes on the clipboard. Only the
-             * composer takes them - a path pasted into the token field is
-             * just text. */
-            if (g_focus == F_COMPOSER) {
-                char files[ATTACH_MAX][ATTACH_PATH_MAX];
-                int n = platform_clipboard_get_files(p, files, ATTACH_MAX);
-                for (int i = 0; i < n; i++) {
-                    if (attach_add(files[i])) handled = true;
-                    else remove(files[i]);   /* our temp copy, not theirs */
-                }
-                if (n > 0) handled = true;
-            }
-            char pasted[2048];
-            if (!handled &&
-                platform_clipboard_get(p, pasted, sizeof pasted)) {
-                /* A copied file arrives as a path or as a file:// URI. Paste
-                 * that as an attachment; anything else is text. */
-                if (g_focus == F_COMPOSER && attach_add(pasted)) return;
-                /* Keep only printable characters: a token or a message line
-                 * cannot contain newlines from a multi-line copy. */
-                char clean[2048];
-                int k = 0;
-                for (const char *s = pasted; *s && k < (int)sizeof clean - 1; s++)
-                    if ((unsigned char)*s >= 0x20 || *s == '\t') clean[k++] = *s;
-                clean[k] = '\0';
-                insert_text(tf, buf, cap, clean);
-            }
-        }
+        if (platform_key_pressed(p, 'v')) paste_into(tf, buf, cap);
     }
 
     if (!tf) return;
@@ -3170,6 +3337,17 @@ static void handle_right_click(void) {
     Platform *p = g_pl;
     if (!p->right_pressed) return;
     if (!g_app.logged_in || g_settings_open || g_pc_open) return;
+
+    /* The message box has its own menu, and it is tested before anything else:
+     * the composer sits at the bottom of the window, over the transcript. */
+    if (g_box_composer.found && inside_box(g_box_composer.box, p)) {
+        g_comp_menu_open = true;
+        g_comp_menu_x = p->mouse_x;
+        g_comp_menu_y = p->mouse_y;
+        g_focus = F_COMPOSER;
+        g_ctx_open = false;
+        return;
+    }
 
     /* A picture carries its own three rows and it sits inside a message row,
      * so it is tested first - the same order the left click uses. */
@@ -3229,12 +3407,21 @@ static void handle_click(void) {
 
     /* With the settings sheet up, the only clickable things are its own rows
      * (handled by Clay's hover callbacks); a click must not also land on the
-     * channel list behind it. */
-    if (g_settings_open) return;
+     * channel list behind it. A press on the backdrop closes the sheet, which is
+     * what a modal is expected to do. */
+    if (g_settings_open) {
+        if (!pointer_on_settings_panel()) g_settings_open = false;
+        return;
+    }
 
     /* The context menu and the profile card float above everything. A press
      * inside one belongs to its own rows; a press outside dismisses it and then
      * does its normal job. */
+    if (g_comp_menu_open) {
+        Clay_ElementData m = Clay_GetElementData(CLAY_ID("ComposerMenu"));
+        if (m.found && inside_box(m.boundingBox, p)) return;
+        g_comp_menu_open = false;
+    }
     if (g_ctx_open) {
         if (g_box_ctx.found && inside_box(g_box_ctx.box, p)) return;
         g_ctx_open = false;
@@ -3442,6 +3629,9 @@ static void handle_keys(void) {
         g_pc_open = false;
         return;
     }
+    if (g_comp_menu_open && platform_key_pressed(p, PK_ESCAPE)) {
+        g_comp_menu_open = false;
+    }
     if (g_settings_open && platform_key_pressed(p, PK_ESCAPE)) {
         g_settings_open = false;
         return;
@@ -3498,7 +3688,118 @@ static void handle_keys(void) {
     (void)changed;
 }
 
+/* True when a modal is up and this action belongs to it. Clay's hover
+ * callbacks fire for whatever element is under the pointer, and a modal's
+ * backdrop does not stop that: a press on the settings sheet used to select the
+ * DM behind it, and a press on the profile card could start a channel. So every
+ * action that is not the modal's own is dropped in apply_actions(). */
+static bool modal_owns_action(int action) {
+    if (g_settings_open)
+        return action == ACT_SETTINGS || action == ACT_CLOSE_SETTINGS ||
+               (action >= ACT_THEME_LIGHT && action <= ACT_THEME_SYSTEM) ||
+               action == ACT_NAMES_DISPLAY || action == ACT_NAMES_USERNAME;
+    if (g_pc_open)
+        return action >= ACT_PC_MENU && action <= ACT_PC_CLOSE;
+    if (g_ctx_open)
+        return (action > ACT_CTX_REPLY - 1 && action < ACT_CTX_EMOJI_BASE + ACT_CTX_COUNT) ||
+               (action >= ACT_IMG_OPEN && action <= ACT_IMG_COPY);
+    return true;
+}
+
+/* Is the pointer over the settings panel (rather than its backdrop)? */
+static bool pointer_on_settings_panel(void) {
+    Clay_ElementData d = Clay_GetElementData(CLAY_ID("SettingsPanel"));
+    return d.found && g_pl && inside_box(d.boundingBox, g_pl);
+}
+
 static void apply_actions(void) {
+    /* The Settings button sits over the channel list, and Clay fires a hover
+     * callback for every element under the pointer: a press on it could end up
+     * as "select the DM behind the button" instead of "open the sheet". The
+     * button is on top, so a press inside its box is the button's, full stop. */
+    if (!g_settings_open && g_app.logged_in && g_pl && g_pl->mouse_down) {
+        Clay_ElementData sb = Clay_GetElementData(CLAY_ID("SettingsButton"));
+        if (sb.found && inside_box(sb.boundingBox, g_pl) &&
+            g_pending_action != ACT_SETTINGS) {
+            /* Not "open the sheet" here: Clay delivers the button's own hover a
+             * frame later, and forcing it would open *and* close it. This only
+             * throws away whatever the row underneath claimed. */
+            g_pending_action = ACT_NONE;
+        }
+    }
+
+    /* A modal is a modal: a press that is not its own closes it (the settings
+     * sheet and the profile card) instead of reaching the row behind it. */
+    if (g_pending_action && !modal_owns_action(g_pending_action)) {
+        if (g_settings_open && !pointer_on_settings_panel()) g_settings_open = false;
+        g_pending_action = ACT_NONE;
+    }
+    /* ---- the picker's drawers and the saved GIFs ------------------------ */
+    if (g_pending_action >= ACT_PICK_TAB_EMOJI && g_pending_action <= ACT_PICK_TAB_GIF) {
+        g_pick_tab = g_pending_action - ACT_PICK_TAB_EMOJI;
+        g_pending_action = ACT_NONE;
+        return;
+    }
+    if (g_pending_action >= ACT_GIF_INSERT &&
+        g_pending_action < ACT_GIF_INSERT + PREFS_GIF_MAX) {
+        int i = g_pending_action - ACT_GIF_INSERT;
+        g_pending_action = ACT_NONE;
+        const char *url = prefs_gif(i);
+        if (url[0]) {
+            /* Discord renders a GIF by its URL, so that is what goes in the
+             * box: the same text a paste of a Tenor link would put there. */
+            insert_text(&g_tf_composer, g_composer, CONTENT_MAX, url);
+            g_focus = F_COMPOSER;
+            g_focus_requested = true;
+            g_emoji_open = false;
+        }
+        return;
+    }
+    if (g_pending_action == ACT_IMG_FAVORITE) {
+        g_pending_action = ACT_NONE;
+        if (g_ctx_img_url[0] && prefs_gif_add(g_ctx_img_url))
+            fprintf(stderr, "claycord: saved %s to the GIF drawer (%d kept)\n",
+                    g_ctx_img_url, prefs_gif_count());
+        g_ctx_open = false;
+        g_ctx_image = false;
+        return;
+    }
+
+    /* ---- the composer's menu ------------------------------------------- */
+    if (g_pending_action >= ACT_CM_PASTE && g_pending_action <= ACT_CM_SELECT_ALL) {
+        int a = g_pending_action;
+        g_pending_action = ACT_NONE;
+        if (!g_comp_menu_open) return;
+        g_comp_menu_open = false;
+        g_focus = F_COMPOSER;
+        g_focus_requested = true;
+        char clip[4096];
+        switch (a) {
+            case ACT_CM_PASTE:
+                paste_into(&g_tf_composer, g_composer, CONTENT_MAX);
+                break;
+            case ACT_CM_COPY:
+                if (tf_copy(&g_tf_composer, g_composer, clip, sizeof clip))
+                    platform_clipboard_set(g_pl, clip, strlen(clip));
+                break;
+            case ACT_CM_CUT:
+                if (tf_copy(&g_tf_composer, g_composer, clip, sizeof clip)) {
+                    platform_clipboard_set(g_pl, clip, strlen(clip));
+                    tf_key(&g_tf_composer, g_composer, CONTENT_MAX, TF_KEY_BACKSPACE, false);
+                }
+                break;
+            case ACT_CM_SELECT_ALL:
+                tf_select_all(&g_tf_composer);
+                break;
+            case ACT_CM_CLEAR:
+                tf_select_all(&g_tf_composer);
+                tf_key(&g_tf_composer, g_composer, CONTENT_MAX, TF_KEY_BACKSPACE, false);
+                break;
+            default: break;
+        }
+        return;
+    }
+
     /* ---- the message context menu ------------------------------------- */
     if (g_pending_action >= ACT_CTX_EMOJI_BASE &&
         g_pending_action < ACT_CTX_EMOJI_BASE + ACT_CTX_COUNT) {
@@ -3908,6 +4209,7 @@ bool ui_init(Platform *p) {
     profiles_reload();
     g_scroll_count = 0;
     prefs_load();
+    prefs_gifs_load();
 
     scroll_track(CLAY_ID("Messages"));
     scroll_track(CLAY_ID("ChannelScroll"));
@@ -4255,20 +4557,50 @@ static bool scrim_open(void) {
  * before the picture and Markdown passes that paint into the same frame
  * afterwards. Without this, the message body under an open menu is painted on
  * top of it and the menu reads as a jumble of two texts. */
+/* Every floating panel that is up, as a rectangle: the context menu, the
+ * profile card, the settings panel, the emoji picker and the composer's menu.
+ * These are all painted by Clay while the picture and Markdown passes run
+ * afterwards, so anything they cover has to be left out of those passes - text
+ * bleeding through the emoji drawer was the same bug as avatars vanishing
+ * behind a modal, seen from the other side. */
+static int open_panels(Clay_BoundingBox *out, int max) {
+    int n = 0;
+    static Clay_ElementData d;
+    if (g_settings_open) {
+        d = Clay_GetElementData(CLAY_ID("SettingsPanel"));
+        if (d.found && n < max) out[n++] = d.boundingBox;
+    }
+    if (g_pc_open && g_box_pc.found && n < max) out[n++] = g_box_pc.box;
+    if (g_ctx_open && g_box_ctx.found && n < max) out[n++] = g_box_ctx.box;
+    if (g_emoji_open) {
+        d = Clay_GetElementData(CLAY_ID("EmojiPicker"));
+        if (d.found && n < max) out[n++] = d.boundingBox;
+    }
+    if (g_comp_menu_open) {
+        d = Clay_GetElementData(CLAY_ID("ComposerMenu"));
+        if (d.found && n < max) out[n++] = d.boundingBox;
+    }
+    return n;
+}
+
+static bool boxes_overlap(const Clay_BoundingBox *a, const Clay_BoundingBox *b) {
+    return a->x < b->x + b->width && a->x + a->width > b->x &&
+           a->y < b->y + b->height && a->y + a->height > b->y;
+}
+
+/* True when the box is inside the opaque part of an open panel. */
+static bool panel_covers(const Clay_BoundingBox *box) {
+    if (!box) return false;
+    Clay_BoundingBox panels[5];
+    int n = open_panels(panels, 5);
+    for (int i = 0; i < n; i++)
+        if (boxes_overlap(box, &panels[i])) return true;
+    return false;
+}
+
 static bool overlay_covers(const Clay_BoundingBox *box) {
     if (scrim_open()) return true;
-    if (!box) return false;
-    const Clay_BoundingBox *open[2];
-    int n = 0;
-    if (g_ctx_open && g_box_ctx.found) open[n++] = &g_box_ctx.box;
-    if (g_pc_open && g_box_pc.found) open[n++] = &g_box_pc.box;
-    for (int i = 0; i < n; i++) {
-        const Clay_BoundingBox *o = open[i];
-        if (box->x < o->x + o->width && box->x + box->width > o->x &&
-            box->y < o->y + o->height && box->y + box->height > o->y)
-            return true;
-    }
-    return false;
+    return panel_covers(box);
 }
 
 static void draw_images(void) {
@@ -4282,18 +4614,13 @@ static void draw_images(void) {
         if (!g_img[i].url[0] && !g_img[i].path[0]) continue;
         Clay_ElementData d = Clay_GetElementData(g_img[i].id);
         if (!d.found) continue;
-        /* A scrim owns the window: only the preview's own picture (which is
-         * not clipped to the conversation) is painted through it. */
-        /* Three different overlays, three different rules. A menu or a card
-         * owns only its own rectangle, and whatever it covers stays covered.
-         * The settings sheet is opaque and fills the middle of the window, so
-         * nothing is painted over it. The lightbox only dims the window, so
-         * the pictures behind it are painted and then dimmed back down - that
-         * is why the server icons no longer vanish when a picture is opened. */
-        bool preview_scrim = g_preview[0] != '\0' || g_preview_url[0] != '\0';
-        if (!preview_scrim && scrim_open()) continue;
-        if (overlay_covers(&d.boundingBox) && !g_img[i].top) continue;
-        bool under_scrim = preview_scrim && !g_img[i].top;
+        /* Every modal here dims the window rather than replacing it: the
+         * settings sheet, the profile card and the lightbox all let the panes
+         * behind them show through. So the pictures keep being painted, and
+         * each one that is *behind* the scrim gets the scrim put back over its
+         * own box. Only the modal's opaque panel hides what is under it. */
+        if (!g_img[i].top && panel_covers(&d.boundingBox)) continue;
+        bool under_scrim = scrim_open() && !g_img[i].top;
 
         ImageId id = g_img[i].path[0]
                          ? image_load_file(g_img[i].path)
@@ -4825,8 +5152,12 @@ void ui_frame(Platform *p, float dt) {
         /* Screenshot hook: CLAYCORD_UI_GUILD=n opens that server instead of
          * the DMs. */
         const char *pick = getenv("CLAYCORD_UI_GUILD");
-        if (pick && pick[0]) state_select_server(atoi(pick));
-        else state_select_dm();
+        if (pick && pick[0]) {
+            state_select_server(atoi(pick));
+            g_auto_selected = true;   /* asked for, not guessed */
+        } else if (state_select_dm()) {
+            g_auto_selected = true;
+        }
         /* Remember this account so the next start is one click. */
         if (g_app.token[0] && g_app.user_name[0] &&
             profile_save(g_app.user_name, g_app.token)) {
@@ -4834,6 +5165,7 @@ void ui_frame(Platform *p, float dt) {
         }
     } else if (!g_app.logged_in) {
         was_logged_in = false;
+        g_auto_selected = false;
     }
 
     /* A send the server rejected: put the text back rather than lose it. */
@@ -4864,14 +5196,39 @@ void ui_frame(Platform *p, float dt) {
     }
 
     /* Lazy history: the moment a channel is on screen with nothing in it, ask
-     * the network thread for its messages. */
+     * the network thread for its messages - and ask again if the answer never
+     * comes. Signing in used to land on a DM whose transcript stayed empty
+     * because the one request went out before READY, and nothing retried it. */
     if (g_app.logged_in) {
         char cid[32];
         state_selected_channel_id(cid, sizeof cid);
-        if (cid[0] && strcmp(cid, g_fetched_channel) != 0 &&
-            state_selected_message_count() == 0) {
-            str_cpy(g_fetched_channel, sizeof g_fetched_channel, cid);
-            discord_fetch_messages(cid);
+        if (!cid[0] && !g_auto_selected) {
+            /* The DM list arrived after READY, so signing in selected nothing:
+             * take the first conversation once, and only once. */
+            if (state_select_dm()) {
+                g_auto_selected = true;
+                state_selected_channel_id(cid, sizeof cid);
+            }
+        }
+        if (cid[0]) {
+            bool new_channel = strcmp(cid, g_fetched_channel) != 0;
+            if (new_channel) {
+                str_cpy(g_fetched_channel, sizeof g_fetched_channel, cid);
+                g_fetch_tries = 0;
+                g_fetch_frame = g_frame_no;
+            }
+            if (state_selected_message_count() == 0) {
+                bool first = new_channel;
+                bool retry = !new_channel && g_fetch_tries > 0 &&
+                             g_fetch_tries < 6 && g_frame_no > g_fetch_frame + 60;
+                if (first || retry) {
+                    g_fetch_tries++;
+                    g_fetch_frame = g_frame_no;
+                    discord_fetch_messages(cid);
+                }
+            } else {
+                g_fetch_tries = 0;
+            }
         }
     }
 
@@ -5147,6 +5504,45 @@ bool ui_selftest(void) {
         p.mouse_pressed = false;
         p.mouse_down = false;
         ui_frame(&p, dt);
+        if (g_settings_open) {
+            /* While the sheet is up, a press on the channel list behind it must
+             * not select anything - that is the "clicking settings opens a DM"
+             * bug - and a press outside the panel closes the sheet instead. */
+            char before[32] = "", after[32] = "";
+            state_selected_channel_id(before, sizeof before);
+            Clay_ElementData row0 = Clay_GetElementData(
+                Clay_GetElementIdWithIndex(CLAY_STRING("Channel"), 0));
+            if (row0.found) {
+                p.mouse_x = row0.boundingBox.x + row0.boundingBox.width * 0.5f;
+                p.mouse_y = row0.boundingBox.y + row0.boundingBox.height * 0.5f;
+                p.mouse_pressed = true;
+                p.mouse_down = true;
+                ui_frame(&p, dt);
+                p.mouse_pressed = false;
+                p.mouse_down = false;
+                ui_frame(&p, dt);
+                state_selected_channel_id(after, sizeof after);
+                if (strcmp(before, after) != 0) {
+                    fprintf(stderr, "ui: a click behind the settings sheet changed "
+                                    "the channel ('%s' -> '%s')\n", before, after);
+                    ok = false;
+                }
+                if (g_settings_open) {
+                    fprintf(stderr, "ui: a click on the backdrop did not close "
+                                    "the sheet\n");
+                    ok = false;
+                }
+                /* Re-open for the Escape test below. */
+                p.mouse_x = btn.boundingBox.x + btn.boundingBox.width * 0.5f;
+                p.mouse_y = btn.boundingBox.y + btn.boundingBox.height * 0.5f;
+                p.mouse_pressed = true;
+                p.mouse_down = true;
+                ui_frame(&p, dt);
+                p.mouse_pressed = false;
+                p.mouse_down = false;
+                ui_frame(&p, dt);
+            }
+        }
         if (!g_settings_open) {
             fprintf(stderr, "ui: the settings button did nothing\n");
             ok = false;
@@ -5720,6 +6116,63 @@ bool ui_selftest(void) {
         attach_clear();
     }
 
+    /* 6a-3b. The composer's own menu. Right click in the message box opens it,
+     * and its Paste row does what Ctrl+V does - there are two ways in, one
+     * path through paste_into(). */
+    {
+        const char *text = "pasted from the menu";
+        attach_clear();
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        tf_set_caret(&g_tf_composer, 0, false);
+        setenv("CLAYCORD_CLIPBOARD_TEXT", text, 1);
+
+        ui_frame(&p, dt);   /* lay the composer out */
+        if (!g_box_composer.found) {
+            fprintf(stderr, "ui: the composer has no box to right click\n");
+            ok = false;
+        } else {
+            p.mouse_x = g_box_composer.box.x + 20.0f;
+            p.mouse_y = g_box_composer.box.y + g_box_composer.box.height * 0.5f;
+            p.right_pressed = true;
+            ui_frame(&p, dt);
+            p.right_pressed = false;
+            if (!g_comp_menu_open) {
+                fprintf(stderr, "ui: right click in the composer did not open its menu\n");
+                ok = false;
+            }
+            ui_frame(&p, dt);   /* lay the menu out */
+            Clay_ElementData row = Clay_GetElementData(
+                Clay_GetElementIdWithIndex(CLAY_STRING("CtxItem"), ACT_CM_PASTE));
+            if (!row.found) {
+                fprintf(stderr, "ui: the composer menu has no Paste row\n");
+                ok = false;
+            } else {
+                p.mouse_x = row.boundingBox.x + row.boundingBox.width * 0.5f;
+                p.mouse_y = row.boundingBox.y + row.boundingBox.height * 0.5f;
+                p.mouse_pressed = true;
+                p.mouse_down = true;
+                ui_frame(&p, dt);
+                p.mouse_pressed = false;
+                p.mouse_down = false;
+                ui_frame(&p, dt);
+            }
+            if (strcmp(g_composer, text) != 0) {
+                fprintf(stderr, "ui: the Paste row did not paste (box is \"%s\")\n",
+                        g_composer);
+                ok = false;
+            }
+            if (g_comp_menu_open) {
+                fprintf(stderr, "ui: the composer menu stayed open after pasting\n");
+                ok = false;
+            }
+        }
+        unsetenv("CLAYCORD_CLIPBOARD_TEXT");
+        g_composer[0] = '\0';
+        tf_sync(&g_tf_composer, g_composer, CONTENT_MAX);
+        attach_clear();
+    }
+
     /* 6a-4. A send puts a greyed-out row in the list before the server has
      * answered, and the row is a real message in the model (so the menu, the
      * scroll and the unread marker all treat it as one). */
@@ -5831,6 +6284,51 @@ bool ui_selftest(void) {
         if (!emoji_available() && g_big_emoji_count > 0) {
             fprintf(stderr, "ui: jumbo emoji without a colour font\n");
             ok = false;
+        }
+
+        /* Grouping: the demo has two lines from one person inside one minute,
+         * and the second one must be the compact row - no avatar, no name. */
+        {
+            int compact = 0;
+            for (int i = 0; i < g_msg_count; i++)
+                if (g_msg[i].compact) compact++;
+            if (compact < 1) {
+                fprintf(stderr, "ui: two lines in one minute were not grouped\n");
+                ok = false;
+            }
+            /* ... and a row from somebody else must not have been swallowed. */
+            if (compact >= g_msg_count) {
+                fprintf(stderr, "ui: every row was grouped together\n");
+                ok = false;
+            }
+        }
+
+        /* The GIF drawer: a saved URL comes back after a reload, and only
+         * http(s) is worth keeping. */
+        {
+            char cfg_gif[] = "/tmp/claycord-gifs-XXXXXX";
+            char gif_dir[64] = "";
+            if (mkdtemp(cfg_gif)) {
+                snprintf(gif_dir, sizeof gif_dir, "%s", cfg_gif);
+                const char *old_dir = getenv("CLAYCORD_CONFIG_DIR");
+                char keep[512];
+                str_cpy(keep, sizeof keep, old_dir ? old_dir : "");
+                setenv("CLAYCORD_CONFIG_DIR", gif_dir, 1);
+                if (!prefs_gif_add("https://example.com/cat.gif") ||
+                    prefs_gif_add("not a url") ||
+                    !prefs_gif_contains("https://example.com/cat.gif")) {
+                    fprintf(stderr, "ui: a GIF favourite was not kept\n");
+                    ok = false;
+                }
+                prefs_gifs_load();
+                if (prefs_gif_count() != 1 ||
+                    strcmp(prefs_gif(0), "https://example.com/cat.gif") != 0) {
+                    fprintf(stderr, "ui: the GIF favourites did not survive a reload\n");
+                    ok = false;
+                }
+                if (keep[0]) setenv("CLAYCORD_CONFIG_DIR", keep, 1);
+                else unsetenv("CLAYCORD_CONFIG_DIR");
+            }
         }
 
         /* A custom emoji delivered by the network thread becomes a picker cell
