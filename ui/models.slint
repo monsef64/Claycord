@@ -1,0 +1,44 @@
+// Claycord - a native Discord client.
+//
+// models.slint - the rows the engine hands to the window. They are plain data:
+// the bridge fills them from the model in src/state.cpp, the markup draws them.
+
+export struct UiGuild {
+    id: string,
+    name: string,
+    initial: string,
+    // Index into Avatars.ring, derived from the id so a server keeps its colour.
+    tone: int,
+    has-icon: bool,
+}
+
+export struct UiChannel {
+    id: string,
+    name: string,
+    // "#" or "@", or "" for a voice channel and the like.
+    sigil: string,
+    active: bool,
+}
+
+export struct UiMessage {
+    id: string,
+    author: string,
+    // The handle, shown greyed after the name when the two differ.
+    handle: string,
+    initial: string,
+    tone: int,
+    time: string,
+    text: string,
+    // A line the client wrote itself ("This is the beginning of ...").
+    note: bool,
+    self: bool,
+    // Queued, not yet accepted by the server.
+    pending: bool,
+}
+
+// What the status line at the bottom of the sidebar says.
+export enum LinkState {
+    offline,
+    connecting,
+    online,
+}
