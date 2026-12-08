@@ -1062,7 +1062,9 @@ Each job:
    offline end-to-end test against a mock Discord (`tests/e2e.sh`, which also
    checks the encrypted saved login), and a windowed `Xvfb` render test that
    asserts the frame read back from the GPU is neither blank nor missing a
-   colour channel, and that the run reports which OpenGL driver drew it.
+   colour channel, that the run reports which OpenGL driver drew it, and that
+   the windowed `--self-test` - which draws, reads the frame back and compares -
+   passes on that display.
 5. Prints the interesting logs into the run when something fails, so a red run
    can be read without downloading anything.
 6. Uploads `claycord-<target>.tar.gz`: the client, the headless renderer, this

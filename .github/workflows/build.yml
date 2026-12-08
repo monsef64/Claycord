@@ -40,11 +40,10 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get update -qq
-          # Clay computes the layout and our own rasteriser draws the frame into
-          # a memory buffer; the window hands that buffer to the GPU through
-          # OpenGL/GLX when the headers are available (the Makefile probes for
-          # them and falls back to the X11 blitter when they are not).
-          #   libgl1-mesa-dev: GL/GLX headers and libGL.
+          # Clay computes the layout and our own OpenGL renderer draws it; the
+          # headless binary keeps the software rasteriser for the tests.
+          #   libgl1-mesa-dev: GL/GLX headers and libGL - the window needs them,
+          #   and `make` stops with the package name if they are missing.
           # No widget toolkit package here on purpose.
           #   libharfbuzz-dev + libfribidi-dev: text shaping and bidi, which is
           #   what makes Arabic join and read right to left.
