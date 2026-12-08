@@ -1,5 +1,10 @@
 /*
- * gfx.c - software rasteriser primitives (see gfx.h).
+ * gfx.c - the software rasteriser: the headless backend of gfx.h.
+ *
+ * The window draws with OpenGL (src/gfx_gl.c) and links none of this. This file
+ * exists for claycord-headless - no display, no driver - which is what makes
+ * --screenshot, --self-test and tests/e2e.sh possible, and it doubles as a
+ * second opinion on what the GPU renderer should be drawing.
  *
  * The clipping model is deliberately simple: one stack of intersecting
  * rectangles, and every draw call asks for the effective rectangle first. That
@@ -10,6 +15,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SCISSOR_MAX 16
@@ -425,6 +431,62 @@ void gfx_mask(Surface *s, int x, int y, int w, int h, int stride,
             p[1] = (unsigned char)((c.g * a + p[1] * ia) / 255u);
             p[2] = (unsigned char)((c.b * a + p[2] * ia) / 255u);
             p[3] = 255;
+        }
+    }
+}
+
+/* ---- the palette reveal --------------------------------------------------
+ * The software backend keeps the frame in a buffer of its own and blends the
+ * two together pixel by pixel; the GPU one keeps a texture and draws two rings
+ * of geometry instead (gfx_gl.c). Same two calls either way. */
+
+static unsigned char *g_reveal_px;
+static size_t g_reveal_cap;
+static int g_reveal_w, g_reveal_h;
+
+bool gfx_reveal_begin(Surface *s) {
+    if (!s || !s->px || s->w <= 0 || s->h <= 0 || s->pitch <= 0) return false;
+    size_t need = (size_t)s->w * 4u * (size_t)s->h;
+    if (need != g_reveal_cap) {
+        unsigned char *nb = realloc(g_reveal_px, need);
+        if (!nb) return false;
+        g_reveal_px = nb;
+        g_reveal_cap = need;
+    }
+    for (int y = 0; y < s->h; y++)
+        memcpy(g_reveal_px + (size_t)y * (size_t)s->w * 4u,
+               s->px + (size_t)y * (size_t)s->pitch, (size_t)s->w * 4u);
+    g_reveal_w = s->w;
+    g_reveal_h = s->h;
+    return true;
+}
+
+void gfx_reveal_draw(Surface *s, float ox, float oy, float inner, float outer) {
+    if (!s || !s->px || !g_reveal_px) return;
+    if (s->w != g_reveal_w || s->h != g_reveal_h) return;
+    float span = outer - inner;
+    if (span <= 0.0f) return;
+    for (int y = 0; y < s->h; y++) {
+        const unsigned char *old_row = g_reveal_px + (size_t)y * (size_t)s->w * 4u;
+        unsigned char *new_row = s->px + (size_t)y * (size_t)s->pitch;
+        float dy = (float)y - oy;
+        for (int x = 0; x < s->w; x++) {
+            float dx = (float)x - ox;
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d <= inner) continue;            /* new palette shows here */
+            unsigned char *np = new_row + (size_t)x * 4u;
+            const unsigned char *op = old_row + (size_t)x * 4u;
+            if (d >= outer) {                     /* old palette still here */
+                memcpy(np, op, 4u);
+                continue;
+            }
+            /* Feathered edge: 0 at the inner edge (new), 1 at the outer (old). */
+            float k = (d - inner) / span;
+            k = k * k * (3.0f - 2.0f * k);
+            float keep = 1.0f - k;
+            for (int c = 0; c < 4; c++)
+                np[c] = (unsigned char)((float)np[c] * keep +
+                                        (float)op[c] * (1.0f - keep) + 0.5f);
         }
     }
 }

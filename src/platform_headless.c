@@ -42,11 +42,26 @@ bool platform_open(Platform *p, int width, int height, const char *title) {
     return true;
 }
 
-/* There is no window to present to, so the renderer choice is moot; the frames
- * still go through the same software rasteriser. */
-void platform_set_renderer(PlatformRenderer which) { (void)which; }
-PlatformRenderer platform_renderer(void) { return PLATFORM_RENDERER_CPU; }
+/* The headless binary has no window and no GL: it draws with the software
+ * rasteriser into a plain buffer, which is what makes --screenshot and the
+ * self-test work without a display. */
 const char *platform_renderer_name(void) { return "CPU (headless)"; }
+
+bool platform_read_rgb(Platform *p, unsigned char *rgb, int w, int h) {
+    if (!p || !p->pixels || !rgb || w <= 0 || h <= 0) return false;
+    for (int y = 0; y < h; y++) {
+        const unsigned char *src = p->pixels + (size_t)y * (size_t)p->pitch;
+        unsigned char *dst = rgb + (size_t)y * (size_t)w * 3u;
+        for (int x = 0; x < w; x++) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            src += 4;
+            dst += 3;
+        }
+    }
+    return true;
+}
 
 bool platform_poll(Platform *p) {
     if (!p) return false;

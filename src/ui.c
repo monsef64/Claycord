@@ -64,8 +64,6 @@ static float g_scale_override;
  * ui_frame() starts this as soon as theme_set() has left a transition behind,
  * so it also covers a theme chosen with --theme/CLAYCORD_UI_THEME_SWITCH. */
 #define REVEAL_SECONDS 0.45f
-static unsigned char *g_reveal_from;
-static size_t g_reveal_cap;
 static int g_reveal_w, g_reveal_h;
 static bool g_reveal_active;
 static float g_reveal_t;
@@ -436,12 +434,6 @@ static bool g_test_wheel_done;
 static char g_test_theme[16];
 static int g_test_theme_frame;
 
-/* Headless testing hook: CLAYCORD_UI_RENDERER=gpu|cpu presses that row of the
- * settings sheet on frame 4, so the saved preference can be checked by the
- * end-to-end run (the row itself is a plain click away from any user). */
-static char g_test_renderer[8];
-static int g_test_renderer_frame;
-
 /* Headless testing hook: CLAYCORD_UI_PENDING=1 adds a not-yet-sent message on
  * frame 3, so the greyed-out row can be screenshotted without a server. */
 static int g_test_pending;
@@ -521,7 +513,6 @@ static FieldBox g_box_pc;
 /* Settings sheet (light / dark / system). */
 static bool g_settings_open;
 static char g_settings_note[96];
-static char g_renderer_note[96];
 
 /* Reserve a slot for this frame and start the download. `url` may be empty:
  * the element is still declared, it just keeps its placeholder. */
@@ -1047,8 +1038,6 @@ static bool g_react_handled;
 #define ACT_PC_COPY_ID     225
 #define ACT_NAMES_DISPLAY  236
 #define ACT_NAMES_USERNAME 237
-#define ACT_RENDERER_CPU   238
-#define ACT_RENDERER_GPU   239
 #define ACT_PC_BLOCK       226
 #define ACT_PC_FRIEND      227
 #define ACT_PC_CLOSE       228
@@ -2584,30 +2573,6 @@ static void name_option(const char *label, const char *hint, bool value,
     }
 }
 
-/* The same two-choice row for the renderer. It is saved immediately, like the
- * names, but it is read when the window is made - so the note says so. */
-static void renderer_option(const char *label, const char *hint, bool value,
-                            int action) {
-    bool active = prefs_renderer_gpu() == value;
-    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(36))},
-                             .padding = {ui_f(12), ui_f(12), 0, 0},
-                             .childGap = (uint16_t)ui_f(8),
-                             .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
-                  .backgroundColor = active ? slot(T_BG_ACTIVE) : slot(T_BG_HOVER),
-                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6)),
-                  .border = active ? (Clay_BorderElementConfig){
-                                .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
-                            : (Clay_BorderElementConfig){0}}) {
-        Clay_OnHover(on_hover, (void *)(intptr_t)action);
-        const char *title = active ? fs("%s \xE2\x9C\x93", label) : label;
-        CLAY_TEXT(DSTR(title), CLAY_TEXT_CONFIG(
-            {.fontSize = (uint16_t)ui_f(14),
-             .textColor = active ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_NORMAL)}));
-        CLAY_TEXT(DSTR(hint), CLAY_TEXT_CONFIG(
-            {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
-    }
-}
-
 /* One row of the appearance picker. Active row: accent border + a checkmark. */
 static void theme_option(const char *label, const char *mode, int action) {
     bool active = strcasecmp(theme_mode(), mode) == 0;
@@ -3434,23 +3399,6 @@ static void build_settings_sheet(void) {
             name_option("Usernames", "@amal_97, not Amal", false,
                         ACT_NAMES_USERNAME);
 
-            /* No paragraph under this heading: the two rows say what each path
-             * is, and every extra wrapped line pushes the sheet past the height
-             * of an 800-pixel window, where Clay starts shrinking the rows. */
-            CLAY_TEXT(CLAY_STRING("Renderer"), CLAY_TEXT_CONFIG(
-                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
-            renderer_option("CPU", "Software blit - recommended", false,
-                            ACT_RENDERER_CPU);
-            renderer_option("GPU", "Texture upload through OpenGL", true,
-                            ACT_RENDERER_GPU);
-            CLAY_TEXT(DSTR(fs("In use now: %s", platform_renderer_name())),
-                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(11),
-                                        .textColor = slot(T_TEXT_MUTED)}));
-            if (g_renderer_note[0]) {
-                CLAY_TEXT(DSTR(g_renderer_note), CLAY_TEXT_CONFIG(
-                    {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
-            }
-
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(36))},
                                      .childAlignment = {CLAY_ALIGN_X_CENTER,
                                                         CLAY_ALIGN_Y_CENTER}},
@@ -4009,8 +3957,7 @@ static bool modal_owns_action(int action) {
     if (g_settings_open)
         return action == ACT_SETTINGS || action == ACT_CLOSE_SETTINGS ||
                (action >= ACT_THEME_LIGHT && action <= ACT_THEME_SYSTEM) ||
-               action == ACT_NAMES_DISPLAY || action == ACT_NAMES_USERNAME ||
-               action == ACT_RENDERER_CPU || action == ACT_RENDERER_GPU;
+               action == ACT_NAMES_DISPLAY || action == ACT_NAMES_USERNAME;
     if (g_pc_open)
         return action >= ACT_PC_MENU && action <= ACT_PC_CLOSE;
     if (g_ctx_open)
@@ -4365,19 +4312,6 @@ static void apply_actions(void) {
                      "Showing usernames.");
             g_pending_action = ACT_NONE;
             break;
-        case ACT_RENDERER_CPU:
-        case ACT_RENDERER_GPU: {
-            bool gpu = g_pending_action == ACT_RENDERER_GPU;
-            prefs_set_renderer_gpu(gpu);
-            /* The context is made with the window, so this is a next-launch
-             * change; saying "restart" beats a switch that silently does
-             * nothing until the next run. */
-            bool live = (platform_renderer() == PLATFORM_RENDERER_GPU) == gpu;
-            snprintf(g_renderer_note, sizeof g_renderer_note, "%s",
-                     live ? "Saved." : "Saved - restart Claycord to switch.");
-            g_pending_action = ACT_NONE;
-            break;
-        }
         case ACT_SETTINGS:
             g_emoji_open = false;
             g_ctx_open = false;
@@ -4601,11 +4535,6 @@ bool ui_init(Platform *p) {
     const char *sheet = getenv("CLAYCORD_UI_SETTINGS");
     if (sheet && sheet[0] && sheet[0] != '0') g_settings_open = true;
 
-    const char *picker = getenv("CLAYCORD_UI_RENDERER");
-    if (picker && picker[0] && picker[0] != '0') {
-        str_cpy(g_test_renderer, sizeof g_test_renderer, picker);
-        g_settings_open = true;
-    }
 
     /* Screenshot/testing hook: open the emoji picker without a click. */
     const char *emoji_env = getenv("CLAYCORD_UI_EMOJI");
@@ -4678,9 +4607,6 @@ void ui_shutdown(void) {
     image_shutdown();
     free(g_clay_mem);
     g_clay_mem = NULL;
-    free(g_reveal_from);
-    g_reveal_from = NULL;
-    g_reveal_cap = 0;
     g_reveal_active = false;
     free(g_strpool);
     g_strpool = NULL;
@@ -4975,6 +4901,7 @@ static bool panel_covers(const Clay_BoundingBox *box) {
     return false;
 }
 
+#ifndef CLAYCORD_GL
 /* ---- scaled pictures -----------------------------------------------------
  * A still picture is laid out at the same size every frame, and resampling it
  * (bilinear, four source pixels per output pixel) sixty times a second was the
@@ -5000,14 +4927,6 @@ typedef struct {
 static ScaledPic g_scaled[SCALED_MAX];
 static unsigned long g_scaled_clock;
 static size_t g_scaled_bytes;
-
-static void scaled_clear(void) {
-    for (int i = 0; i < SCALED_MAX; i++) {
-        free(g_scaled[i].px);
-        memset(&g_scaled[i], 0, sizeof g_scaled[i]);
-    }
-    g_scaled_bytes = 0;
-}
 
 /* One slot for this (picture, frame, size), scaling it on the first ask. */
 static const unsigned char *scaled_get(ImageId image, int frame, int cw, int ch,
@@ -5084,6 +5003,8 @@ static const unsigned char *scaled_get(ImageId image, int frame, int cw, int ch,
     g_scaled_bytes += need;
     return s->px;
 }
+
+#endif /* !CLAYCORD_GL */
 
 static void draw_images(void) {
     if (g_img_count == 0) return;
@@ -5168,6 +5089,11 @@ static void draw_images(void) {
         /* Pictures are painted after Clay, so one that belongs *behind* an open
          * scrim is darkened as it is drawn - inside its own circle or rounded
          * corners, not over its square box. */
+#ifdef CLAYCORD_GL
+        /* The GPU samples the picture straight into place: no scaled copy to
+         * keep, no resampling loop, and a GIF costs the same as a still. */
+        gfx_image_dim(&surf, dx, dy, dw, dh, px, w, h, radius, dim);
+#else
         int cw = (int)(dw + 0.5f), chh = (int)(dh + 0.5f);
         /* Half a pixel of layout never shows, and taking it as a whole-pixel box
          * is what lets the blit be a copy instead of a resample. */
@@ -5181,6 +5107,7 @@ static void draw_images(void) {
         } else {
             gfx_image_dim(&surf, dx, dy, dw, dh, px, w, h, radius, dim);
         }
+#endif
         if (clipped) gfx_scissor_pop();
     }
 }
@@ -5256,17 +5183,11 @@ static void draw_big_emoji(void) {
  * circle from the setting that was clicked. */
 static bool reveal_begin(Platform *p) {
     Surface s = platform_surface(p);
-    if (!s.px || s.w <= 0 || s.h <= 0 || s.pitch <= 0) return false;
-    size_t need = (size_t)s.w * 4u * (size_t)s.h;
-    if (need != g_reveal_cap) {
-        unsigned char *nb = realloc(g_reveal_from, need);
-        if (!nb) return false;
-        g_reveal_from = nb;
-        g_reveal_cap = need;
-    }
-    for (int y = 0; y < s.h; y++)
-        memcpy(g_reveal_from + (size_t)y * (size_t)s.w * 4u,
-               s.px + (size_t)y * (size_t)s.pitch, (size_t)s.w * 4u);
+    if (s.w <= 0 || s.h <= 0) return false;
+    /* The backend keeps the frame: pixels in the software one, a texture on
+     * the GPU. Either way the UI only remembers how big it was and where the
+     * circle starts. */
+    if (!gfx_reveal_begin(&s)) return false;
     g_reveal_w = s.w;
     g_reveal_h = s.h;
     if (!(g_reveal_ox >= 0.0f && g_reveal_oy >= 0.0f &&
@@ -5283,7 +5204,7 @@ static bool reveal_begin(Platform *p) {
 /* Composite the old frame back outside a growing circle. The edge is feathered
  * over a few dozen pixels so it reads as light spreading, not a hard wipe. */
 static void reveal_composite(Surface *s, float dt) {
-    if (!g_reveal_active || !g_reveal_from) return;
+    if (!g_reveal_active) return;
     if (!s || s->w != g_reveal_w || s->h != g_reveal_h) {
         g_reveal_active = false;  /* resized mid-animation: show the new frame */
         return;
@@ -5307,32 +5228,7 @@ static void reveal_composite(Surface *s, float dt) {
     float radius = e * (maxd + feather);
     float inner = radius - feather;
     float outer = radius + feather;
-    float span = outer - inner;
-
-    for (int y = 0; y < s->h; y++) {
-        const unsigned char *old_row =
-            g_reveal_from + (size_t)y * (size_t)s->w * 4u;
-        unsigned char *new_row = s->px + (size_t)y * (size_t)s->pitch;
-        float dy = (float)y - g_reveal_oy;
-        for (int x = 0; x < s->w; x++) {
-            float dx = (float)x - g_reveal_ox;
-            float d = sqrtf(dx * dx + dy * dy);
-            if (d <= inner) continue;            /* new palette shows here */
-            unsigned char *np = new_row + (size_t)x * 4u;
-            const unsigned char *op = old_row + (size_t)x * 4u;
-            if (d >= outer) {                     /* old palette still here */
-                memcpy(np, op, 4u);
-                continue;
-            }
-            /* Feathered edge: 0 at the inner edge (new), 1 at the outer (old). */
-            float k = (d - inner) / span;
-            k = k * k * (3.0f - 2.0f * k);
-            float keep = 1.0f - k;
-            for (int c = 0; c < 4; c++)
-                np[c] = (unsigned char)((float)np[c] * keep +
-                                        (float)op[c] * (1.0f - keep) + 0.5f);
-        }
-    }
+    gfx_reveal_draw(s, g_reveal_ox, g_reveal_oy, inner, outer);
     if (g_reveal_t >= 1.0f) g_reveal_active = false;
 }
 
@@ -5557,14 +5453,6 @@ void ui_frame(Platform *p, float dt) {
                 p->mouse_pressed = frame == 8;
             }
         }
-    }
-
-    /* The renderer row is pressed through the same path a click takes: the
-     * action, the preference write and the note in the sheet. */
-    if (g_test_renderer[0] && ++g_test_renderer_frame == 4) {
-        g_pending_action = strcasecmp(g_test_renderer, "gpu") == 0
-                               ? ACT_RENDERER_GPU : ACT_RENDERER_CPU;
-        g_test_renderer[0] = '\0';
     }
 
     if (g_test_theme[0] && ++g_test_theme_frame == 3) {
@@ -6935,30 +6823,10 @@ bool ui_selftest(void) {
         prefs_set_display_names(was);
     }
 
-    /* 6h2. The renderer: the CPU path is the default, the choice survives a
-     * restart, and the settings sheet that offers it fits the window. The last
-     * one is not decoration - a sheet taller than the window is clamped by
-     * Clay, which shrinks the rows and lets a wrapped line overlap the row
-     * below it. */
+    /* 6h2. The settings sheet has to fit the window it opens in. Clay clamps a
+     * panel that is too tall and shrinks the rows, which lets a wrapped line
+     * overlap the row below it - that is how this was found. */
     {
-        bool was = prefs_renderer_gpu();
-        if (was) {
-            fprintf(stderr, "ui: the GPU renderer is on by default\n");
-            ok = false;
-        }
-        prefs_set_renderer_gpu(true);
-        prefs_load();
-        if (!prefs_renderer_gpu()) {
-            fprintf(stderr, "ui: the renderer choice did not survive a reload\n");
-            ok = false;
-        }
-        prefs_set_renderer_gpu(false);
-        prefs_load();
-        if (prefs_renderer_gpu()) {
-            fprintf(stderr, "ui: the renderer choice would not go back to the CPU\n");
-            ok = false;
-        }
-
         bool sheet_was = g_settings_open;
         g_settings_open = true;
         ui_frame(&p, dt);
@@ -6971,13 +6839,12 @@ bool ui_selftest(void) {
                    panel.boundingBox.y + panel.boundingBox.height >
                        (float)p.height + 0.5f) {
             fprintf(stderr, "ui: the settings sheet is taller than the window "
-                            "(%0.f > %d px)\n",
+                            "(%.0f > %d px)\n",
                     panel.boundingBox.height, p.height);
             ok = false;
         }
         g_settings_open = sheet_was;
         ui_frame(&p, dt);
-        (void)was;
     }
 
     /* 6i. The model keeps a ceiling: quiet channels lose their history before

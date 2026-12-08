@@ -10,7 +10,6 @@
 #include <sys/stat.h>
 
 static bool g_display_names = true;
-static bool g_renderer_gpu;   /* CPU unless somebody asked for the GPU */
 
 /* Same override the cache and the saved logins use, so --self-test and the
  * end-to-end run write their preferences into a temporary directory instead of
@@ -67,8 +66,6 @@ void prefs_load(void) {
     char line[32];
     if (read_line("names", line, sizeof line))
         g_display_names = strcasecmp(line, "username") != 0;
-    if (read_line("renderer", line, sizeof line))
-        g_renderer_gpu = strcasecmp(line, "gpu") == 0;
 }
 
 bool prefs_display_names(void) { return g_display_names; }
@@ -77,14 +74,6 @@ void prefs_set_display_names(bool on) {
     if (g_display_names == on) return;
     g_display_names = on;
     write_line("names", on ? "display" : "username");
-}
-
-bool prefs_renderer_gpu(void) { return g_renderer_gpu; }
-
-void prefs_set_renderer_gpu(bool gpu) {
-    if (g_renderer_gpu == gpu) return;
-    g_renderer_gpu = gpu;
-    write_line("renderer", gpu ? "gpu" : "cpu");
 }
 
 const char *prefs_person_name(const char *display, const char *username) {

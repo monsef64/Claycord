@@ -40,11 +40,10 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get update -qq
-          # Clay computes the layout and our own rasteriser draws the frame into
-          # a memory buffer; the window hands that buffer to the GPU through
-          # OpenGL/GLX when the headers are available (the Makefile probes for
-          # them and falls back to the X11 blitter when they are not).
-          #   libgl1-mesa-dev: GL/GLX headers and libGL.
+          # Clay computes the layout and our own OpenGL renderer draws it; the
+          # headless binary keeps the software rasteriser for the tests.
+          #   libgl1-mesa-dev: GL/GLX headers and libGL - the window needs them,
+          #   and `make` stops with the package name if they are missing.
           # No widget toolkit package here on purpose.
           #   libharfbuzz-dev + libfribidi-dev: text shaping and bidi, which is
           #   what makes Arabic join and read right to left.
@@ -225,8 +224,8 @@ jobs:
             echo "::error::binary does not report which renderer it uses"
             exit 1
           fi
-          if ! strings claycord | grep -q "GPU (%s)"; then
-            echo "::error::binary has no GPU presenter to switch to"
+          if ! strings claycord | grep -q "GPU (%s"; then
+            echo "::error::binary does not report its OpenGL renderer"
             exit 1
           fi
           if [ "${{ matrix.bits }}" = "64" ]; then
@@ -398,37 +397,24 @@ jobs:
               | while IFS= read -r line; do echo "::error::${line:0:200}"; done
             exit "$status"
           fi
-          # The CPU presenter is the default, so the run above has to say so.
-          if ! grep -q "renderer: CPU" window.log; then
-            echo "::error::the windowed default renderer is not the CPU one"
+          # The window is an OpenGL surface: there is no software fallback, so a
+          # run that got this far has to say which driver drew it.
+          if ! grep -q "renderer: GPU (" window.log; then
+            echo "::error::the windowed client is not drawing with OpenGL"
             exit 1
           fi
-          # OpenGL is opt-in (the settings sheet, or --renderer gpu) and still
-          # optional at run time, so this only asserts the GPU path when the
-          # server really offers GLX.
-          if glxinfo -B >/dev/null 2>&1 && glxinfo -B 2>/dev/null | grep -q "OpenGL renderer"; then
-            timeout 120 env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 6 \
-              --renderer gpu --screenshot build/window-gpu.png > window-gpu.log 2>&1 || {
-                echo "::error::the GPU run exited non-zero"; tail -20 window-gpu.log; exit 1; }
-            cat window-gpu.log
-            if ! grep -q "renderer: GPU (" window-gpu.log; then
-              echo "::error::--renderer gpu did not switch the presenter"
-              exit 1
-            fi
-            if ! grep -q "present: OpenGL/GLX" window-gpu.log; then
-              echo "::error::this display advertises GLX but the client presented through X11"
-              exit 1
-            fi
-            echo "GPU present path exercised ($(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p'))"
+          grep -iE "renderer:|GLX" window.log || true
+          if grep -q "MSAA" window.log; then
+            echo "multisampled surface: $(
+              sed -n 's/.*renderer: \(.*\)/\1/p' window.log | head -1)"
           else
-            echo "::warning::no GLX on this display; the X11 fallback was exercised instead"
-            grep -iE "GLX|blitter" window.log || true
+            echo "::warning::no multisampled config on this display; edges will be aliased"
           fi
-          grep -iE "present:|blitter|GLX|renderer:" window.log || true
+
           colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' window.log)
           echo "distinct colours sampled: ${colours:-0}"
           if [ "${colours:-0}" -lt 4 ]; then
-            echo "::error::the windowed software renderer produced a blank frame"
+            echo "::error::the windowed OpenGL renderer produced a blank frame"
             exit 1
           fi
           # A frame that is not blank can still be broken: if the pixel layout
@@ -445,6 +431,21 @@ jobs:
             echo "::error::a colour channel is missing (r=$mr g=$mg b=$mb) - the visual's pixel layout was decoded wrongly"
             exit 1
           fi
+
+          # The renderer's own checks draw, read the frame back and compare, so
+          # they only exist where there is a context: same binary, same display.
+          if ! timeout 180 ./claycord --self-test > window-selftest.log 2>&1; then
+            echo "::error::the windowed self-test failed"
+            tail -25 window-selftest.log | while IFS= read -r line; do
+              echo "::error title=selftest::${line:0:300}"
+            done
+            exit 1
+          fi
+          grep -q "gfx self-test: ok" window-selftest.log || {
+            echo "::error::the GL renderer self-test did not pass"; exit 1; }
+          grep -q "self-test: all checks passed" window-selftest.log || {
+            echo "::error::the windowed self-test reported failures"; exit 1; }
+          echo "windowed self-test: $(grep 'gfx self-test' window-selftest.log)"
 
       - name: Package
         run: |
@@ -472,7 +473,7 @@ jobs:
         if: failure()
         run: |
           for f in claycord-build.log selftest.log smoke.log window.log \
-                   e2e.log arabic.log fade.log gdb.log; do
+                   e2e.log arabic.log fade.log gdb.log window-selftest.log; do
             [ -f "$f" ] || continue
             echo "::group::$f"
             tail -n 200 "$f"

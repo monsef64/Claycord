@@ -1,14 +1,16 @@
 /*
- * gfx.h - the software rasteriser Claycord draws into.
+ * gfx.h - the drawing primitives the UI and Clay's render commands use.
  *
- * Everything is CPU: the window is a plain RGBA pixel buffer that Xlib blits
- * with XPutImage, and in headless mode the same buffer is just memory. This
- * file owns that buffer's primitives - solid and rounded rectangles, borders,
- * 8-bit alpha masks (glyphs) and a scissor stack - so the renderer, the UI code
- * and the screenshot path are identical in both builds.
+ * Two backends implement this contract and neither knows about the other:
+ * src/gfx_gl.c draws it with OpenGL (the window), and src/gfx.c is the software
+ * rasteriser kept for the headless binary, which has no display and is what
+ * --screenshot, --self-test and the offline end-to-end run are built on.
  *
- * Colours are straight (non-premultiplied) RGBA; alpha is honoured when
- * blending and ignored by the window, which has no alpha channel.
+ * A Surface is only meaningful to the software backend: it carries the pixel
+ * buffer to fill. The GL one ignores it and draws into the window's back
+ * buffer, so UI code must not read or write those pixels itself.
+ *
+ * Colours are straight (non-premultiplied) RGBA.
  */
 #ifndef CLAYCORD_GFX_H
 #define CLAYCORD_GFX_H
@@ -84,6 +86,15 @@ void gfx_image_dim(Surface *s, float x, float y, float w, float h,
 
 /* Blend a single colour over the destination. */
 void gfx_blend_px(Surface *s, int x, int y, Color c);
+
+/* ---- the palette reveal --------------------------------------------------
+ * Switching theme uncovers the new palette in a growing circle instead of
+ * flashing. The backend keeps the frame that is on screen - a memcpy of the
+ * pixels in the software one, a texture on the GPU - and composites it back
+ * outside the circle with a feathered edge. The caller works out where the
+ * circle is, because that is timing and geometry, not drawing. */
+bool gfx_reveal_begin(Surface *s);
+void gfx_reveal_draw(Surface *s, float ox, float oy, float inner, float outer);
 
 /* ---- self test ---------------------------------------------------------- */
 bool gfx_selftest(void);
