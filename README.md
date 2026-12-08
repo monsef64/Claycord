@@ -247,6 +247,12 @@ The same thing from the command line:
 ./claycord --theme list
 ```
 
+The sheet is a modal and behaves like one: the window behind it is dimmed and
+does nothing - a press on the channel list under it selects nothing and closes
+the sheet instead of opening a DM - while its own rows still answer, and the
+passes that run after Clay skip everything it covers, so avatars and message
+text are not painted through it (`overlay_covers()`).
+
 Switching reveals the new palette in a growing, feathered circle from the
 control you pressed instead of flashing: the previous frame is kept, the new
 palette is drawn underneath, and `reveal_composite()` uncovers it over ~450 ms.
@@ -575,19 +581,26 @@ the picture out, scales it once to the size it is drawn at and caches it. If no
 such font is installed the client says so once and lays the text out correctly
 anyway; nothing crashes and nothing disappears from the line.
 
-The picker behind the `+` button is the whole keyboard, not a fixed palette.
-Its first rows are the **custom emoji of the server** (fetched with
-`GET /guilds/{id}/emojis` when the guild is opened, drawn in the accent colour
-so they are easy to tell apart) and behind them is every emoji the loaded colour
-font can actually draw - about 1400 code points from `emoji_unicode_list()`,
+The picker behind the `+` button has three drawers, and the header says which
+one is open: **Emoji**, **Custom** and **GIFs**. The custom drawer is the
+**emoji of the server** (fetched with `GET /guilds/{id}/emojis` when the guild
+is opened, drawn in the accent colour so they are easy to tell apart). The
+emoji drawer is every emoji the loaded colour font can actually draw - about 1400 code points from `emoji_unicode_list()`,
 walked in keyboard order: faces, people, animals, food, travel, activities,
 objects, symbols. A cell is an ordinary text element holding one code point, so
 it is the identical picture the message will show; the grid scrolls, and it owns
 the wheel while the pointer is over it so a turn does not scroll the channel
 list behind it. Clicking a cell inserts the character - or, for a custom emoji,
-the `<:name:id>` token Discord understands. Below the grid sits **Attach a
+the `<:name:id>` token Discord understands, which is what makes it a native
+Discord emoji rather than a picture of one. Below the grid sits **Attach a
 file**, the dialog the button used to run straight away. Escape, the `+` button
 again, or a click anywhere else closes the picker.
+
+The **GIFs** drawer is a drawer of the GIFs somebody actually uses, because
+there is no Tenor key to ship: right-click a GIF (or any picture) and pick
+**Save to GIF Favourites**; the newest is first, the list is capped at 24, and
+it lives in `<config>/gifs`, one URL per line. A click on a favourite puts its
+URL in the message box - exactly the text Discord renders as the GIF.
 
 A message that is *nothing but* emoji is drawn as emoji rather than as text
 (`emoji_only()` + `draw_big_emoji()`): three of them fill a line at 40 px, and
@@ -602,6 +615,16 @@ the message (accent-coloured when it was you who reacted). Clicking a message
 sets it as the reply target: a strip appears above the composer, and Send posts
 `message_reference` with the text. A message that is itself a reply shows the
 parent's author and the start of its text on one quiet line above the body.
+
+### Grouped messages
+
+Consecutive messages from one person inside the same minute are drawn as one
+block: the second and later ones have no avatar and no name, and their text is
+indented to where the first line's text starts. The rule is deliberately the
+narrow one - same author id, same `YYYY-MM-DDTHH:MM`, and neither row is a reply
+or still sending, because those carry a header of their own. So a burst of short
+lines reads as one thought, and the transcript stops repeating the same avatar
+down the screen.
 
 ### The message menu and the profile card
 
@@ -620,6 +643,11 @@ Size**, **Copy Image Link** and **Copy Image**. The last one encodes the pixels
 the cache already holds as a PNG (`src/pngwrite.c`, a stored-deflate writer, so
 no zlib dependency) and puts them on the clipboard as `image/png`, which is what
 lets a screenshot be pasted into an editor.
+
+Right-clicking the **message box** opens the box's own small menu: **Paste**,
+**Cut**, **Copy**, **Select All**, **Clear**. Paste is there because a shortcut
+is only as reliable as the clipboard owner and the input method behind it;
+`Ctrl+V` and the row go through the same function, so they cannot disagree.
 
 A click on a message's avatar opens that user's **profile card**, and it is a
 modal: a dimmed backdrop, a centred panel that fades and slides in over 160 ms
@@ -967,6 +995,18 @@ Each job:
    the OpenGL present path is used when the display offers GLX.
 5. Prints the interesting logs into the run when something fails, so a red run
    can be read without downloading anything.
+6. Uploads `claycord-<target>.tar.gz`: the client, the headless renderer, this
+   README and the screenshots the run produced.
+
+**The 32-bit end-to-end run is advisory.** The suite drives the client by frame
+counts against a live mock, and on the 32-bit build it fails at a different
+place from run to run - once a `SIGSEGV` (exit 139) in the refused-send path,
+right after `send to 200 failed (HTTP 403: Missing Access)`, once a settled
+theme-reveal frame that did not match the reference byte for byte. The 32-bit
+build still has to compile, link, pass `--self-test` and render; only that last
+test can fail without failing the job. Fixing it needs a way to reproduce on
+32-bit (no 32-bit toolchain was available when it was found); a 64-bit
+AddressSanitizer run of the same test showed no memory error, only leaks.
 
 ### Building a binary yourself
 

@@ -86,3 +86,69 @@ const char *prefs_person_name(const char *display, const char *username) {
     if (have_user) return username;
     return have_display ? display : "";
 }
+
+/* ---- GIF favourites ------------------------------------------------------ */
+
+static char g_gifs[PREFS_GIF_MAX][384];
+static int g_gif_count;
+
+bool prefs_gif_contains(const char *url) {
+    if (!url || !url[0]) return false;
+    for (int i = 0; i < g_gif_count; i++)
+        if (strcmp(g_gifs[i], url) == 0) return true;
+    return false;
+}
+
+static void gifs_save(void) {
+    char path[512];
+    pref_path("gifs", path, sizeof path);
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdir(dir, 0755);
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < g_gif_count; i++) fprintf(f, "%s\n", g_gifs[i]);
+    fclose(f);
+}
+
+void prefs_gifs_load(void) {
+    g_gif_count = 0;
+    char path[512];
+    pref_path("gifs", path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[420];
+    while (g_gif_count < PREFS_GIF_MAX && fgets(line, (int)sizeof line, f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (!line[0]) continue;
+        snprintf(g_gifs[g_gif_count], sizeof g_gifs[0], "%s", line);
+        g_gif_count++;
+    }
+    fclose(f);
+}
+
+int prefs_gif_count(void) { return g_gif_count; }
+
+const char *prefs_gif(int index) {
+    if (index < 0 || index >= g_gif_count) return "";
+    return g_gifs[index];
+}
+
+bool prefs_gif_add(const char *url) {
+    if (!url || !url[0]) return false;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
+        return false;
+    if (prefs_gif_contains(url)) return true;
+    int n = g_gif_count < PREFS_GIF_MAX ? g_gif_count : PREFS_GIF_MAX - 1;
+    if (n > 0)
+        memmove(g_gifs[1], g_gifs[0], (size_t)n * sizeof g_gifs[0]);
+    snprintf(g_gifs[0], sizeof g_gifs[0], "%s", url);
+    g_gif_count = n + 1;
+    gifs_save();
+    return true;
+}

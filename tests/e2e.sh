@@ -143,7 +143,11 @@ grep -q "mocktoken123" "$STORE" && fail "the token is stored in the clear"
 [ -s "$STORE" ] || fail "the saved-login store is empty"
 mode=$(stat -c '%a' "$STORE" 2>/dev/null || echo "")
 [ "$mode" = "600" ] || fail "the saved-login store is not private (mode $mode)"
-grep -q "image: loaded\|channel maxima" "$SESSION_LOG" || true
+# Signing in lands on a conversation and loads it: the transcript used to be
+# empty until the DM was clicked, because the one history request went out
+# before the adapter was READY and nothing asked again.
+grep -q "claycord: history: loading older messages" "$SESSION_LOG" ||
+    fail "signing in did not ask for the first conversation's messages"
 
 LAST_LOG="$TMP/send.log"
 # 2c. Sending: the client posts to the channel that is open, and shows its own

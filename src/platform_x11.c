@@ -250,6 +250,23 @@ static void handle_key_press(Platform *p, X11 *x, XKeyEvent *ke) {
     int n = 0;
     Status status = 0;
 
+    sync_modifiers(p, ke->state);
+
+    /* Ctrl/Alt + a key is a shortcut, and it is read from the physical key
+     * before the input method is asked anything: XIM turns Ctrl+V into a
+     * control character (0x16) or swallows the event outright, which is why
+     * pasting needed luck and usually did nothing. Ctrl+Shift+<letter> takes
+     * the same path, so Ctrl+V still pastes with Shift held by accident. */
+    if (p->ctrl || p->alt) {
+        KeySym plain = XLookupKeysym(ke, 0);
+        if (plain >= 0x20 && plain < 0x7f) {
+            int ch = tolower((int)plain);
+            if (!p->key_down[ch]) p->key_pressed[ch] = true;
+            p->key_down[ch] = true;
+            return;
+        }
+    }
+
     if (x->ic) {
         n = Xutf8LookupString(x->ic, ke, buf, (int)sizeof buf - 1, &ks, &status);
     } else {
@@ -260,7 +277,6 @@ static void handle_key_press(Platform *p, X11 *x, XKeyEvent *ke) {
     }
     if (n < 0) n = 0;
     buf[n] = '\0';
-    sync_modifiers(p, ke->state);
 
     int key = key_from_keysym(ks);
     if (key) {
