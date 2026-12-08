@@ -116,7 +116,10 @@ COMMON_SRC := \
 
 # The two binaries differ in their platform file and in CLAYCORD_HEADLESS, which
 # main.c uses to decide whether a window is expected; keep their objects apart.
-COMMON_OBJ := $(patsubst %.c,$(BUILD)/obj/%.o,$(COMMON_SRC))
+# The UI has to be compiled for the backend it will run on: the window build
+# gets -DCLAYCORD_GL (no software scaled-picture cache, GPU picture drawing), the
+# headless one gets the software rasteriser. So they share no objects either.
+COMMON_OBJ := $(patsubst %.c,$(BUILD)/obj-win/%.o,$(COMMON_SRC))
 COMMON_OBJ_HL := $(patsubst %.c,$(BUILD)/obj-hl/%.o,$(COMMON_SRC))
 WINDOW_OBJ := $(BUILD)/obj-win/src/platform_x11.o $(BUILD)/obj-win/src/gfx_gl.o
 HL_OBJ     := $(BUILD)/obj-hl/src/platform_headless.o $(BUILD)/obj-hl/src/gfx.o
@@ -144,10 +147,10 @@ endif
 # line: make would hand the shell a literal backslash-hash.
 GL_PROBE := $(shell printf 'int main(void){return 0;}\n' | $(CC) $(CFLAGS) -include GL/glx.h -x c - -lGL -o /dev/null >/dev/null 2>&1 && echo yes)
 ifeq ($(GL_PROBE),yes)
-  GL_CFLAGS := -DCLAYCORD_OPENGL -DCLAYCORD_GL
+  GL_CFLAGS := -DCLAYCORD_GL
   GL_LIBS   := -lGL
 else
-  GL_CFLAGS := -DCLAYCORD_NO_GL
+  GL_CFLAGS :=
 endif
 
 WINDOW_LDLIBS  := $(CRYPTO_LIBS) $(WINDOW_LIBS) -lpthread -lm $(HB_LIBS) $(GL_LIBS)
@@ -193,10 +196,6 @@ e2e: $(BIN_HL)
 # Separate rules on purpose: one pattern rule with two peer targets makes make
 # warn that the recipe "did not update peer target", and a -j build can then
 # build the same object twice.
-$(BUILD)/obj/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(APP_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
-
 $(BUILD)/obj-win/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_CPPFLAGS) $(GL_CFLAGS) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -214,7 +213,8 @@ THIRD_PARTY_WARN := -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
                     -Wno-unused-but-set-variable -Wno-unknown-pragmas \
                     -Wno-missing-braces -Wno-type-limits
 
-$(BUILD)/obj/src/clay_impl.o $(BUILD)/obj/src/stb_impl.o $(BUILD)/obj/vendor/cjson/cJSON.o \
+$(BUILD)/obj-win/src/clay_impl.o $(BUILD)/obj-win/src/stb_impl.o \
+$(BUILD)/obj-win/vendor/cjson/cJSON.o \
 $(BUILD)/obj-hl/src/clay_impl.o $(BUILD)/obj-hl/src/stb_impl.o \
 $(BUILD)/obj-hl/vendor/cjson/cJSON.o: CFLAGS += $(THIRD_PARTY_WARN)
 

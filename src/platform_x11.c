@@ -559,70 +559,90 @@ static void serve_selection(X11 *x, XSelectionRequestEvent *req) {
 static GLXFBConfig g_cfg;      /* chosen before the window exists */
 static char g_renderer_name[96] = "OpenGL";
 
-static bool choose_gl_config(X11 *x, Visual **vis_out, int *depth_out) {
-    static const int base[] = {
-        GLX_X_RENDERABLE,  True,
-        GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
-        GLX_RENDER_TYPE,   GLX_RGBA_BIT,
-        GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
-        GLX_RED_SIZE,      8,
-        GLX_GREEN_SIZE,    8,
-        GLX_BLUE_SIZE,     8,
-        GLX_ALPHA_SIZE,    8,
-        GLX_DEPTH_SIZE,    24,
-        GLX_DOUBLEBUFFER,  True,
-        None
-    };
-    static const int smooth[] = {
-        GLX_X_RENDERABLE,  True,
-        GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
-        GLX_RENDER_TYPE,   GLX_RGBA_BIT,
-        GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
-        GLX_RED_SIZE,      8,
-        GLX_GREEN_SIZE,    8,
-        GLX_BLUE_SIZE,     8,
-        GLX_ALPHA_SIZE,    8,
-        GLX_DEPTH_SIZE,    24,
-        GLX_DOUBLEBUFFER,  True,
-        GLX_SAMPLE_BUFFERS, 1,
-        GLX_SAMPLES,        4,
-        None
-    };
+/* One attempt at a GLX config: RGBA, double buffered, optionally multisampled
+ * and optionally with a depth buffer and an alpha channel. Drivers differ in
+ * which combinations they publish - llvmpipe under Xvfb, for one, has no
+ * multisampled config with both - so the caller walks a short list. */
+static GLXFBConfig try_config(Display *dpy, int screen, int samples,
+                              bool want_depth, bool want_alpha) {
+    int attribs[24];
     int n = 0;
-    bool msaa = true;
-    GLXFBConfig *cfgs = glXChooseFBConfig(x->dpy, x->screen, smooth, &n);
-    if (!cfgs || n <= 0) {
-        if (cfgs) XFree(cfgs);
-        cfgs = glXChooseFBConfig(x->dpy, x->screen, base, &n);
-        msaa = false;
+    attribs[n++] = GLX_X_RENDERABLE;
+    attribs[n++] = True;
+    attribs[n++] = GLX_DRAWABLE_TYPE;
+    attribs[n++] = GLX_WINDOW_BIT;
+    attribs[n++] = GLX_RENDER_TYPE;
+    attribs[n++] = GLX_RGBA_BIT;
+    attribs[n++] = GLX_X_VISUAL_TYPE;
+    attribs[n++] = GLX_TRUE_COLOR;
+    attribs[n++] = GLX_RED_SIZE;
+    attribs[n++] = 8;
+    attribs[n++] = GLX_GREEN_SIZE;
+    attribs[n++] = 8;
+    attribs[n++] = GLX_BLUE_SIZE;
+    attribs[n++] = 8;
+    attribs[n++] = GLX_DOUBLEBUFFER;
+    attribs[n++] = True;
+    if (want_alpha) {
+        attribs[n++] = GLX_ALPHA_SIZE;
+        attribs[n++] = 8;
     }
-    if (!cfgs || n <= 0) {
-        if (cfgs) XFree(cfgs);
-        fprintf(stderr, "claycord: this X server offers no GLX config for a "
-                        "32-bit RGBA window\n");
-        return false;
+    if (want_depth) {
+        attribs[n++] = GLX_DEPTH_SIZE;
+        attribs[n++] = 24;
     }
+    if (samples > 0) {
+        attribs[n++] = GLX_SAMPLE_BUFFERS;
+        attribs[n++] = 1;
+        attribs[n++] = GLX_SAMPLES;
+        attribs[n++] = samples;
+    }
+    attribs[n++] = None;
+    int count = 0;
+    GLXFBConfig *cfgs = glXChooseFBConfig(dpy, screen, attribs, &count);
     GLXFBConfig picked = NULL;
-    Visual *picked_vis = NULL;
-    int picked_depth = 0;
-    for (int i = 0; i < n && !picked; i++) {
-        XVisualInfo *vi = glXGetVisualFromFBConfig(x->dpy, cfgs[i]);
+    for (int i = 0; cfgs && i < count && !picked; i++) {
+        XVisualInfo *vi = glXGetVisualFromFBConfig(dpy, cfgs[i]);
         if (!vi) continue;
-        if (visual_is_truecolor(vi->visual, vi->depth)) {
-            picked = cfgs[i];
-            picked_vis = vi->visual;
-            picked_depth = vi->depth;
-        }
+        /* Only a TrueColor visual can show the palette; nothing else is usable. */
+        if (visual_is_truecolor(vi->visual, vi->depth)) picked = cfgs[i];
         XFree(vi);
     }
-    XFree(cfgs);
+    if (cfgs) XFree(cfgs);
+    return picked;
+}
+
+static bool choose_gl_config(X11 *x, Visual **vis_out, int *depth_out) {
+    static const struct {
+        int samples;
+        bool depth, alpha;
+    } tries[] = {
+        {4, true, true},
+        {4, false, false},
+        {0, true, true},
+        {0, false, false},
+    };
+    GLXFBConfig picked = NULL;
+    bool msaa = false;
+    for (size_t i = 0; i < sizeof tries / sizeof tries[0] && !picked; i++) {
+        picked = try_config(x->dpy, x->screen, tries[i].samples, tries[i].depth,
+                            tries[i].alpha);
+        if (picked) msaa = tries[i].samples > 0;
+    }
     if (!picked) {
-        fprintf(stderr, "claycord: no TrueColor visual for the OpenGL window\n");
+        fprintf(stderr, "claycord: this X server offers no GLX config for an "
+                        "RGBA window\n");
+        return false;
+    }
+    XVisualInfo *vi = glXGetVisualFromFBConfig(x->dpy, picked);
+    if (!vi) {
+        fprintf(stderr, "claycord: the chosen GLX config has no visual\n");
         return false;
     }
     g_cfg = picked;
-    *vis_out = picked_vis;
-    *depth_out = picked_depth;
+    *vis_out = vi->visual;
+    *depth_out = vi->depth;
+    XFree(vi);
     x->msaa = msaa;
     return true;
 }

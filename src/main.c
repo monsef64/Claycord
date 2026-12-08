@@ -1,15 +1,12 @@
 /*
  * main.c - entry point: open a framebuffer, log in, run the frame loop.
  *
- * The rendering stack is Clay (layout) over our own software rasteriser
- * (src/gfx.c). Every pixel is computed on the CPU; a windowed build with GLX
- * uploads the finished frame as one texture (platform_x11.c, CLAYCORD_OPENGL)
- * and falls back to XPutImage when there is no usable GL, so the GPU is never
- * required and never draws anything itself.
- *
- * The headless build links platform_headless.c instead of platform_x11.c and
- * draws into the same memory buffer, which is what makes `make smoke`, the
- * PNG screenshots and the CI render check possible without a display.
+ * The rendering stack is Clay (layout) over our own OpenGL renderer
+ * (src/gfx_gl.c): a windowed build draws Clay's commands straight onto the GPU,
+ * with no framebuffer in between. The headless build links platform_headless.c
+ * instead of platform_x11.c and the software rasteriser (src/gfx.c), which is
+ * what makes `make smoke`, the PNG screenshots and the CI render check possible
+ * without a display.
  */
 #include <stdio.h>
 #include <stdlib.h>
