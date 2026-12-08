@@ -78,7 +78,8 @@ typedef struct {
     char id[32];
     char content[CONTENT_MAX];
     char author_id[32];
-    char author_name[USERNAME_MAX];
+    char author_name[USERNAME_MAX];      /* display name, when Discord has one */
+    char author_username[USERNAME_MAX];  /* the account name, for the switch */
     /* Avatar *hash* as Discord sent it (empty when the user has none). The URL
      * is built from it when the row is drawn, so the model stays URL-free. */
     char author_avatar[128];
@@ -137,7 +138,11 @@ typedef struct {
 
 typedef struct {
     char id[32];
-    char name[USERNAME_MAX];
+    char name[USERNAME_MAX];       /* display name (global_name) when there is
+                                    * one, the username otherwise */
+    char username[USERNAME_MAX];   /* the account name: "\@someone", not their
+                                    * display name. Kept beside `name` so the
+                                    * settings switch can show either. */
     int type;       /* Discord channel type (0=text, 2=voice, 4=category, ...) */
     char topic[1024];
     /* Newest message id Discord told us about (channel payload or a live
@@ -335,7 +340,27 @@ bool state_take_failed_send(char *out, size_t out_sz);
  * the UI when the list is scrolled to the bottom, where the dropped rows are
  * off-screen anyway: a long session used to grow the model without bound, and
  * the page above is re-fetched (with `before=`) if the reader scrolls back. */
+/* Set the username of a channel (the account name, not the display name). */
+void state_set_channel_username(const char *channel_id, const char *username);
+
+/* Username of the channel that is open ("" when it has none). */
+void state_selected_channel_username(char *out, size_t out_sz);
+
 void state_trim_messages(const char *channel_id, size_t keep);
+
+/* Trim every channel except `keep_channel` down to `keep` messages, oldest
+ * first, and hand the memory back. Called when the conversation changes: the
+ * history of a channel nobody is reading is the cheapest thing to drop, and it
+ * is re-fetched if it is ever opened again. */
+void state_trim_other_channels(const char *keep_channel, size_t keep);
+
+/* The model's ceiling: while the whole app holds more than `budget` messages,
+ * drop the oldest rows from the channels that are not selected, widest channel
+ * first, until it fits. Returns how many messages were dropped. */
+size_t state_trim_total_messages(size_t budget);
+
+/* Total messages held for every channel (what the ceiling above measures). */
+size_t state_total_message_count(void);
 
 /* Fill the model with sample guilds/channels/messages (CLAYCORD_DEMO=1).
  * Development aid so the main screen can be inspected without Discord. */

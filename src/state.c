@@ -558,6 +558,97 @@ void state_trim_messages(const char *channel_id, size_t keep) {
     state_unlock();
 }
 
+/* Drop the oldest `drop` messages of a channel and shrink the array when the
+ * capacity it is holding is far past what it now needs. Caller holds the lock. */
+static void trim_channel_locked(Channel *c, size_t keep) {
+    if (!c || c->messages.count <= keep) return;
+    size_t drop = c->messages.count - keep;
+    MessageList *ml = &c->messages;
+    memmove(&ml->items[0], &ml->items[drop], (ml->count - drop) * sizeof(Message));
+    ml->count -= drop;
+
+    /* Give the freed room back: a channel that held 400 rows and now holds 60
+     * should not keep a 512-row array for the rest of the session. */
+    size_t want = 64;
+    while (want < ml->count) want *= 2;
+    if (ml->cap > want * 2) {
+        Message *nm = realloc(ml->items, want * sizeof(Message));
+        if (nm) {
+            ml->items = nm;
+            ml->cap = want;
+        }
+    }
+    g_version++;
+}
+
+static size_t total_messages_locked(void) {
+    size_t total = 0;
+    for (size_t gi = 0; gi < g_app.guild_count; gi++) {
+        Guild *g = &g_app.guilds[gi];
+        for (size_t ci = 0; ci < g->channels.count; ci++)
+            total += g->channels.items[ci].messages.count;
+    }
+    return total;
+}
+
+void state_trim_other_channels(const char *keep_channel, size_t keep) {
+    if (keep == 0) keep = 60;
+    state_lock();
+    for (size_t gi = 0; gi < g_app.guild_count; gi++) {
+        Guild *g = &g_app.guilds[gi];
+        for (size_t ci = 0; ci < g->channels.count; ci++) {
+            Channel *c = &g->channels.items[ci];
+            if (keep_channel && keep_channel[0] &&
+                strcmp(c->id, keep_channel) == 0)
+                continue;
+            trim_channel_locked(c, keep);
+        }
+    }
+    state_unlock();
+}
+
+size_t state_trim_total_messages(size_t budget) {
+    size_t dropped = 0;
+    state_lock();
+    size_t total = total_messages_locked();
+    if (total > budget) {
+        char sel[32] = "";
+        Channel *cur = selected_channel_locked();
+        if (cur) str_cpy(sel, sizeof sel, cur->id);
+        /* Round after round: each one halves the widest channel that is not
+         * the one being read, so a hundred quiet channels lose their history
+         * before the open one loses a line. */
+        while (total > budget) {
+            Channel *widest = NULL;
+            for (size_t gi = 0; gi < g_app.guild_count; gi++) {
+                Guild *g = &g_app.guilds[gi];
+                for (size_t ci = 0; ci < g->channels.count; ci++) {
+                    Channel *c = &g->channels.items[ci];
+                    if (sel[0] && strcmp(c->id, sel) == 0) continue;
+                    if (c->messages.count < 2) continue;
+                    if (!widest || c->messages.count > widest->messages.count)
+                        widest = c;
+                }
+            }
+            if (!widest) break;
+            size_t keep = widest->messages.count / 2;
+            size_t before = widest->messages.count;
+            trim_channel_locked(widest, keep);
+            dropped += before - widest->messages.count;
+            total = total_messages_locked();
+        }
+    }
+    state_unlock();
+    return dropped;
+}
+
+size_t state_total_message_count(void) {
+    state_lock();
+    size_t n = total_messages_locked();
+    state_unlock();
+    return n;
+}
+
 void state_remove_message(const char *channel_id, const char *message_id) {
     if (!channel_id || !message_id || !message_id[0]) return;
     state_lock();
@@ -759,6 +850,26 @@ void state_selected_channel_info(char *name, size_t name_sz,
     state_unlock();
 }
 
+void state_set_channel_username(const char *channel_id, const char *username) {
+    if (!channel_id || !channel_id[0] || !username) return;
+    state_lock();
+    Channel *c = find_channel_locked(channel_id);
+    if (c && strcmp(c->username, username) != 0) {
+        str_cpy(c->username, sizeof c->username, username);
+        g_version++;
+    }
+    state_unlock();
+}
+
+void state_selected_channel_username(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    state_lock();
+    Channel *c = selected_channel_locked();
+    if (c) str_cpy(out, out_sz, c->username);
+    state_unlock();
+}
+
 void state_selected_channel_name(char *out, size_t out_sz) {
     state_selected_channel_info(out, out_sz, NULL, 0);
 }
@@ -950,7 +1061,8 @@ bool state_selftest(void) {
  * Discord account, a token or a network connection. Development aid only. */
 void state_seed_demo(void) {
     state_add_guild("dm", "Direct Messages", true);
-    state_add_channel("dm", "dm1", "sarah", 1, "");
+    state_add_channel("dm", "dm1", "Sarah", 1, "");
+    state_set_channel_username("dm1", "sarah");
 
     state_add_guild("g1", "Claycord Lounge", false);
     state_add_channel("g1", "c1", "general", 0, "Everything and anything");
@@ -1000,6 +1112,14 @@ void state_seed_demo(void) {
         snprintf(m.id, sizeof m.id, "m%zu", i + 1);
         str_cpy(m.author_id, sizeof m.author_id, demo[i].author);
         str_cpy(m.author_name, sizeof m.author_name, demo[i].author);
+        /* The demo names are handles; give them a display name too, so the
+         * names preference has something to switch between. */
+        snprintf(m.author_name, sizeof m.author_name, "%c%s",
+                 demo[i].author[0] >= 'a' && demo[i].author[0] <= 'z'
+                     ? demo[i].author[0] - 'a' + 'A'
+                     : demo[i].author[0],
+                 demo[i].author + 1);
+        str_cpy(m.author_username, sizeof m.author_username, demo[i].author);
         snprintf(m.timestamp, sizeof m.timestamp, "2026-12-07T09:%02zu:00.000000+00:00", 12 + i);
         str_cpy(m.content, sizeof m.content, demo[i].text);
         m.is_self = (i == 2);

@@ -211,6 +211,27 @@ and a file that cannot be read is ignored: the client then waits for REST like
 it always did. `--self-test` saves an empty model in a temporary config dir,
 reads it back and checks the JSON.
 
+### Names: display name or handle
+
+Discord separates the two. `global_name` is what a person chose to be called
+("Amal"), `username` is the handle they are reached at (`amal_97`). The DM list,
+the DM header, the empty-DM line, the composer's `Message @...` hint and the
+author on every message all read the same setting, so they never disagree with
+each other.
+
+Switch it in the app: the **Settings** button at the bottom of the sidebar opens
+the same sheet as the theme picker, and the *Names* section has one row per
+choice, with the other one shown greyed in the same row ("Display names
+`Amal, not @amal_97`"). The choice is remembered in
+`~/.config/claycord/names`, one word - `display` or `username` - so it survives a
+restart, and `CLAYCORD_CONFIG_DIR` moves it along with the rest of the store.
+`src/prefs.c` owns it; `prefs_person_name(display, username)` is the one place
+that decides, and it falls back to whichever of the two is there, so a group DM
+or a channel without a handle still shows something. `--self-test` toggles it,
+checks both answers, reloads the file and checks it again.
+
+Servers keep their names: the switch is about people.
+
 ### Appearance: light, dark, or the desktop
 
 Pick it in the app: the button at the bottom-left of the sidebar opens the
@@ -433,8 +454,15 @@ same rectangle as the pane it lives in.
 
 Server icons appear in the guild rail and next to the selected server's name;
 user avatars on messages and in the user panel. Anything without an icon keeps
-the coloured initial it always had, so nothing is ever an empty hole. The cache
-holds up to 192 pictures and evicts the least recently used one.
+the coloured initial it always had, so nothing is ever an empty hole.
+
+The cache is bounded by *bytes of decoded pixels*, not by a picture count: it
+holds at most 96 MB (`IMAGE_BUDGET_BYTES`) and, when a new decode pushes it past
+that, drops the least recently used pictures until it fits again. Counting
+pictures was the wrong measure - 192 avatars are a couple of megabytes, 192
+screenshots are gigabytes. The picture the current frame is drawing is never the
+one that gets evicted, and the byte count is corrected when the worker replaces a
+full-size decode with a scaled copy.
 
 A picture *inside a message* is asked for with `image_request_scaled(url, 720)`:
 the worker downloads it, decodes it and keeps only a box-filtered copy at most
@@ -450,6 +478,11 @@ the open channel are asked for as soon as the channel opens (`prefetch_
 channel_images()`), not when a row happens to scroll into view, so they are
 usually already there when you reach them. A message picture keeps a 720 px
 copy; the preview decodes at up to 2560 px, so "open full size" is full size.
+
+Closing the preview hands its pixels back: `image_forget("<url>#full")` frees
+the 2560 px copy the moment the lightbox closes, and opening another picture
+releases the previous one first - that copy is the largest single allocation in
+the client and nothing else is going to ask for it again.
 
 An animated GIF keeps every frame and its delay. `image_frame_at()` picks the
 frame that belongs to the current wall-clock time, so the picture loops, and
@@ -708,6 +741,39 @@ them as `multipart/form-data` (`payload_json` plus one `files[n]` part each,
 so binary parts survive. A file that cannot be read is reported and dropped
 rather than failing the whole message.
 
+## Long sessions: what is bounded, and what is owned
+
+A chat client is left open for days, so nothing in it is allowed to grow with
+the number of messages that scroll past. Three things are explicitly bounded and
+one is explicitly owned:
+
+| What | Rule |
+| --- | --- |
+| Decoded pictures | 96 MB budget, least-recently-used eviction, the picture being drawn this frame is protected (`src/imagecache.c`) |
+| A channel's transcript | read to the bottom, the newest 400 rows are kept (`state_trim_messages()`); the hard ceiling for one channel is `MAX_MESSAGES` (1024) |
+| Channels that are not open | leaving a channel keeps its newest 60 rows and gives the rest back (`state_trim_other_channels()`) |
+| The whole model | 3000 messages; past that the biggest channel that is not on screen is halved (`state_trim_total_messages()`) |
+
+Trimming halves the array as well, so a channel that once held a long history
+does not keep the allocation after it is cut down. The open channel is never the
+one trimmed: the rows in front of the reader do not move under them.
+
+Strings are the other half of the problem, because Clay holds pointers, not
+copies: every string handed to `CLAY_TEXT()` has to stay valid until the frame
+is rendered. `fs()` (in `src/ui.c`) formats into a per-frame pool that is reset
+once at the top of a frame - and the pool *grows by doubling* rather than being
+reset in the middle of a frame, which is what used to turn a full pool into
+dangling text and a heap overrun inside `Clay__MeasureTextCached()`. A stack
+buffer is never passed to Clay; long-lived strings (the model, the preferences)
+are owned by their module and freed in `*_shutdown()`.
+
+`--self-test` runs the whole client surface under AddressSanitizer in CI
+(`make e2e` builds the ASan target), and a leaked allocation fails the build.
+The checks that matter here are exercisable on their own: `state_trim_*`/
+`state_total_message_count()` are asserted directly by the UI self-test, and
+`image_cache_bytes()`/`image_forget_id()` prove that a decode is accounted for
+and that dropping it returns the bytes.
+
 ## How it works
 
 | Area | File |
@@ -725,6 +791,7 @@ rather than failing the whole message.
 | Headless platform (memory buffer) | `src/platform_headless.c` |
 | Shared app state | `src/state.c`, `src/state.h` |
 | Saved logins, AES-256-GCM store | `src/profile.c`, `src/profile.h` |
+| Preferences (display names vs handles) | `src/prefs.c`, `src/prefs.h` |
 | Avatars/icons/local picture decode, worker pool | `src/imagecache.c` |
 | Emoji: colour-font decode, custom tokens, list | `src/emoji.c`, `src/emoji.h` |
 | PNG encoder for "Copy Image" | `src/pngwrite.c`, `src/pngwrite.h` |

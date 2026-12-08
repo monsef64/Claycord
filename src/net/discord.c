@@ -586,6 +586,10 @@ static void message_from_json(cJSON *m, Message *msg) {
         const char *an = j_get_str(author, "global_name");
         j_copy_str(author, an ? "global_name" : "username", msg->author_name,
                    sizeof msg->author_name);
+        /* The handle is kept too: the settings sheet can switch the whole
+         * client from display names to usernames. */
+        j_copy_str(author, "username", msg->author_username,
+                   sizeof msg->author_username);
         msg->bot = j_get_bool(author, "bot", false);
     }
     if (msg->author_id[0] && strcmp(msg->author_id, g_app.user_id) == 0)
@@ -1189,20 +1193,27 @@ static void add_dm_channel(cJSON *c) {
     if (!id[0]) return;
     j_copy_str(c, "last_message_id", last_message_id, sizeof last_message_id);
 
-    /* A named group DM has a name; otherwise use the other participant. */
+    /* A named group DM has a name; otherwise use the other participant, by
+     * display name when they have one - and keep their @handle beside it so
+     * the setting that shows usernames has something to show. */
+    char username[USERNAME_MAX] = "";
     j_copy_str(c, "name", name, sizeof name);
-    if (!name[0]) {
-        cJSON *recips = cJSON_GetObjectItemCaseSensitive(c, "recipients");
-        if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
-            cJSON *r0 = cJSON_GetArrayItem(recips, 0);
-            const char *rn = j_get_str(r0, "global_name");
-            j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
+    cJSON *recips = cJSON_GetObjectItemCaseSensitive(c, "recipients");
+    if (cJSON_IsArray(recips) && cJSON_GetArraySize(recips) > 0) {
+        cJSON *r0 = cJSON_GetArrayItem(recips, 0);
+        if (r0) {
+            j_copy_str(r0, "username", username, sizeof username);
+            if (!name[0]) {
+                const char *rn = j_get_str(r0, "global_name");
+                j_copy_str(r0, rn ? "global_name" : "username", name, sizeof name);
+            }
         }
     }
     if (!name[0]) str_cpy(name, sizeof name, "Direct Message");
 
     state_add_guild(DM_GUILD_ID, DM_GUILD_NAME, true);
     state_add_channel(DM_GUILD_ID, id, name, type, "");
+    if (username[0]) state_set_channel_username(id, username);
     state_set_channel_last_message(id, last_message_id);
 }
 

@@ -30,7 +30,6 @@
 #include <unistd.h>
 
 #define IMAGE_MAX      192
-#define IMAGE_URL_MAX  1024
 #define IMAGE_QUEUE    256
 #define IMAGE_WORKERS  4
 #define IMAGE_MAX_FRAMES 96
@@ -40,6 +39,13 @@
  * full size for everything short of a 4K screenshot. */
 #define INLINE_MAXDIM 1024
 #define FULL_MAXDIM   2560
+
+/* How much decoded picture the cache is allowed to hold. The slot count alone
+ * was never the limit: 192 slots of a full-size preview is 26 MB each, so a
+ * dozen opened pictures could quietly take a gigabyte. The budget is what the
+ * cache actually keeps; the least recently used pictures go first when it is
+ * full, and a "keep" argument protects the one being added. */
+#define IMAGE_BUDGET_BYTES (96u * 1024u * 1024u)
 
 enum { IMG_FREE = 0, IMG_QUEUED, IMG_LOADING, IMG_READY, IMG_FAILED };
 
@@ -54,6 +60,7 @@ typedef struct {
 } ImageEntry;
 
 static ImageEntry g_slots[IMAGE_MAX];
+static size_t g_image_bytes;   /* decoded pixels currently held */
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Bumped when a picture becomes drawable (see image_generation()). */
@@ -72,6 +79,10 @@ static unsigned long g_clock;
 
 /* ---- image decode -------------------------------------------------------- */
 
+static size_t entry_bytes(const ImageEntry *e);
+static void free_slot(ImageEntry *e);
+static void evict_to_budget(int keep, unsigned long now);
+
 /* Take decoded frames and park them in a free (or recycled) slot. `px` is the
  * frame stack (frame n starts at n*w*h*4); `delays` is owned by the cache from
  * here on. */
@@ -89,12 +100,7 @@ static ImageId adopt_frames(unsigned char *px, int w, int h, int frames,
             if (g_slots[i].state != IMG_READY) continue;
             if (g_slots[i].last_used < best) { best = g_slots[i].last_used; id = i; }
         }
-        if (id > 0) {
-            free(g_slots[id].px);
-            free(g_slots[id].delays);
-            g_slots[id].px = NULL;
-            g_slots[id].delays = NULL;
-        }
+        if (id > 0) free_slot(&g_slots[id]);
     }
     if (id > 0) {
         g_slots[id].px = px;
@@ -105,7 +111,9 @@ static ImageId adopt_frames(unsigned char *px, int w, int h, int frames,
         g_slots[id].state = IMG_READY;
         g_slots[id].last_used = ++g_clock;
         g_slots[id].url[0] = '\0'; /* not reachable by URL any more */
+        g_image_bytes += entry_bytes(&g_slots[id]);
         g_generation++;
+        evict_to_budget(id, g_clock);
     }
     pthread_mutex_unlock(&g_mu);
     return id;
@@ -260,8 +268,29 @@ typedef struct {
     ImageId id;   /* 0 = tried and failed */
 } FileEntry;
 
-static FileEntry g_files[32];
+/* path -> id, so the composer can ask for a thumbnail every frame without
+ * decoding every frame. A ring: the oldest entry is replaced, instead of the
+ * whole table being emptied (which threw away the mapping for pictures that
+ * were still on screen and re-decoded them). */
+#define FILE_CACHE 32
+static FileEntry g_files[FILE_CACHE];
 static int g_file_count;
+static int g_file_next;
+
+static FileEntry *file_entry_for(const char *key) {
+    for (int i = 0; i < g_file_count; i++)
+        if (strcmp(g_files[i].path, key) == 0) return &g_files[i];
+    FileEntry *e;
+    if (g_file_count < FILE_CACHE) {
+        e = &g_files[g_file_count++];
+    } else {
+        e = &g_files[g_file_next];
+        g_file_next = (g_file_next + 1) % FILE_CACHE;
+    }
+    str_cpy(e->path, sizeof e->path, key);
+    e->id = 0;
+    return e;
+}
 
 static ImageId load_file_at(const char *path, int maxdim) {
     if (!path || !path[0]) return 0;
@@ -280,8 +309,6 @@ static ImageId load_file_at(const char *path, int maxdim) {
     }
     pthread_mutex_unlock(&g_mu);
 
-    if (g_file_count >= (int)(sizeof g_files / sizeof g_files[0])) g_file_count = 0;
-
     FILE *f = fopen(path, "rb");
     ImageId id = 0;
     if (f) {
@@ -296,8 +323,7 @@ static ImageId load_file_at(const char *path, int maxdim) {
     }
 
     pthread_mutex_lock(&g_mu);
-    FileEntry *e = &g_files[g_file_count++];
-    str_cpy(e->path, sizeof e->path, key);
+    FileEntry *e = file_entry_for(key);
     e->id = id;
     pthread_mutex_unlock(&g_mu);
     return id;
@@ -310,6 +336,52 @@ ImageId image_load_file(const char *path) {
 /* The preview's copy: no downscale, so "full size" means full size. */
 ImageId image_load_file_full(const char *path) {
     return load_file_at(path, FULL_MAXDIM);
+}
+
+/* ---- accounting ---------------------------------------------------------- */
+
+static size_t entry_bytes(const ImageEntry *e) {
+    if (!e->px || e->w <= 0 || e->h <= 0) return 0;
+    return (size_t)e->w * (size_t)e->h * 4u * (size_t)(e->frames > 0 ? e->frames : 1);
+}
+
+/* Free one slot's pixels (the caller holds the lock). */
+static void free_slot(ImageEntry *e) {
+    if (e->px) {
+        size_t b = entry_bytes(e);
+        g_image_bytes = g_image_bytes > b ? g_image_bytes - b : 0;
+        free(e->px);
+        e->px = NULL;
+    }
+    free(e->delays);
+    e->delays = NULL;
+    e->w = e->h = 0;
+    e->frames = 1;
+}
+
+/* Drop least-recently-used pictures until the cache fits its budget again.
+ * `keep` is the slot that must survive (the one just decoded). Pictures with
+ * no URL are intermediate slots; they go first, they are never drawable. */
+static void evict_to_budget(int keep, unsigned long now) {
+    while (g_image_bytes > IMAGE_BUDGET_BYTES) {
+        int best = -1;
+        unsigned long oldest = ~0ul;
+        for (int i = 1; i < IMAGE_MAX; i++) {
+            if (i == keep || g_slots[i].state != IMG_READY) continue;
+            if (!g_slots[i].px) continue;
+            /* The picture on screen right now (used this frame) is the last
+             * thing to go; everything else is fair game. */
+            if (g_slots[i].last_used == now) continue;
+            if (g_slots[i].last_used < oldest) {
+                oldest = g_slots[i].last_used;
+                best = i;
+            }
+        }
+        if (best <= 0) break;   /* nothing left that may go */
+        free_slot(&g_slots[best]);
+        g_slots[best].state = IMG_FREE;
+        g_slots[best].url[0] = '\0';
+    }
 }
 
 /* ---- worker -------------------------------------------------------------- */
@@ -466,10 +538,15 @@ static void *worker(void *arg) {
                                                               g_slots[i].h, max_w,
                                                               &nw, &nh);
                         if (small) {
+                            size_t was = entry_bytes(&g_slots[i]);
                             free(g_slots[i].px);
                             g_slots[i].px = small;
                             g_slots[i].w = nw;
                             g_slots[i].h = nh;
+                            size_t now_b = entry_bytes(&g_slots[i]);
+                            g_image_bytes = g_image_bytes > was
+                                                ? g_image_bytes - was + now_b
+                                                : now_b;
                         }
                     }
                 } else {
@@ -554,10 +631,10 @@ void image_shutdown(void) {
     g_workers_alive = 0;
     g_thread_count = 0;
     for (int i = 1; i < IMAGE_MAX; i++) {
-        free(g_slots[i].px);
-        free(g_slots[i].delays);
+        free_slot(&g_slots[i]);
         memset(&g_slots[i], 0, sizeof g_slots[i]);
     }
+    g_image_bytes = 0;
     g_thread_live = false;
     g_q_head = g_q_tail = 0;
     pthread_mutex_unlock(&g_mu);
@@ -597,12 +674,7 @@ static ImageId request_key(const char *url) {
             if (g_slots[i].state != IMG_READY) continue;
             if (g_slots[i].last_used < best) { best = g_slots[i].last_used; slot = i; }
         }
-        if (slot > 0) {
-            free(g_slots[slot].px);
-            free(g_slots[slot].delays);
-            g_slots[slot].px = NULL;
-            g_slots[slot].delays = NULL;
-        }
+        if (slot > 0) free_slot(&g_slots[slot]);
     }
     if (slot <= 0) { pthread_mutex_unlock(&g_mu); return -1; }
 
@@ -646,6 +718,32 @@ ImageId image_request_scaled(const char *url, int max_w) {
     char key[IMAGE_URL_MAX];
     snprintf(key, sizeof key, "%s#w%d", url, max_w);
     return request_key(key);
+}
+
+size_t image_cache_bytes(void) { return g_image_bytes; }
+
+void image_forget_id(ImageId id) {
+    if (id <= 0 || id >= IMAGE_MAX) return;
+    pthread_mutex_lock(&g_mu);
+    if (g_slots[id].state == IMG_READY || g_slots[id].state == IMG_LOADING) {
+        free_slot(&g_slots[id]);
+        g_slots[id].state = IMG_FREE;
+        g_slots[id].url[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+void image_forget(const char *key) {
+    if (!key || !key[0]) return;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 1; i < IMAGE_MAX; i++) {
+        if (!g_slots[i].url[0] || strcmp(g_slots[i].url, key) != 0) continue;
+        free_slot(&g_slots[i]);
+        memset(&g_slots[i], 0, sizeof g_slots[i]);
+        g_generation++;
+        break;
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 
 const unsigned char *image_pixels(ImageId id, int *w, int *h) {
@@ -837,6 +935,29 @@ bool image_selftest(void) {
     if (!image_animation_active()) {
         fprintf(stderr, "image: the GIF did not report an active animation\n");
         ok = false;
+    }
+
+    /* Accounting: what the cache says it holds has to be the pictures that are
+     * really there, and dropping one has to give the bytes back (this is what
+     * keeps a long session from growing without a limit). */
+    if (ok) {
+        size_t held = image_cache_bytes();
+        size_t want = (size_t)(4 * 4 * 4) + (size_t)(8 * 8 * 4 * 2);
+        if (held < want) {
+            fprintf(stderr, "image: cache accounts %zu bytes, holds %zu\n", held, want);
+            ok = false;
+        } else {
+            image_forget_id(gid);
+            if (image_cache_bytes() >= held ||
+                image_cache_bytes() != held - (size_t)(8 * 8 * 4 * 2)) {
+                fprintf(stderr, "image: dropping a GIF did not return its bytes\n");
+                ok = false;
+            }
+            if (image_pixels(gid, &gw, &gh) != NULL) {
+                fprintf(stderr, "image: a dropped picture is still readable\n");
+                ok = false;
+            }
+        }
     }
 
     if (ok) printf("image self-test: ok (PNG/GIF decode, animation, cache)\n");

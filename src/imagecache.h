@@ -16,6 +16,11 @@
 #define CLAYCORD_IMAGECACHE_H
 
 #include <stdbool.h>
+#include <stddef.h>
+
+/* Longest URL (or file path) the cache will hold, and the longest key it will
+ * look up. Keys are "<url>", "<url>#w<N>" or "<url>#full". */
+#define IMAGE_URL_MAX 1024
 
 /* 0 = "not available (yet)". Positive ids are stable for the session. */
 typedef int ImageId;
@@ -44,6 +49,11 @@ ImageId image_request_scaled(const char *url, int max_w);
  * of the 1024 a message picture needs, on its own cache slot. */
 ImageId image_request_full(const char *url);
 ImageId image_load_file_full(const char *path);
+
+/* Drop one entry (by its exact cache key, e.g. "<url>#full") and hand its
+ * pixels back at once. The lightbox uses it when it closes: a 2560 px decode is
+ * tens of megabytes, and nothing else is going to ask for it. */
+void image_forget(const char *key);
 
 /* Pixels of a ready image: RGBA8, w*h*4 bytes, top row first. NULL if the id
  * is not ready (or is not an id this cache handed out). */

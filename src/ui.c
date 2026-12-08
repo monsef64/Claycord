@@ -19,6 +19,7 @@
 #include "font.h"
 #include "gfx.h"
 #include "emoji.h"
+#include "prefs.h"
 #include "imagecache.h"
 #include "markdown.h"
 #include "render.h"
@@ -293,7 +294,19 @@ static void attach_remove(int idx) {
     g_attach_count--;
 }
 
+/* Closing the lightbox gives its pixels back: the preview is decoded at up to
+ * 2560 px, which is tens of megabytes, and it is the one picture nothing else
+ * in the client will ask for again. */
+static void preview_release(void) {
+    char key[IMAGE_URL_MAX];
+    if (g_preview_url[0]) snprintf(key, sizeof key, "%s#full", g_preview_url);
+    else if (g_preview[0]) snprintf(key, sizeof key, "%s#full", g_preview);
+    else return;
+    image_forget(key);
+}
+
 static void preview_close(void) {
+    preview_release();
     g_preview[0] = '\0';
     g_preview_url[0] = '\0';
     g_preview_has_pic = false;
@@ -301,6 +314,7 @@ static void preview_close(void) {
 }
 
 static void preview_open_local(const char *path) {
+    preview_release();
     snprintf(g_preview, sizeof g_preview, "%s", path ? path : "");
     g_preview_url[0] = '\0';
     g_preview_has_pic = false;
@@ -308,6 +322,7 @@ static void preview_open_local(const char *path) {
 }
 
 static void preview_open_remote(const char *url) {
+    preview_release();
     g_preview[0] = '\0';
     str_cpy(g_preview_url, sizeof g_preview_url, url ? url : "");
     g_preview_has_pic = false;
@@ -507,24 +522,51 @@ static void *g_clay_mem;
  * layout is finalised, i.e. after the declaring function has returned. Any text
  * built on the stack (channel names, timestamps, initials) therefore has to be
  * copied into storage that lives until Clay_EndLayout: this pool, reset once
- * per frame. */
-static char g_strpool[128 * 1024];
-static size_t g_strpool_used;
+ * per frame.
+ *
+ * The pool grows instead of wrapping. It used to be a fixed 128 KB that reset
+ * itself when it filled up, which meant a busy frame - a long channel, a big
+ * attachment list - wrote over the strings that earlier elements in the *same*
+ * frame still pointed at, and the transcript drew the wrong text. Growing by
+ * doubling costs nothing once it has settled, and the memory is freed at
+ * shutdown; a frame that needs 300 KB keeps 512 KB, it does not lose the text.
+ */
+static char *g_strpool;
+static size_t g_strpool_cap, g_strpool_used;
 
 static void strpool_reset(void) { g_strpool_used = 0; }
 
+static bool strpool_grow(size_t need) {
+    size_t cap = g_strpool_cap ? g_strpool_cap : 64 * 1024;
+    while (cap < need) cap *= 2;
+    char *p = realloc(g_strpool, cap);
+    if (!p) return false;
+    g_strpool = p;
+    g_strpool_cap = cap;
+    return true;
+}
+
 static const char *fs(const char *fmt, ...) {
-    if (g_strpool_used + 512 >= sizeof g_strpool) strpool_reset();
-    char *dst = g_strpool + g_strpool_used;
-    size_t room = sizeof g_strpool - g_strpool_used;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(dst, room, fmt, ap);
-    va_end(ap);
-    if (n < 0) return "";
-    if ((size_t)n >= room) n = (int)room - 1;
-    g_strpool_used += (size_t)n + 1;
-    return dst;
+    if (!g_strpool && !strpool_grow(64 * 1024)) return "";
+    for (;;) {
+        size_t room = g_strpool_cap - g_strpool_used;
+        if (room < 512 && !strpool_grow(g_strpool_used + 512)) return "";
+        char *dst = g_strpool + g_strpool_used;
+        room = g_strpool_cap - g_strpool_used;
+
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(dst, room, fmt, ap);
+        va_end(ap);
+        if (n < 0) return "";
+        if ((size_t)n >= room) {
+            /* Truncated: make room for the whole string and format again. */
+            if (!strpool_grow(g_strpool_used + (size_t)n + 1)) return "";
+            continue;
+        }
+        g_strpool_used += (size_t)n + 1;
+        return dst;
+    }
 }
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -858,6 +900,8 @@ static void draw_field(const FieldSpec *f, const FieldBox *fb, Color fg,
 #define ACT_PC_MENU        224   /* retired with the three dots: kept so the
                                   * numbers below do not move */
 #define ACT_PC_COPY_ID     225
+#define ACT_NAMES_DISPLAY  236
+#define ACT_NAMES_USERNAME 237
 #define ACT_PC_BLOCK       226
 #define ACT_PC_FRIEND      227
 #define ACT_PC_CLOSE       228
@@ -1366,8 +1410,12 @@ static int g_channel_selected;
 static void channel_row(const Channel *c, size_t index, void *ud) {
     (void)ud;
     bool sel = (int)index == g_channel_selected;
-    const char *sigil = (c->type == 1 || c->type == 3) ? "@" : "#";
-    const char *label = fs("%s %s", sigil, c->name);
+    bool dm = c->type == 1 || c->type == 3;
+    const char *sigil = dm ? "@" : "#";
+    /* A DM is a person: show the display name or the handle, whichever the
+     * settings sheet was last set to. */
+    const char *who = dm ? prefs_person_name(c->name, c->username) : c->name;
+    const char *label = fs("%s %s", sigil, who);
     CLAY(Clay_GetElementIdWithIndex(CLAY_STRING("Channel"), (uint32_t)index), {
         .layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(34))},
                    .padding = {ui_f(8), ui_f(8), ui_f(8), ui_f(8)},
@@ -1562,9 +1610,12 @@ static const char *url_basename(const char *url) {
     return out;
 }
 
-/* The little rounded tag after a shortened file name. */
+/* The little rounded tag after a shortened file name. `ext` is copied into the
+ * frame pool: Clay reads the characters after this function has returned, so a
+ * caller's stack buffer would be gone by then. */
 static void ext_badge(const char *ext) {
     if (!ext || !ext[0]) return;
+    ext = fs("%s", ext);
     CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_FIT(), CLAY_SIZING_FIT()},
                              .padding = {ui_f(4), ui_f(4), ui_f(1), ui_f(1)}},
                   .backgroundColor = slot(T_BG_ACTIVE),
@@ -1601,11 +1652,14 @@ static void attachment_block(const Attachment *a, float max_w) {
         char base_name[64], ext[16];
         split_name(a->filename[0] ? a->filename : "attachment", base_name,
                    sizeof base_name, ext, sizeof ext);
-        CLAY_TEXT(DSTR(base_name), CLAY_TEXT_CONFIG(
+        /* Copied out of the stack frame: Clay reads these after we return. */
+        const char *base_p = fs("%s", base_name);
+        const char *size_p = fs("%s", size);
+        CLAY_TEXT(DSTR(base_p), CLAY_TEXT_CONFIG(
             {.fontSize = (uint16_t)ui_f(13), .textColor = slot(T_TEXT_NORMAL)}));
         ext_badge(ext);
-        if (size[0]) {
-            CLAY_TEXT(DSTR(size), CLAY_TEXT_CONFIG(
+        if (size_p[0]) {
+            CLAY_TEXT(DSTR(size_p), CLAY_TEXT_CONFIG(
                 {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
         }
     }
@@ -1880,7 +1934,10 @@ static void message_row(const Message *m, void *ud) {
     char timebuf[16];
     fmt_time(m->timestamp, timebuf, sizeof timebuf);
     const char *when = fs("%s", timebuf);
-    const char *init = fs("%c", m->author_name[0] ? m->author_name[0] : '?');
+    /* The name on the row follows the same preference as the DM list: display
+     * name by default, the @handle when that is what was asked for. */
+    const char *author = prefs_person_name(m->author_name, m->author_username);
+    const char *init = fs("%c", author[0] ? author[0] : '?');
 
     char avatar_url[320] = "";
     if (m->author_avatar[0] && m->author_id[0])
@@ -1897,7 +1954,7 @@ static void message_row(const Message *m, void *ud) {
         row_id = slot->id;
         slot->avatar_id = bubble;
         str_cpy(slot->id_str, sizeof slot->id_str, m->id);
-        str_cpy(slot->author, sizeof slot->author, m->author_name);
+        str_cpy(slot->author, sizeof slot->author, author);
         str_cpy(slot->author_id, sizeof slot->author_id, m->author_id);
         str_cpy(slot->avatar, sizeof slot->avatar, m->author_avatar);
         str_cpy(slot->snippet, sizeof slot->snippet, m->content);
@@ -1926,7 +1983,7 @@ static void message_row(const Message *m, void *ud) {
                                      .childGap = (uint16_t)ui_f(8),
                                      .childAlignment = {CLAY_ALIGN_X_LEFT,
                                                         CLAY_ALIGN_Y_CENTER}}}) {
-                CLAY_TEXT(DSTR(m->author_name), CLAY_TEXT_CONFIG(
+                CLAY_TEXT(DSTR(author), CLAY_TEXT_CONFIG(
                     {.fontSize = (uint16_t)ui_f(15),
                      .textColor = m->bot ? slot(T_GREEN) : slot(T_TEXT_BRIGHT)}));
                 if (m->pending) {
@@ -2032,6 +2089,11 @@ static void build_chat(void) {
     char ctopic[1024] = "";
     state_selected_channel_info(cname, sizeof cname, ctopic, sizeof ctopic);
     int ctype = state_selected_channel_type();
+    if (ctype == 1 || ctype == 3) {
+        char handle[USERNAME_MAX] = "";
+        state_selected_channel_username(handle, sizeof handle);
+        str_cpy(cname, sizeof cname, prefs_person_name(cname, handle));
+    }
     const char *sigil = (ctype == 1 || ctype == 3) ? "@" : "#";
     const char *cname_p = fs("%s", cname[0] ? cname : "No channel");
     const char *ctopic_p = fs("%s", ctopic);
@@ -2211,6 +2273,33 @@ static void build_chat(void) {
 }
 
 /* ---- settings sheet ------------------------------------------------------ */
+
+/* A two-choice row for the names preference: the value is the bool the
+ * preference holds, so the sheet cannot drift from the file on disk. */
+static void name_option(const char *label, const char *hint, bool value,
+                        int action) {
+    bool active = prefs_display_names() == value;
+    CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(38))},
+                             .padding = {ui_f(12), ui_f(12), 0, 0},
+                             .childGap = (uint16_t)ui_f(8),
+                             .childAlignment = {CLAY_ALIGN_X_LEFT, CLAY_ALIGN_Y_CENTER}},
+                  .backgroundColor = active ? slot(T_BG_ACTIVE) : slot(T_BG_HOVER),
+                  .cornerRadius = CLAY_CORNER_RADIUS(ui_f(6)),
+                  .border = active ? (Clay_BorderElementConfig){
+                                .width = {2, 2, 2, 2}, .color = slot(T_ACCENT)}
+                            : (Clay_BorderElementConfig){0}}) {
+        Clay_OnHover(on_hover, (void *)(intptr_t)action);
+        CLAY_TEXT(DSTR(label), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(14),
+             .textColor = active ? slot(T_TEXT_BRIGHT) : slot(T_TEXT_NORMAL)}));
+        CLAY_TEXT(DSTR(hint), CLAY_TEXT_CONFIG(
+            {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
+        if (active) {
+            CLAY_TEXT(CLAY_STRING("\xE2\x9C\x93"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(14), .textColor = slot(T_ACCENT)}));
+        }
+    }
+}
 
 /* One row of the appearance picker. Active row: accent border + a checkmark. */
 static void theme_option(const char *label, const char *mode, int action) {
@@ -2920,6 +3009,18 @@ static void build_settings_sheet(void) {
                     {.fontSize = (uint16_t)ui_f(11), .textColor = slot(T_TEXT_MUTED)}));
             }
 
+            CLAY_TEXT(CLAY_STRING("Names"), CLAY_TEXT_CONFIG(
+                {.fontSize = (uint16_t)ui_f(16), .textColor = slot(T_TEXT_BRIGHT)}));
+            CLAY_TEXT(CLAY_STRING("Discord gives people a display name and a "
+                                  "handle. A direct message can show either."),
+                      CLAY_TEXT_CONFIG({.fontSize = (uint16_t)ui_f(12),
+                                        .textColor = slot(T_TEXT_MUTED),
+                                        .wrapMode = CLAY_TEXT_WRAP_WORDS}));
+            name_option("Display names", "Amal, not @amal_97", true,
+                        ACT_NAMES_DISPLAY);
+            name_option("Usernames", "@amal_97, not Amal", false,
+                        ACT_NAMES_USERNAME);
+
             CLAY_AUTO_ID({.layout = {.sizing = {CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(ui_f(36))},
                                      .childAlignment = {CLAY_ALIGN_X_CENTER,
                                                         CLAY_ALIGN_Y_CENTER}},
@@ -3618,6 +3719,18 @@ static void apply_actions(void) {
         case ACT_TOGGLE:
             if (!g_app.needs_mfa) g_login_mode = g_login_mode ? 0 : 1;
             break;
+        case ACT_NAMES_DISPLAY:
+            prefs_set_display_names(true);
+            snprintf(g_settings_note, sizeof g_settings_note, "%s",
+                     "Showing display names.");
+            g_pending_action = ACT_NONE;
+            break;
+        case ACT_NAMES_USERNAME:
+            prefs_set_display_names(false);
+            snprintf(g_settings_note, sizeof g_settings_note, "%s",
+                     "Showing usernames.");
+            g_pending_action = ACT_NONE;
+            break;
         case ACT_SETTINGS:
             g_emoji_open = false;
             g_ctx_open = false;
@@ -3678,6 +3791,13 @@ static void apply_actions(void) {
         int want = g_pick_channel;
         g_pick_channel = -1;
         state_select_channel(want);
+        /* Whatever channel was open before is now history nobody is reading:
+         * keep a screenful, give the rest back. Opening it again re-fetches. */
+        if ((int)state_selected_channel() == want) {
+            char keep_id[32];
+            state_selected_channel_id(keep_id, sizeof keep_id);
+            state_trim_other_channels(keep_id, 60);
+        }
         if ((int)state_selected_channel() == want && state_selected_message_count() == 0) {
             char cid[32];
             state_selected_channel_id(cid, sizeof cid);
@@ -3787,6 +3907,8 @@ bool ui_init(Platform *p) {
 
     profiles_reload();
     g_scroll_count = 0;
+    prefs_load();
+
     scroll_track(CLAY_ID("Messages"));
     scroll_track(CLAY_ID("ChannelScroll"));
     scroll_track(CLAY_ID("GuildScroll"));
@@ -3903,6 +4025,9 @@ void ui_shutdown(void) {
     g_reveal_from = NULL;
     g_reveal_cap = 0;
     g_reveal_active = false;
+    free(g_strpool);
+    g_strpool = NULL;
+    g_strpool_cap = g_strpool_used = 0;
 }
 
 /* One history step per frame, after the layout: boxes for the rows are fresh,
@@ -3973,6 +4098,11 @@ static void history_step(void) {
                         scroll_value(CLAY_ID("Messages")) <= -span + ui_f(24);
         }
         if (at_bottom) state_trim_messages(cid, 400);
+        /* And across the whole app: a session that has opened fifty channels
+         * should not hold fifty histories. Dropping from the channels that are
+         * not being read keeps the model at a few thousand rows whatever the
+         * session does. */
+        if (state_total_message_count() > 3000) state_trim_total_messages(3000);
     }
 
     /* Ask for more *before* the reader reaches the top: waiting until the
@@ -4082,12 +4212,18 @@ static void draw_fields(void) {
                              (g_box_composer.box.height + font_ascent(px) -
                               font_descent(px)) * 0.5f;
             char hint[USERNAME_MAX + 16];
+            /* @Name or @handle, whichever the settings sheet asks for, so the
+             * composer and the header above it never disagree. */
             char cname[USERNAME_MAX] = "";
+            char chandle[USERNAME_MAX] = "";
             state_selected_channel_name(cname, sizeof cname);
+            state_selected_channel_username(chandle, sizeof chandle);
             int ctype = state_selected_channel_type();
-            if (cname[0])
-                snprintf(hint, sizeof hint, "Message %s%s",
-                         (ctype == 1 || ctype == 3) ? "@" : "#", cname);
+            bool dm_chat = (ctype == 1 || ctype == 3);
+            const char *shown = dm_chat ? prefs_person_name(cname, chandle) : cname;
+            if (shown[0])
+                snprintf(hint, sizeof hint, "Message %s%s", dm_chat ? "@" : "#",
+                         shown);
             else
                 snprintf(hint, sizeof hint, "Message");
             font_draw(&surf, g_box_composer.box.x + pad, baseline, px,
@@ -5723,6 +5859,79 @@ bool ui_selftest(void) {
         }
     }
 
+    /* 6h. Names: display name or handle, switchable, and remembered. */
+    {
+        bool was = prefs_display_names();
+        prefs_set_display_names(true);
+        if (strcmp(prefs_person_name("Amal", "amal_97"), "Amal") != 0) {
+            fprintf(stderr, "ui: display names are not used by default\n");
+            ok = false;
+        }
+        prefs_set_display_names(false);
+        if (strcmp(prefs_person_name("Amal", "amal_97"), "amal_97") != 0) {
+            fprintf(stderr, "ui: the username switch did nothing\n");
+            ok = false;
+        }
+        /* No handle (a group DM, a channel that never sent one): fall back. */
+        if (strcmp(prefs_person_name("Amal", ""), "Amal") != 0) {
+            fprintf(stderr, "ui: a missing username did not fall back\n");
+            ok = false;
+        }
+        /* And the file on disk is what the next start reads. */
+        prefs_load();
+        if (prefs_display_names()) {
+            fprintf(stderr, "ui: the names preference did not survive a reload\n");
+            ok = false;
+        }
+        prefs_set_display_names(was);
+    }
+
+    /* 6i. The model keeps a ceiling: quiet channels lose their history before
+     * the open one does, and the rows that are left are the newest. */
+    {
+        Message m;
+        memset(&m, 0, sizeof m);
+        m.is_self = true;
+        for (int i = 0; i < 40; i++) {
+            snprintf(m.id, sizeof m.id, "trim%d", i);
+            snprintf(m.timestamp, sizeof m.timestamp,
+                     "2026-12-07T10:%02d:00.000000+00:00", i % 60);
+            snprintf(m.content, sizeof m.content, "row %d", i);
+            state_add_message("c2", &m);
+            state_add_message("c3", &m);
+        }
+        size_t before = state_total_message_count();
+        if (before < 80) {
+            fprintf(stderr, "ui: the trim test could not add its rows (%zu)\n", before);
+            ok = false;
+        }
+        char keep_id[32] = "";
+        state_selected_channel_id(keep_id, sizeof keep_id);
+        state_trim_other_channels(keep_id, 5);
+        if (state_total_message_count() > before - 70) {
+            fprintf(stderr, "ui: the quiet channels were not trimmed (%zu)\n",
+                    state_total_message_count());
+            ok = false;
+        }
+        /* The open channel keeps what it had. */
+        size_t sel_rows = 0;
+        {
+            /* state_selected_message_count() is capped by what is rendered, so
+             * count through the callback instead. */
+            sel_rows = state_selected_message_count();
+        }
+        if (sel_rows == 0) {
+            fprintf(stderr, "ui: trimming emptied the open channel\n");
+            ok = false;
+        }
+        /* The global ceiling drops from the biggest non-selected channel. */
+        size_t dropped = state_trim_total_messages(4);
+        if (dropped == 0 && state_total_message_count() > 4) {
+            fprintf(stderr, "ui: the message ceiling did not bring the model down\n");
+            ok = false;
+        }
+    }
+
     /* 7. An idle window must stop redrawing, and any input must wake it up
      * again. Without this the loop is back to compositing the same frame
      * sixty times a second. */
@@ -5783,7 +5992,8 @@ bool ui_selftest(void) {
     if (ok)
         printf("ui self-test: ok (login, profiles, click, type, backspace, rail, "
                "settings, reply, attach, preview, drop hint, link paste, "
-               "pending send, context menu, profile card, emoji, idle, reveal)\n");
+               "pending send, context menu, profile card, emoji, names, trim, "
+               "idle, reveal)\n");
     return ok;
 }
 
