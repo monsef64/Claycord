@@ -1,14 +1,12 @@
-name: Build
+name: Build & Test
 
-# Builds both binaries on a clean Ubuntu container and hands you the tarball:
+# Runs on every push to main, on every pull request, and by hand from the
+# Actions tab; a v* tag also attaches the tarball to the release.
 #
-#   build/claycord         the client (Slint window)
-#   build/claycord-engine  the engine with no UI, for checks and --probe
-#
-# Runs on every push to main and on every pull request, and can be started by
-# hand from the Actions tab. Pushing a tag `v*` also attaches the tarball to a
-# release.
-
+# Each matrix entry builds one bitness of the Clay client, runs the self-tests,
+# the offline end-to-end test and a windowed Xvfb render, and uploads
+# claycord-<label>.tar.gz (the binary, the headless renderer, the README and the
+# screenshots from the run).
 on:
   push:
     branches: [main]
@@ -19,174 +17,455 @@ on:
 permissions:
   contents: write
 
-env:
-  SLINT_VERSION: "1.19.1"
-  SLINT_SUFFIX: "Linux-x86_64"
-
 jobs:
+  # ----------------------------------------------------------- Linux builds
   build-linux:
-    name: Build & test (linux-64)
-    # 22.04 on purpose: it is what Slint's release archive is built against.
-    # On 24.04 the link fails - the archive references libinput symbols
-    # (libinput_event_touch_get_time_usec) that libinput 1.25 removed, so the
-    # binary would only be usable through a tighten-belt linker flag.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    name: Build (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: linux-64, bits: '64' }
+          - { label: linux-32, bits: '32' }
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              build-essential libssl-dev pkg-config python3 xvfb \
-              libinput10 libudev1 libseat1 libwayland-client0 \
-              x11-apps imagemagick \
-              libfontconfig1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
-              libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
-              libxkbcommon0 libgl1-mesa-dri libegl1 libglib2.0-0
+          set -o pipefail
+          sudo apt-get update -qq
+          # Clay computes the layout and our own rasteriser draws the frame into
+          # a memory buffer; the window hands that buffer to the GPU through
+          # OpenGL/GLX when the headers are available (the Makefile probes for
+          # them and falls back to the X11 blitter when they are not).
+          #   libgl1-mesa-dev: GL/GLX headers and libGL.
+          # No widget toolkit package here on purpose.
+          #   libharfbuzz-dev + libfribidi-dev: text shaping and bidi, which is
+          #   what makes Arabic join and read right to left.
+          #   fonts-dejavu-core: a real TrueType face to rasterise.
+          pkgs=(
+            build-essential
+            pkg-config
+            libssl-dev
+            libx11-dev
+            libharfbuzz-dev
+            libfribidi-dev
+            fonts-dejavu-core
+            fonts-noto-color-emoji
+            libgl1-mesa-dev
+          )
+          if [ "${{ matrix.bits }}" = "32" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update -qq
+            pkgs+=(
+              gcc-multilib
+              libssl-dev:i386
+              libx11-dev:i386
+              libgl1-mesa-dev:i386
+            )
+          fi
+          if ! sudo apt-get install -y --no-install-recommends "${pkgs[@]}" 2>&1 | tee /tmp/apt-install.log; then
+            grep -E "^E:|Unable to locate|not be installed|conflict|held back" /tmp/apt-install.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            tail -20 /tmp/apt-install.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          # 32-bit HarfBuzz is not always multiarch-ready; the build falls back
+          # to HARFBUZZ=0 (no shaping) when it is missing, with a warning.
+          if [ "${{ matrix.bits }}" = "32" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libharfbuzz-dev:i386 libfribidi-dev:i386 \
+              || echo "::warning::no 32-bit HarfBuzz packages; that build will skip shaping"
+            sudo apt-get install -y --no-install-recommends libgl1-mesa-dev:i386 \
+              || echo "::warning::no 32-bit GL packages; that build presents through X11"
+          fi
+          pkg-config --modversion harfbuzz fribidi || echo "::warning::HarfBuzz/FriBidi not visible to pkg-config"
 
-      # The C++ library and the markup compiler ship as release archives. Older
-      # releases carried the compiler inside the C++ archive, newer ones publish
-      # it separately - so take it from the C++ archive when it is there and
-      # fetch it otherwise.
-      - name: Fetch Slint (C++ library and markup compiler)
+      - name: Build static HarfBuzz + FriBidi (64-bit)
+        if: matrix.bits == '64'
+        run: |
+          # Ubuntu's libharfbuzz-dev ships no static archive, and the release
+          # binary is supposed to run without libharfbuzz.so.0 installed. Build
+          # a minimal static HarfBuzz (no freetype/glib/icu/cairo: the shaper
+          # does not need them) and a static FriBidi.
+          #
+          # Everything goes into a prefix under $RUNNER_TEMP so no sudo is
+          # needed: sudo would hide the pip-installed meson from root's
+          # sys.path. --libdir=lib matters too - on Debian-ish systems meson
+          # would otherwise install into $prefix/lib/x86_64-linux-gnu, where
+          # pkg-config never looks.
+          #
+          # The log is replayed as annotations, because job logs are not always
+          # downloadable from automation.
+          set -o pipefail
+          prefix="$RUNNER_TEMP/static-text"
+          log=/tmp/static-text.log
+          : > "$log"
+          status=0
+          (
+            set -eux
+            python3 -m pip install --quiet --break-system-packages meson \
+              || python3 -m pip install --quiet --user meson
+            export PATH="$HOME/.local/bin:$PATH"
+            meson --version
+            ninja --version || sudo apt-get install -y --no-install-recommends ninja-build
+
+            if [ ! -f "$prefix/lib/libharfbuzz.a" ]; then
+              curl -sSL -o /tmp/hb.tar.xz \
+                https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz
+              tar -C /tmp -xf /tmp/hb.tar.xz
+              meson setup /tmp/hb-build /tmp/harfbuzz-10.1.0 \
+                --default-library=static --buildtype=release \
+                --prefix="$prefix" --libdir=lib \
+                -Dtests=disabled -Ddocs=disabled -Dutilities=disabled \
+                -Dintrospection=disabled -Dfreetype=disabled -Dglib=disabled \
+                -Dgobject=disabled -Dicu=disabled -Dcairo=disabled -Dgraphite2=disabled
+              ninja -C /tmp/hb-build
+              ninja -C /tmp/hb-build install
+            fi
+
+            if [ ! -f "$prefix/lib/libfribidi.a" ]; then
+              curl -sSL -o /tmp/fb.tar.xz \
+                https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
+              tar -C /tmp -xf /tmp/fb.tar.xz
+              meson setup /tmp/fb-build /tmp/fribidi-1.0.16 \
+                --default-library=static --buildtype=release \
+                --prefix="$prefix" --libdir=lib \
+                -Ddocs=false -Dtests=false -Dbin=false -Ddeprecated=true
+              ninja -C /tmp/fb-build
+              ninja -C /tmp/fb-build install
+            fi
+
+            ls -l "$prefix/lib/libharfbuzz.a" "$prefix/lib/libfribidi.a"
+          ) >> "$log" 2>&1 || status=$?
+
+          if [ "$status" -ne 0 ]; then
+            echo "::error::static HarfBuzz/FriBidi build failed (status $status)"
+            grep -n -E "error|Error|fatal|No such file|not found|Permission denied|^\+" "$log" \
+              | tail -15 | while IFS= read -r line; do echo "::error::${line:0:300}"; done
+            tail -40 "$log" | while IFS= read -r line; do echo "::error::${line:0:300}"; done
+            exit "$status"
+          fi
+          tail -4 "$log"
+
+          # From here on every step resolves harfbuzz/fribidi to the static
+          # copies, which is what makes STATIC_HB work in the Makefile.
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          libdir=$(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --variable=libdir harfbuzz)
+          echo "resolved harfbuzz libdir: $libdir"
+          if [ "$libdir" != "$prefix/lib" ]; then
+            echo "::error::pkg-config still resolves harfbuzz to $libdir, not $prefix/lib"
+            exit 1
+          fi
+          echo "static HarfBuzz + FriBidi installed in $prefix"
+
+      - name: Build Claycord
+        run: |
+          set -o pipefail
+          make clean
+          MAKE_FLAGS="${{ matrix.bits == '32' && 'M32=1' || '' }}"
+          if pkg-config --exists harfbuzz fribidi; then
+            MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=1"
+            libdir=$(pkg-config --variable=libdir harfbuzz)
+            if [ "${{ matrix.bits }}" = "64" ] && [ -f "$libdir/libharfbuzz.a" ]; then
+              # Release binary: no libharfbuzz.so.0 at run time.
+              MAKE_FLAGS="$MAKE_FLAGS STATIC_HB=1"
+              echo "linking HarfBuzz/FriBidi statically from $libdir"
+            else
+              echo "::warning::no static HarfBuzz archive; linking it dynamically"
+            fi
+          else
+            MAKE_FLAGS="$MAKE_FLAGS HARFBUZZ=0"
+            echo "::warning::building without HarfBuzz: Arabic will not be shaped"
+          fi
+          echo "make flags: $MAKE_FLAGS"
+          status=0
+          make -j"$(nproc)" $MAKE_FLAGS 2>&1 | tee claycord-build.log || status=$?
+          if [ "$status" -eq 0 ]; then
+            make -j"$(nproc)" $MAKE_FLAGS headless 2>&1 | tee -a claycord-build.log || status=$?
+          fi
+          if [ "$status" -ne 0 ]; then
+            # Surface the compiler errors as annotations: job logs are not always
+            # downloadable from automation, annotations are.
+            grep -E "error:|fatal error:|undefined reference|No rule to make" claycord-build.log \
+              | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -25 claycord-build.log | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::build failed with status $status"
+            exit "$status"
+          fi
+          cp claycord "claycord-${{ matrix.label }}"
+
+      - name: Verify software renderer and dependencies
         run: |
           set -euo pipefail
-          base="https://github.com/slint-ui/slint/releases/download/v${SLINT_VERSION}"
-          curl -sSL -o /tmp/slint-cpp.tar.gz \
-            "$base/Slint-cpp-${SLINT_VERSION}-${SLINT_SUFFIX}.tar.gz"
-          mkdir -p "$HOME/slint"
-          tar xzf /tmp/slint-cpp.tar.gz -C "$HOME/slint" --strip-components=1
-
-          if [ ! -x "$HOME/slint/bin/slint-compiler" ]; then
-              curl -sSL -o /tmp/slint-compiler.tar.gz \
-                "$base/slint-compiler-${SLINT_SUFFIX}.tar.gz"
-              tar xzf /tmp/slint-compiler.tar.gz -C "$HOME/slint/bin"
+          ldd_out=$(ldd claycord 2>&1 || true)
+          printf '%s\n' "$ldd_out"
+          # The layout and the rasteriser are ours; libGL is the only graphics
+          # library allowed in, and only to present the finished frame as a
+          # texture. Any widget/engine toolkit would mean the layout is not
+          # Clay's. Match on the library name at the start of an ldd line so
+          # that e.g. "linux-vdso" cannot trip it.
+          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*(libraylib|libEGL|libSDL2?|libglfw)[^[:alnum:]]'; then
+            printf '%s\n' "$ldd_out" | grep -E '^[[:space:]]*(libraylib|libEGL|libSDL2?|libglfw)' \
+              | while IFS= read -r line; do echo "::error::graphics toolkit linked: $line"; done
+            echo "::error::claycord links a toolkit/engine; the UI must stay Clay + our rasteriser"
+            exit 1
           fi
-
-          # The layout goes into an annotation: it is readable even when the
-          # step log is not.
-          echo "::notice title=Slint layout::$(cd "$HOME/slint" && ls bin lib include 2>/dev/null | tr '\n' ' ')"
-          echo "::notice title=Slint headers::$(cd "$HOME/slint" && find . -name 'slint.h' | tr '\n' ' ')"
-
-          if [ ! -f "$HOME/slint/include/slint/slint.h" ] && [ ! -f "$HOME/slint/include/slint.h" ]; then
-              echo "::error title=Slint::no slint.h in the archive"
+          if ! printf '%s\n' "$ldd_out" | grep -q 'libX11'; then
+            echo "::error::claycord does not link libX11 - did platform_x11.c get dropped?"
+            exit 1
+          fi
+          if ! strings claycord | grep -q "Clay + software rasteriser"; then
+            echo "::error::binary does not report the Clay software renderer"
+            exit 1
+          fi
+          if [ "${{ matrix.bits }}" = "64" ]; then
+            if printf '%s\n' "$ldd_out" | grep -q 'libharfbuzz\|libfribidi'; then
+              echo "::error::the 64-bit binary still depends on shared HarfBuzz/FriBidi"
               exit 1
+            fi
+            echo "OK: HarfBuzz and FriBidi are linked in, not loaded"
           fi
+          if strings claycord | grep -qi "nuklear"; then
+            echo "::error::this binary still mentions Nuklear; the UI is Clay now"
+            exit 1
+          fi
+          if printf '%s\n' "$ldd_out" | grep -Eq '^[[:space:]]*libGL[^[:alnum:]]'; then
+            echo "OK: presenting through OpenGL (libGL linked for the texture upload)"
+          else
+            echo "::warning::libGL is not linked; this build presents through XPutImage"
+          fi
+          echo "OK: Clay + our rasteriser compiled in, no widget toolkit"
 
-          echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
-          echo "SLINT_COMPILER=$HOME/slint/bin/slint-compiler" >> "$GITHUB_ENV"
-
-      - name: Toolchain versions
+      - name: Headless render self-test (CPU rasteriser -> PNG)
         run: |
           set -euo pipefail
-          g++ --version | head -1
-          ldconfig -p | grep -E "libinput|libudev" || true
-          "$SLINT_COMPILER" --version
-          openssl version
+          ./build/claycord-headless --self-test | tee selftest.log
+          grep -q "pixfmt self-test: ok" selftest.log
+          grep -q "gfx self-test: ok" selftest.log
+          grep -q "image self-test: ok" selftest.log
+          grep -q "profile self-test: ok" selftest.log
+          # The login screen is part of the UI check: the Login button submits
+          # the token (it once flipped the form instead), email/password goes
+          # to the credentials path, a saved profile signs in with one click,
+          # and a sign-in lands on the DMs.
+          grep -q "ui self-test: ok (login, profiles" selftest.log
+          grep -q "font self-test: ok" selftest.log
+          # Colour emoji need a CBDT font; the package above provides one. If a
+          # runner image ever stops shipping it, that is a warning (the client
+          # still runs, emoji just stay blank), not a failure.
+          if fc-list 2>/dev/null | grep -qi "emoji"; then
+            grep -q "emoji self-test: ok" selftest.log ||
+              { echo "::error::a colour emoji font is installed but the emoji decoder failed"; exit 1; }
+          else
+            echo "::warning::no colour emoji font on this runner; emoji decode not tested"
+          fi
+          ./build/claycord-headless --width 1280 --height 800 --frames 5 \
+            --screenshot build/smoke.png | tee smoke.log
+          grep -q "renderer: Clay + software rasteriser" smoke.log
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' smoke.log)
+          echo "distinct colours sampled: ${colours:-0}"
+          if [ "${colours:-0}" -lt 4 ]; then
+            echo "::error::the software renderer produced a blank frame"
+            exit 1
+          fi
+          test -s build/smoke.png || { echo "::error::no screenshot produced"; exit 1; }
 
-      - name: Build the engine (needs no Slint)
-        run: make -j"$(nproc)" build/claycord-engine
+          # The demo screen, in both palettes, plus the appearance sheet: these
+          # are the screenshots a human looks at when a colour or a pane breaks.
+          # CLAYCORD_UI_GUILD=1: a sign-in lands on the DMs, which have no demo
+          # history; pin the server that does so the screenshots show a chat.
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 ./build/claycord-headless --frames 6 \
+            --screenshot build/demo-dark.png | tee demo-dark.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 ./build/claycord-headless --theme light \
+            --frames 6 --screenshot build/demo-light.png | tee demo-light.log
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_SETTINGS=1 \
+            ./build/claycord-headless --frames 6 --screenshot build/settings.png \
+            | tee settings.log
+          # 2>&1: the theme log lines go to stderr.
+          CLAYCORD_DEMO=1 CLAYCORD_UI_GUILD=1 CLAYCORD_UI_THEME_SWITCH=light \
+            ./build/claycord-headless --frames 4 --screenshot build/fade-mid.png \
+            >fade.log 2>&1
+          grep -q "theme -> light (light)" fade.log ||
+            { echo "::error::the palette switch never ran"; exit 1; }
+          ./build/claycord-headless --theme list | tee themes.log
+          grep -q "system" themes.log || { echo "::error::no system theme"; exit 1; }
+          grep -q "light" themes.log || { echo "::error::no light theme"; exit 1; }
 
-      - name: Engine checks
-        run: ./build/claycord-engine --self-test
-
-      - name: Build the client
+      - name: Arabic shaping (HarfBuzz + FriBidi)
+        if: matrix.bits == '64'
         run: |
-          set -o pipefail
-          make -j"$(nproc)" 2>&1 | tee build.log
+          # Build the Arabic word with printf: bash does not expand \xHH inside
+          # double quotes, and a literal "\xD9\x85..." would test nothing.
+          arabic=$(printf '\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7')
+          printf 'probing: %s Claycord 0.2\n' "$arabic"
+          ./build/claycord-headless --text-probe "$arabic Claycord 0.2" > arabic.log 2>&1 || true
+          cat arabic.log
+          # Make the numbers reachable when only annotations are: job logs are
+          # not always downloadable from automation.
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::notice::$line"
+          done < arabic.log
 
-      # Runs slint-compiler on ui/*.slint and compares the generated C++ with
-      # every property, callback and row field the bridge uses.
-      - name: Markup and bridge agree
-        run: |
-          set -o pipefail
-          make check-ui 2>&1 | tee check-ui.log
+          fail=0
+          grep -q "shaping=on" arabic.log ||
+            { echo "::error::HarfBuzz/FriBidi were not compiled in - Arabic will not join"; fail=1; }
+          grep -q "(joined)" arabic.log ||
+            { echo "::error::Arabic did not join: the shaped line is not narrower than its isolated letters"; fail=1; }
+          grep -q "text-probe: base direction RTL" arabic.log ||
+            { echo "::error::bidi did not resolve the paragraph to RTL"; fail=1; }
+          grep -q "text-probe: visual order: U+0043" arabic.log ||
+            { echo "::error::the Latin word is not first in the visual order (bidi reordering is wrong)"; fail=1; }
+          [ "$fail" -eq 0 ] || exit 1
+
+          # The demo has the same mixed line; render it and check the frame.
+          CLAYCORD_DEMO=1 ./build/claycord-headless --width 1280 --height 800 \
+            --frames 6 --screenshot build/arabic.png | tee -a arabic.log
+          test -s build/arabic.png || { echo "::error::no Arabic screenshot"; exit 1; }
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' arabic.log)
+          echo "distinct colours sampled (Arabic demo): ${colours:-0}"
+          if [ "${colours:-0}" -lt 8 ]; then
+            echo "::error::the Arabic demo frame is nearly blank"
+            exit 1
+          fi
 
       - name: Offline end-to-end test (mock Discord over TLS)
         run: |
           set -o pipefail
-          BIN=./build/claycord ENGINE=./build/claycord-engine sh tests/e2e.sh | tee e2e.log
+          status=0
+          sh tests/e2e.sh 2>&1 | tee e2e.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            # The job log is not always downloadable from automation, so the
+            # failing lines become annotations instead.
+            grep -nE "FAIL|fail|error|Error|Assertion|Traceback|no such|refused|unexpected" e2e.log \
+              | tail -15 \
+              | while IFS= read -r line; do echo "::error title=e2e::${line:0:400}"; done
+            tail -25 e2e.log | while IFS= read -r line; do echo "::error title=e2e tail::${line:0:400}"; done
+            exit "$status"
+          fi
           grep -q "e2e: ok" e2e.log
 
-      - name: Windowed run (Xvfb)
+      - name: Windowed render test (Xvfb)
         run: |
-          set -euo pipefail
-          Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+          set -uo pipefail
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils \
+            libgl1-mesa-dri mesa-utils || true
+          # An explicit server with GLX asked for, rather than xvfb-run: the
+          # point of this step is also to exercise the OpenGL present path, and
+          # xvfb-run's default extension set is not guaranteed to include GLX.
+          Xvfb :99 -screen 0 1280x800x24 +extension GLX +render -noreset \
+            > xvfb.log 2>&1 &
+          XVFB_PID=$!
           sleep 2
           export DISPLAY=:99
-          ./build/claycord --demo >windowed.log 2>&1 &
-          CLIENT=$!
-          sleep 8
-          if ! kill -0 "$CLIENT" 2>/dev/null; then
-              cat windowed.log
-              echo "the client exited on its own"
-              exit 1
+          export LIBGL_ALWAYS_SOFTWARE=1
+          echo "glxinfo: $(glxinfo -B 2>&1 | sed -n 's/^OpenGL renderer string: //p' | head -1)"
+          status=0
+          timeout 120 env CLAYCORD_TRACE=1 ./claycord --width 1280 --height 800 --frames 10 \
+            --screenshot build/window.png > window.log 2>&1 || status=$?
+          cat window.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::windowed render test exited with status $status"
+            # A crash on a runner we cannot attach to is useless without a stack
+            # trace. GitHub keeps only a handful of annotations per step, so
+            # print the frames alone.
+            sudo apt-get install -y --no-install-recommends gdb || true
+            timeout 180 env DISPLAY=:99 gdb -batch -ex "set pagination off" \
+              -ex run -ex "bt 8" -ex "thread apply all bt 4" \
+              --args ./claycord --width 1280 --height 800 --frames 2 \
+              > gdb.log 2>&1 || true
+            echo "::error::---- gdb ----"
+            grep -E "SIGSEGV|Program received|^#[0-9]+ " gdb.log | head -8 \
+              | while IFS= read -r line; do echo "::error::${line:0:200}"; done
+            exit "$status"
           fi
-          # A picture of what it actually drew, kept with the artifact.
-          xwd -root -display :99 > /tmp/shot.xwd
-          convert /tmp/shot.xwd screenshot.png
-          kill "$CLIENT" 2>/dev/null || true
-          wait "$CLIENT" 2>/dev/null || true
-          cat windowed.log
-          ls -l screenshot.png
+          # OpenGL is optional at run time (a bare Xvfb has no GLX), so this
+          # only asserts the GPU path when the server really offers one.
+          if glxinfo -B >/dev/null 2>&1 && glxinfo -B 2>/dev/null | grep -q "OpenGL renderer"; then
+            if ! grep -q "present: OpenGL/GLX" window.log; then
+              echo "::error::this display advertises GLX but the client presented through X11"
+              exit 1
+            fi
+            echo "GPU present path exercised ($(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p'))"
+          else
+            echo "::warning::no GLX on this display; the X11 fallback was exercised instead"
+            grep -iE "GLX|blitter" window.log || true
+          fi
+          grep -iE "present:|blitter|GLX" window.log || true
+          if ! grep -q "renderer: Clay + software rasteriser" window.log; then
+            echo "::error::windowed binary is not using the software rasteriser"
+            exit 1
+          fi
+          colours=$(sed -n 's/.*, \([0-9]\+\) distinct colours sampled/\1/p' window.log)
+          echo "distinct colours sampled: ${colours:-0}"
+          if [ "${colours:-0}" -lt 4 ]; then
+            echo "::error::the windowed software renderer produced a blank frame"
+            exit 1
+          fi
+          # A frame that is not blank can still be broken: if the pixel layout
+          # is wrong, whole channels collapse to zero and the window comes out
+          # blue-only. Require every channel to reach a visible value.
+          maxima=$(sed -n 's/.*channel maxima r=\([0-9]\+\) g=\([0-9]\+\) b=\([0-9]\+\)/\1 \2 \3/p' window.log)
+          echo "channel maxima (r g b): ${maxima:-<missing>}"
+          if [ -z "${maxima}" ]; then
+            echo "::error::the windowed render did not report channel maxima"
+            exit 1
+          fi
+          read -r mr mg mb <<< "${maxima}"
+          if [ "$mr" -lt 8 ] || [ "$mg" -lt 8 ] || [ "$mb" -lt 8 ]; then
+            echo "::error::a colour channel is missing (r=$mr g=$mg b=$mb) - the visual's pixel layout was decoded wrongly"
+            exit 1
+          fi
 
       - name: Package
         run: |
           set -euo pipefail
-          mkdir -p dist/claycord
-          cp build/claycord build/claycord-engine dist/claycord/
-          cp "$SLINT_DIR/lib/libslint_cpp.so"* dist/claycord/
-          cp README.md dist/claycord/
-          [ -f screenshot.png ] && cp screenshot.png dist/claycord/
-          tar czf "claycord-linux-x86_64.tar.gz" -C dist claycord
-          ls -l claycord-linux-x86_64.tar.gz
-
-      # A failing step's log is not always reachable from outside, so the
-      # interesting lines are turned into annotations: they show up on the
-      # check run itself (and in `gh api .../check-runs/<id>/annotations`).
-      - name: Surface the failure
-        if: failure()
-        run: |
-          set -u
-          for f in build.log check-ui.log e2e.log windowed.log; do
-            [ -f "$f" ] || continue
-            echo "---- $f"
-            tail -n 40 "$f"
-            grep -nEi "error|undefined reference|cannot find|No rule to make|fatal" "$f" \
-              | tail -n 12 \
-              | while IFS= read -r line; do
-                  msg=$(printf '%s' "$line" | tr -d '\r' | cut -c1-900)
-                  msg=${msg//'%'/'%25'}
-                  echo "::error title=$f::$msg"
-                done
+          mkdir -p dist/claycord-${{ matrix.label }}
+          cp claycord dist/claycord-${{ matrix.label }}/
+          cp build/claycord-headless dist/claycord-${{ matrix.label }}/ 2>/dev/null || true
+          cp README.md dist/claycord-${{ matrix.label }}/
+          for shot in build/window.png build/demo-dark.png build/demo-light.png \
+                      build/settings.png build/arabic.png; do
+            [ -f "$shot" ] && cp "$shot" dist/claycord-${{ matrix.label }}/
           done
+          tar czf claycord-${{ matrix.label }}.tar.gz -C dist claycord-${{ matrix.label }}
+          ls -l claycord-${{ matrix.label }}.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: claycord-linux-x86_64
-          path: |
-            claycord-linux-x86_64.tar.gz
-            screenshot.png
+          name: claycord-${{ matrix.label }}
+          path: claycord-${{ matrix.label }}.tar.gz
           if-no-files-found: error
 
+      # On failure the logs are printed into the run itself, so the answer is
+      # readable without downloading anything.
+      - name: Show logs (only on failure)
+        if: failure()
+        run: |
+          for f in claycord-build.log selftest.log smoke.log window.log \
+                   e2e.log arabic.log fade.log gdb.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            tail -n 200 "$f"
+            echo "::endgroup::"
+          done
+
   release:
-    name: Attach the tarball to the release
+    name: Attach the tarballs to the release
     needs: build-linux
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: claycord-linux-x86_64
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            claycord-linux-x86_64.tar.gz
-            screenshot.png
+          files: dist/*.tar.gz
