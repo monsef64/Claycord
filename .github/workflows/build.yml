@@ -64,7 +64,16 @@ jobs:
               tar xzf /tmp/slint-compiler.tar.gz -C "$HOME/slint/bin"
           fi
 
-          ls "$HOME/slint" "$HOME/slint/bin" "$HOME/slint/lib"
+          # The layout goes into an annotation: it is readable even when the
+          # step log is not.
+          echo "::notice title=Slint layout::$(cd "$HOME/slint" && ls bin lib include 2>/dev/null | tr '\n' ' ')"
+          echo "::notice title=Slint headers::$(cd "$HOME/slint" && find . -name 'slint.h' | tr '\n' ' ')"
+
+          if [ ! -f "$HOME/slint/include/slint/slint.h" ] && [ ! -f "$HOME/slint/include/slint.h" ]; then
+              echo "::error title=Slint::no slint.h in the archive"
+              exit 1
+          fi
+
           echo "SLINT_DIR=$HOME/slint" >> "$GITHUB_ENV"
           echo "SLINT_COMPILER=$HOME/slint/bin/slint-compiler" >> "$GITHUB_ENV"
 

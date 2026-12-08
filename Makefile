@@ -35,7 +35,10 @@ ifeq ($(SLINT_DIR),)
 SLINT_INC :=
 SLINT_LDFLAGS := -lslint_cpp
 else
-SLINT_INC := -I$(SLINT_DIR)/include
+# The release archive keeps the headers in include/slint/ and the generated
+# code says #include <slint.h>, so the include directory is the inner one; the
+# outer one is kept for distributions that flatten the tree.
+SLINT_INC := -I$(SLINT_DIR)/include/slint -I$(SLINT_DIR)/include
 SLINT_LDFLAGS := -L$(SLINT_DIR)/lib -lslint_cpp \
                  -Wl,-rpath,$(SLINT_DIR)/lib -Wl,-rpath,'$$ORIGIN'
 endif
